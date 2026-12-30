@@ -351,30 +351,24 @@ pub fn list(ctx: &Ctx, repo: &Repo) -> Result<Vec<Meta>> {
 pub fn get(ctx: &Ctx, repo: &Repo, id: &str) -> Result<Meta> {
     crate::paths::validate_name("backup", id)?;
     read_json(&dir(ctx, repo).join(format!("{id}.json")))?.ok_or_else(|| {
-        GmError::new(ErrorCode::NotFound, format!("no such local backup: {id}"))
-            .hint("`gm backup local list` shows them")
+        GmError::new(ErrorCode::NotFound, format!("no such local backup: {id}")).hint("`gm backup local` shows them")
     })
 }
 
-/// Decrypts a backup into a private temporary bundle that is deleted with the returned guard.
+/// Decrypts a backup into a temporary bundle that is deleted with the returned directory.
 pub async fn open_bundle(
     ctx: &Ctx,
     repo: &Repo,
     meta: &Meta,
     identity_file: Option<&Path>,
-) -> Result<tempfile::NamedTempFile> {
-    let folder = dir(ctx, repo);
-    fsutil::private_dir(&folder)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".restore-")
-        .suffix(".bundle")
-        .tempfile_in(&folder)?;
-    decrypt(ctx, meta, identity_file, tmp.as_file_mut())?;
-    tmp.as_file_mut().flush()?;
-    let path = tmp.path().to_string_lossy().into_owned();
+) -> Result<(fsutil::WorkDir, PathBuf)> {
+    let work = fsutil::WorkDir::new(&ctx.paths.cache)?;
+    let bundle = work.path().join("backup.bundle");
+    decrypt(ctx, meta, identity_file, &mut create_private(&bundle)?)?;
+    let path = bundle.to_string_lossy().into_owned();
     repo.git
         .ok(["bundle", "verify", "--quiet", &path])
         .await
         .map_err(|e| GmError::new(ErrorCode::BackupFailed, "the backup does not contain a valid bundle").cause(e))?;
-    Ok(tmp)
+    Ok((work, bundle))
 }

@@ -6,7 +6,6 @@
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
 use crate::exec::{Cmd, require};
-use crate::fsutil;
 use crate::git::{Refs, Repo};
 use crate::journal::now;
 use crate::paths::random_hex;
@@ -150,10 +149,7 @@ impl Remote {
     /// Uploads one bundle with exactly `refs`.
     pub async fn upload(&self, ctx: &Ctx, repo: &Repo, refs: &Refs, manifest: &Manifest) -> Result<Vec<String>> {
         let mut warnings = vec![];
-        fsutil::private_dir(&ctx.paths.cache)?;
-        let work = tempfile::Builder::new()
-            .prefix("bundle-")
-            .tempdir_in(&ctx.paths.cache)?;
+        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
         let file = format!("gm-{}-{}.bundle", crate::journal::stamp(), random_hex(4)?);
         let local = work.path().join(&file);
         make_bundle(repo, refs, work.path(), &local).await?;

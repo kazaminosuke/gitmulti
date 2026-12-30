@@ -180,7 +180,15 @@ impl Cmd {
     /// Runs with the terminal attached. Used for editors and official login flows.
     pub async fn interactive(self) -> Result<i32> {
         tracing::debug!(command = %self.display(), "run interactively");
-        let status = self.command().status().await.map_err(|e| self.spawn_error(e))?;
+        let mut child = self.command().spawn().map_err(|e| self.spawn_error(e))?;
+        // The terminal also sends Ctrl-C to the child, which decides what it means. An editor
+        // that `git commit` started would otherwise lose its terminal.
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status?,
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        };
         Ok(status.code().unwrap_or(128))
     }
 }

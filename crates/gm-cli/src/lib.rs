@@ -133,6 +133,9 @@ fn name(c: &Command) -> &'static str {
 async fn run(cli: Cli) -> Result<Reply> {
     let paths = Paths::from_env()?;
     logging::init(&paths, cli.global.verbose);
+    if let Err(e) = gm_core::fsutil::WorkDir::sweep(&paths.cache) {
+        tracing::warn!(error = %e, "temporary files of an interrupted run could not be removed");
+    }
     let cwd = match &cli.global.directory {
         Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,

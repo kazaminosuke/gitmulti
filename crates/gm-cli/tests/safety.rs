@@ -224,3 +224,34 @@ fn doctor_names_plain_text_secrets_without_showing_them() {
     );
     assert_eq!(s.git(&["config", "--global", "nostr.nsec"]), nsec);
 }
+
+#[test]
+fn plaintext_of_an_interrupted_scan_is_removed_by_the_next_command() {
+    let (s, _) = Sandbox::with_origin();
+    s.commit("b.txt", "two\n");
+    s.tool(
+        "gitleaks",
+        "#!/bin/sh\n[ \"$1\" = version ] && { echo 8.30.1; exit 0; }\ntouch \"$HOME/started\"\nsleep 1\n",
+    );
+    let mut child = s
+        .command(env!("CARGO_BIN_EXE_gm"), &s.work())
+        .args(["push", "--json"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..400 {
+        if s.path("home/started").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let work = s.path("home/.cache/gm/work");
+    // A second process must not delete the files of a running one.
+    s.gm(&["history"]).ok();
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+    s.gm(&["history"]).ok();
+    assert!(!work.exists());
+}

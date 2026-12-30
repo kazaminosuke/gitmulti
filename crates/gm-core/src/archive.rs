@@ -6,7 +6,7 @@
 use crate::config::Visibility;
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
-use crate::fsutil::{self, read_json, write_json};
+use crate::fsutil::{read_json, write_json};
 use crate::git::{Git, Refs, Repo};
 use crate::http::{Api, Auth, segment};
 use crate::journal::now;
@@ -378,10 +378,7 @@ pub async fn restore(ctx: &Ctx, swhid: &str, dir: &Path, wait: std::time::Durati
             }
         }
     }
-    fsutil::private_dir(&ctx.paths.cache)?;
-    let work = tempfile::Builder::new()
-        .prefix("archive-")
-        .tempdir_in(&ctx.paths.cache)?;
+    let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
     let tarball = work.path().join("archive.tar");
     api.download(&format!("{endpoint}raw/"), &tarball).await?;
     let unpacked = work.path().join("x");

@@ -97,6 +97,52 @@ pub fn create_private(path: &Path) -> Result<File> {
     })
 }
 
+/// A private directory for temporary plaintext. It is deleted when dropped. What a killed process
+/// left behind is deleted by the next process that makes one.
+#[derive(Debug)]
+pub struct WorkDir {
+    // Dropped in this order: the directory must be gone before the lock is.
+    dir: tempfile::TempDir,
+    _lock: File,
+}
+
+impl WorkDir {
+    pub fn new(cache: &Path) -> Result<Self> {
+        private_dir(cache)?;
+        Self::sweep(cache)?;
+        let lock = Self::lock_file(cache)?;
+        lock.lock_shared()?;
+        let root = cache.join("work");
+        private_dir(&root)?;
+        let dir = tempfile::Builder::new().prefix("w-").tempdir_in(&root)?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    /// Deletes the directories of processes that no longer run.
+    pub fn sweep(cache: &Path) -> Result<()> {
+        let root = cache.join("work");
+        if !root.exists() {
+            return Ok(());
+        }
+        let lock = Self::lock_file(cache)?;
+        // Every live directory holds a shared lock, so an exclusive one proves that all are stale.
+        if lock.try_lock().is_ok() {
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    fn lock_file(cache: &Path) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        Ok(options.open(cache.join("work.lock"))?)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 /// An advisory lock that the operating system releases when the process ends.
 #[derive(Debug)]
 pub struct Lock {
@@ -174,5 +220,19 @@ mod tests {
         assert_eq!(Lock::acquire(&path, "x").unwrap_err().code, ErrorCode::Locked);
         drop(first);
         Lock::acquire(&path, "x").unwrap();
+    }
+
+    #[test]
+    fn work_directories_of_dead_processes_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("work/w-old");
+        fs::create_dir_all(&stale).unwrap();
+        let first = WorkDir::new(dir.path()).unwrap();
+        assert!(!stale.exists());
+        let second = WorkDir::new(dir.path()).unwrap();
+        assert!(first.path().exists() && second.path().exists());
+        let path = first.path().to_owned();
+        drop(first);
+        assert!(!path.exists() && second.path().exists());
     }
 }

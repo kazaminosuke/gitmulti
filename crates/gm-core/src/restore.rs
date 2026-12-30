@@ -207,8 +207,8 @@ async fn restore_backup(
         }),
     )?;
     if !repo.git.has_object(oid).await? {
-        let bundle = backup::open_bundle(ctx, repo, meta, identity).await?;
-        unbundle(&repo.git, bundle.path()).await?;
+        let (_work, bundle) = backup::open_bundle(ctx, repo, meta, identity).await?;
+        unbundle(&repo.git, &bundle).await?;
     }
     let mut r = create_branch(repo, &format!("local backup {}", meta.id), original, oid, branch).await?;
     if meta.sensitive {
@@ -234,10 +234,7 @@ pub async fn from_remote(
 ) -> Result<Restored> {
     let _lock = repo.lock(&ctx.paths)?;
     if url.scheme == bundle_remote::SCHEME {
-        crate::fsutil::private_dir(&ctx.paths.cache)?;
-        let work = tempfile::Builder::new()
-            .prefix("bundle-")
-            .tempdir_in(&ctx.paths.cache)?;
+        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
         let (file, entry) = bundle_remote::Remote::new(ctx, url)?
             .download(work.path(), None)
             .await?;
@@ -270,15 +267,12 @@ fn check_new_dir(dir: &Path) -> Result<()> {
 /// Rebuilds a whole repository from a local backup file, even if the original clone is gone.
 pub async fn backup_to_dir(ctx: &Ctx, meta: &Meta, identity: Option<&Path>, dir: &Path) -> Result<RestoredDir> {
     check_new_dir(dir)?;
-    crate::fsutil::private_dir(&ctx.paths.cache)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix("restore-")
-        .suffix(".bundle")
-        .tempfile_in(&ctx.paths.cache)?;
-    backup::decrypt(ctx, meta, identity, tmp.as_file_mut())?;
+    let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
+    let bundle = work.path().join("backup.bundle");
+    backup::decrypt(ctx, meta, identity, &mut crate::fsutil::create_private(&bundle)?)?;
     bundle_to_dir(
         ctx,
-        tmp.path(),
+        &bundle,
         &backup_refs(meta),
         dir,
         &format!("local backup {}", meta.id),
@@ -288,10 +282,7 @@ pub async fn backup_to_dir(ctx: &Ctx, meta: &Meta, identity: Option<&Path>, dir:
 
 pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>, dir: &Path) -> Result<RestoredDir> {
     check_new_dir(dir)?;
-    crate::fsutil::private_dir(&ctx.paths.cache)?;
-    let work = tempfile::Builder::new()
-        .prefix("bundle-")
-        .tempdir_in(&ctx.paths.cache)?;
+    let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
     let (bundle, entry) = bundle_remote::Remote::new(ctx, url)?
         .download(work.path(), file)
         .await?;

@@ -397,7 +397,6 @@ pub async fn scan(ctx: &Ctx, repo: &Repo, include: &[String], exclude: &[String]
     report.bytes = info.iter().map(|(_, _, s)| s).sum();
     report.largest_object = info.iter().map(|(_, _, s)| *s).max().unwrap_or(0);
 
-    fsutil::private_dir(&ctx.paths.cache)?;
     let mut found: BTreeMap<(String, u64), Finding> = BTreeMap::new();
     let mut clean = vec![];
     let mut start = 0;
@@ -409,7 +408,7 @@ pub async fn scan(ctx: &Ctx, repo: &Repo, include: &[String], exclude: &[String]
             end += 1;
         }
         let batch = &info[start..end];
-        let work = tempfile::Builder::new().prefix("scan-").tempdir_in(&ctx.paths.cache)?;
+        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
         let data = work.path().join("data");
         let mut hits = extract(&repo.git, batch, &paths, &data, &mut report.lfs_pointers).await?;
         if !matches!(engine, Engine::Builtin) {
