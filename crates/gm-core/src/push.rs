@@ -1,0 +1,780 @@
+//! `gm push`: plan, check, confirm, protect, push, record.
+
+use crate::config::Visibility;
+use crate::ctx::Ctx;
+use crate::error::{ErrorCode, GmError, Result, err};
+use crate::git::{Refs, Repo, check_ref_name, git_error};
+use crate::journal::{self, Journal, Operation, RefChange, Status};
+use crate::policy::{self, Taint};
+use crate::provider::{Capability, Registry, Support, require_enabled};
+use crate::remote_url::RemoteUrl;
+use crate::scan::{self, ScanReport};
+use crate::transfer::{self, Dest, Options, is_destructive};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Default)]
+pub struct PushRequest {
+    /// Remote name, backup target name or URL.
+    pub destination: Option<String>,
+    pub refspecs: Vec<String>,
+    pub force: bool,
+    /// Values of `--force-with-lease`; an empty string is the bare option.
+    pub force_with_lease: Vec<String>,
+    pub delete: bool,
+    pub all: bool,
+    pub tags: bool,
+    pub follow_tags: bool,
+    pub set_upstream: bool,
+    pub no_verify: bool,
+    pub atomic: bool,
+    pub push_options: Vec<String>,
+    pub dry_run: bool,
+    /// Plan ID that the user accepted.
+    pub confirm: Option<String>,
+    /// Keep replaced commits only in this clone.
+    pub local_rescue_only: bool,
+    /// Remove sensitive history: no rescue refs, encrypted local backup required.
+    pub purge_sensitive: bool,
+    pub allow_public: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Plan {
+    pub id: String,
+    pub destination: String,
+    pub url: String,
+    pub provider: String,
+    pub visibility: Visibility,
+    pub changes: Vec<RefChange>,
+    pub destructive: bool,
+    pub purge_sensitive: bool,
+    /// Where replaced commits are kept: `remote`, `local`, `encrypted_backup` or `none_needed`.
+    pub rescue: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PushOutcome {
+    pub plan: Plan,
+    pub up_to_date: bool,
+    pub dry_run: bool,
+    pub scan: Option<ScanReport>,
+    pub operation: Option<Operation>,
+    pub parts: usize,
+    pub verified: bool,
+    pub purge_report: Option<PurgeReport>,
+    /// The destination is the primary, so backups should follow.
+    pub is_primary: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PurgeReport {
+    pub encrypted_backup: String,
+    pub removed_commits: usize,
+    /// Refs on the same remote that still contain removed commits.
+    pub remaining_remote_refs: Vec<String>,
+    /// Refs whose commits are not in this clone and could not be checked.
+    pub unchecked_remote_refs: Vec<String>,
+    pub local_refs: Vec<String>,
+    /// Backup targets and what is known about them.
+    pub other_targets: Vec<serde_json::Value>,
+    pub required_actions: Vec<String>,
+}
+
+pub async fn resolve_destination(
+    ctx: &Ctx,
+    registry: &Registry,
+    repo: &Repo,
+    name: Option<&str>,
+) -> Result<(Dest, Visibility, bool)> {
+    let config = repo.config()?;
+    let remotes: Vec<String> = repo.git.ok(["remote"]).await?.lines().map(str::to_owned).collect();
+    let name = match name {
+        Some(n) => n.to_owned(),
+        None => default_remote(repo).await?.unwrap_or_else(|| config.primary.clone()),
+    };
+    let mut declared = Visibility::Unknown;
+    let mut is_primary = false;
+    let (raw, push_arg) = if remotes.contains(&name) {
+        if repo.git.config_get(&format!("remote.{name}.mirror")).await?.as_deref() == Some("true") {
+            return Err(GmError::new(
+                ErrorCode::Unsupported,
+                format!("remote {name} is a mirror remote, which deletes refs implicitly"),
+            )
+            .hint(format!(
+                "run `git config unset remote.{name}.mirror`, or add it with `gm backup add`"
+            )));
+        }
+        is_primary = name == config.primary;
+        if is_primary {
+            declared = config.primary_visibility;
+        }
+        (repo.remote_url(&name).await?, name.clone())
+    } else if let Some(b) = config.backups.iter().find(|b| b.name == name) {
+        declared = b.visibility;
+        (b.url.clone(), b.url.clone())
+    } else if name.contains(['/', ':']) {
+        (name.clone(), name.clone())
+    } else {
+        return Err(
+            GmError::new(ErrorCode::NotFound, format!("no such remote or backup target: {name}"))
+                .hint("`gm remote -v` and `gm backup list` show the configured destinations"),
+        );
+    };
+    let url = RemoteUrl::parse(&raw, &ctx.config.security.allowed_schemes)?;
+    if let Some(b) = config.backups.iter().find(|b| b.url == raw)
+        && declared == Visibility::Unknown
+    {
+        declared = b.visibility;
+    }
+    let provider = registry.for_url(&url)?;
+    Ok((
+        Dest {
+            name,
+            provider,
+            url,
+            push_arg,
+        },
+        declared,
+        is_primary,
+    ))
+}
+
+async fn current_branch(repo: &Repo) -> Result<Option<String>> {
+    let out = repo.git.output(["symbolic-ref", "--quiet", "HEAD"]).await?;
+    Ok(out.ok().then(|| out.text().trim().to_owned()))
+}
+
+/// Git's own order for the default push destination.
+async fn default_remote(repo: &Repo) -> Result<Option<String>> {
+    let branch = current_branch(repo).await?;
+    let short = branch.as_deref().and_then(|b| b.strip_prefix("refs/heads/"));
+    let mut keys = vec![];
+    if let Some(b) = short {
+        keys.push(format!("branch.{b}.pushRemote"));
+    }
+    keys.push("remote.pushDefault".into());
+    if let Some(b) = short {
+        keys.push(format!("branch.{b}.remote"));
+    }
+    for k in keys {
+        if let Some(v) = repo.git.config_get(&k).await? {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+struct Update {
+    source: Option<String>,
+    change: RefChange,
+}
+
+fn non_fast_forward(names: &[String]) -> GmError {
+    GmError::new(ErrorCode::Rejected, format!("not a fast-forward: {}", names.join(", ")))
+        .cause("the remote has commits that the pushed commits do not contain")
+        .hint("fetch and integrate them. To replace them on purpose, use --force-with-lease; gm then saves the old commits first")
+}
+
+async fn make_updates(repo: &Repo, dest: &Dest, remote: &Refs, r: &PushRequest) -> Result<Vec<Update>> {
+    for s in &r.refspecs {
+        if s.starts_with('-') || s.contains(['\n', '\0']) {
+            return err(ErrorCode::Usage, format!("invalid refspec: {s:?}"));
+        }
+    }
+    let updates = if dest.url.is_native() {
+        updates_from_git(repo, dest, remote, r).await?
+    } else {
+        updates_from_refspecs(repo, remote, r).await?
+    };
+    for u in &updates {
+        check_ref_name(&u.change.name)?;
+    }
+    Ok(updates)
+}
+
+/// Lets Git resolve refspecs and `push.default`.
+async fn updates_from_git(repo: &Repo, dest: &Dest, remote: &Refs, r: &PushRequest) -> Result<Vec<Update>> {
+    let mut args: Vec<String> = [
+        "push",
+        "--dry-run",
+        "--porcelain",
+        "--no-verify",
+        "--recurse-submodules=no",
+    ]
+    .map(Into::into)
+    .into();
+    for (on, flag) in [
+        (r.force || r.purge_sensitive, "--force"),
+        (r.delete, "--delete"),
+        (r.all, "--all"),
+        (r.tags, "--tags"),
+        (r.follow_tags, "--follow-tags"),
+        // Accepted here so that a branch without upstream can be pushed with -u.
+        (r.set_upstream, "--set-upstream"),
+    ] {
+        if on {
+            args.push(flag.into());
+        }
+    }
+    for l in &r.force_with_lease {
+        args.push(if l.is_empty() {
+            "--force-with-lease".into()
+        } else {
+            format!("--force-with-lease={l}")
+        });
+    }
+    args.push("--".into());
+    args.push(dest.push_arg.clone());
+    args.extend(r.refspecs.iter().cloned());
+    let out = repo.git.cmd(args).output().await?;
+    let results = transfer::parse_porcelain(&out.text());
+    let refused: Vec<_> = results.iter().filter(|x| x.flag == '!').collect();
+    if !refused.is_empty() {
+        if refused.iter().any(|x| x.summary.contains("stale info")) {
+            return Err(GmError::new(
+                ErrorCode::RemoteChanged,
+                "the remote is not in the state that --force-with-lease expects",
+            )
+            .details(serde_json::json!({ "refused": refused }))
+            .hint("fetch and review the remote commits, then retry"));
+        }
+        let names: Vec<String> = refused.iter().map(|x| x.name.clone()).collect();
+        return Err(non_fast_forward(&names).details(serde_json::json!({ "refused": refused })));
+    }
+    if !out.ok() {
+        return Err(git_error("git push --dry-run", &out.stderr).target(&dest.name));
+    }
+    let mut updates = vec![];
+    for x in results.into_iter().filter(|x| x.flag != '=') {
+        let new = if x.flag == '-' {
+            None
+        } else {
+            Some(
+                repo.git
+                    .rev_parse(&x.source)
+                    .await?
+                    .ok_or_else(|| GmError::new(ErrorCode::GitFailed, format!("cannot resolve {}", x.source)))?,
+            )
+        };
+        updates.push(update(repo, remote, x.name, new, Some(x.source)).await?);
+    }
+    Ok(updates)
+}
+
+async fn update(
+    repo: &Repo,
+    remote: &Refs,
+    name: String,
+    new: Option<String>,
+    source: Option<String>,
+) -> Result<Update> {
+    let old = remote.get(&name).cloned();
+    let destructive = is_destructive(repo, &name, old.as_deref(), new.as_deref()).await?;
+    Ok(Update {
+        source: source.filter(|s| !s.is_empty()),
+        change: RefChange {
+            name,
+            old,
+            new,
+            destructive,
+        },
+    })
+}
+
+/// Remote helpers do not support `--dry-run` reliably, so only plain refspecs are accepted.
+async fn updates_from_refspecs(repo: &Repo, remote: &Refs, r: &PushRequest) -> Result<Vec<Update>> {
+    let mut wanted: Vec<(bool, String, String)> = vec![];
+    if r.all {
+        wanted.extend(
+            repo.git
+                .local_refs("refs/heads/")
+                .await?
+                .into_keys()
+                .map(|n| (r.force, n.clone(), n)),
+        );
+    }
+    if r.tags {
+        wanted.extend(
+            repo.git
+                .local_refs("refs/tags/")
+                .await?
+                .into_keys()
+                .map(|n| (r.force, n.clone(), n)),
+        );
+    }
+    let head = current_branch(repo).await?;
+    if r.refspecs.is_empty() && !r.all && !r.tags {
+        let b = head
+            .clone()
+            .ok_or_else(|| GmError::new(ErrorCode::Usage, "HEAD is detached; name the branch to push"))?;
+        wanted.push((r.force, b.clone(), b));
+    }
+    for spec in &r.refspecs {
+        let (plus, body) = spec.strip_prefix('+').map_or((false, spec.as_str()), |b| (true, b));
+        if body.contains('*') {
+            return err(
+                ErrorCode::Unsupported,
+                "wildcard refspecs are not supported for this kind of remote; use --all or --tags",
+            );
+        }
+        let (source, target) = match body.split_once(':') {
+            Some((s, d)) => (s.to_owned(), d.to_owned()),
+            None if r.delete => (String::new(), body.to_owned()),
+            None => (body.to_owned(), String::new()),
+        };
+        let full_source = if source.is_empty() {
+            String::new()
+        } else if source == "HEAD" && target.is_empty() {
+            head.clone()
+                .ok_or_else(|| GmError::new(ErrorCode::Usage, "HEAD is detached; name the target branch"))?
+        } else {
+            repo.git
+                .ok([
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    "--verify",
+                    "--end-of-options",
+                    &source,
+                ])
+                .await
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(source)
+        };
+        let full_target = if target.is_empty() {
+            full_source.clone()
+        } else if target.starts_with("refs/") {
+            target
+        } else if remote.contains_key(&format!("refs/tags/{target}")) || full_source.starts_with("refs/tags/") {
+            format!("refs/tags/{target}")
+        } else {
+            format!("refs/heads/{target}")
+        };
+        wanted.push((plus || r.force, full_source, full_target));
+    }
+    let mut updates = vec![];
+    let mut refused = vec![];
+    for (force, source, name) in wanted {
+        let new = if source.is_empty() {
+            None
+        } else {
+            Some(
+                repo.git
+                    .rev_parse(&source)
+                    .await?
+                    .ok_or_else(|| GmError::new(ErrorCode::NotFound, format!("no such commit or ref: {source}")))?,
+            )
+        };
+        if new.is_none() && !remote.contains_key(&name) {
+            return err(ErrorCode::NotFound, format!("{name} does not exist on the remote"));
+        }
+        if new.is_some() && remote.get(&name) == new.as_ref() {
+            continue;
+        }
+        let u = update(repo, remote, name, new, Some(source)).await?;
+        if u.change.destructive
+            && u.change.new.is_some()
+            && !force
+            && r.force_with_lease.is_empty()
+            && !r.purge_sensitive
+        {
+            refused.push(u.change.name.clone());
+        }
+        updates.push(u);
+    }
+    if refused.is_empty() {
+        Ok(updates)
+    } else {
+        Err(non_fast_forward(&refused))
+    }
+}
+
+fn plan_id(url: &str, mode: &str, changes: &[RefChange]) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("gm-plan-1\0{url}\0{mode}\0"));
+    let mut list: Vec<String> = changes
+        .iter()
+        .map(|c| {
+            format!(
+                "{}\0{}\0{}\0",
+                c.name,
+                c.old.as_deref().unwrap_or("-"),
+                c.new.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    list.sort();
+    list.iter().for_each(|l| h.update(l));
+    hex::encode(&h.finalize()[..8])
+}
+
+fn exposure(
+    primary: Visibility,
+    target: Visibility,
+    allowed: bool,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if primary == Visibility::Unknown && target == Visibility::Unknown {
+        warnings.push(format!("gm does not know whether {name} is private; set it with `gm config set primary_visibility` or `gm backup add --visibility`"));
+        return Ok(());
+    }
+    policy::check_exposure(primary, target, allowed, name)
+}
+
+pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -> Result<PushOutcome> {
+    let _lock = repo.lock(&ctx.paths)?;
+    let mut warnings = vec![];
+    for id in journal::recover(ctx, repo)? {
+        warnings.push(format!(
+            "operation {id} was interrupted earlier; see `gm history show {id}`"
+        ));
+    }
+    let (dest, declared, is_primary) = resolve_destination(ctx, registry, repo, r.destination.as_deref()).await?;
+    let d = dest.provider.descriptor();
+    require_enabled(ctx, d)?;
+    d.require(Capability::Push)?;
+    if dest.url.scheme == crate::bundle_remote::SCHEME {
+        return Err(GmError::new(
+            ErrorCode::Unsupported,
+            "an rclone bundle is a backup target, not a Git remote",
+        )
+        .hint("add it with `gm backup add` and run `gm sync`"));
+    }
+
+    let remote = transfer::read_refs(repo, &dest).await?;
+    let updates = make_updates(repo, &dest, &remote, r).await?;
+    let changes: Vec<RefChange> = updates.iter().map(|u| u.change.clone()).collect();
+    let destructive = changes.iter().any(|c| c.destructive);
+    if destructive {
+        d.require(Capability::ForcePush)?;
+        if changes.iter().any(|c| c.new.is_none()) {
+            d.require(Capability::BranchDelete)?;
+        }
+    }
+    if changes.iter().any(|c| c.name.starts_with("refs/tags/")) {
+        d.require(Capability::Tags)?;
+    }
+    if r.purge_sensitive && !destructive && !changes.is_empty() {
+        return err(
+            ErrorCode::Usage,
+            "--purge-sensitive removes commits, but this push would not remove any",
+        );
+    }
+
+    let visibility = policy::visibility(ctx, dest.provider.as_ref(), &dest.url, declared, &mut warnings).await;
+    if !is_primary && changes.iter().any(|c| c.new.is_some()) {
+        let config = repo.config()?;
+        if repo.remote_url(&config.primary).await.is_ok() {
+            let primary = policy::primary_visibility(ctx, registry, repo, &config, &mut warnings).await?;
+            exposure(primary, visibility, r.allow_public, &dest.name, &mut warnings)?;
+        }
+    }
+
+    let rescue = match (destructive, r.purge_sensitive, r.local_rescue_only) {
+        (false, ..) => "none_needed",
+        (_, true, _) => "encrypted_backup",
+        (_, _, true) => "local",
+        _ => "remote",
+    };
+    let plan = Plan {
+        id: plan_id(dest.url.as_str(), rescue, &changes),
+        destination: dest.name.clone(),
+        url: dest.url.display(),
+        provider: d.id.into(),
+        visibility,
+        changes: changes.clone(),
+        destructive,
+        purge_sensitive: r.purge_sensitive,
+        rescue,
+    };
+    let mut outcome = PushOutcome {
+        plan,
+        up_to_date: changes.is_empty(),
+        dry_run: r.dry_run,
+        scan: None,
+        operation: None,
+        parts: 0,
+        verified: false,
+        purge_report: None,
+        is_primary,
+        warnings,
+    };
+    if changes.is_empty() {
+        outcome.verified = true;
+        if r.set_upstream && !r.dry_run {
+            set_upstream(repo, &dest, r, &[]).await?;
+        }
+        return Ok(outcome);
+    }
+
+    let new: Refs = changes
+        .iter()
+        .filter_map(|c| Some((c.name.clone(), c.new.clone()?)))
+        .collect();
+    Taint::load(ctx, repo)?.refuse(repo, &new, "the push").await?;
+    if !new.is_empty() {
+        let include: Vec<String> = new.values().cloned().collect();
+        // A purge checks the whole history again, not only the new part.
+        let exclude = if r.purge_sensitive {
+            vec![]
+        } else {
+            repo.git.existing(remote.values()).await?
+        };
+        let mut report = scan::scan(ctx, repo, &include, &exclude, visibility.exposes()).await?;
+        outcome.warnings.append(&mut report.warnings);
+        if report.lfs_pointers > 0 {
+            lfs_notice(d, &report, &mut outcome.warnings)?;
+        }
+        if !report.findings.is_empty() {
+            return Err(scan::secrets_error(&report).target(&dest.name));
+        }
+        outcome.scan = Some(report);
+    }
+    if r.dry_run {
+        return Ok(outcome);
+    }
+    if (destructive || r.purge_sensitive) && r.confirm.as_deref() != Some(outcome.plan.id.as_str()) {
+        let stale = r.confirm.is_some();
+        return Err(GmError::new(
+            ErrorCode::ConfirmationRequired,
+            if stale {
+                "the confirmation does not match this plan; the remote or the local refs changed"
+            } else {
+                "this push replaces or deletes commits on the remote and needs confirmation"
+            },
+        )
+        .target(&dest.name)
+        .details(serde_json::json!({ "plan": outcome.plan }))
+        .hint(format!(
+            "review the plan, then repeat the command with --confirm {}",
+            outcome.plan.id
+        )));
+    }
+
+    let kind = if r.purge_sensitive { "purge" } else { "push" };
+    let mut journal = Journal::begin(ctx, repo, kind, &dest.name, &dest.url.display(), changes.clone())?;
+    let options = Options {
+        remote_rescue: !r.local_rescue_only,
+        no_rescue: r.purge_sensitive,
+        no_verify: r.no_verify,
+        atomic: r.atomic,
+        push_options: r.push_options.clone(),
+    };
+    let result = if r.purge_sensitive {
+        purge(ctx, repo, &dest, &remote, &changes, &options, &mut journal)
+            .await
+            .map(|(a, p)| (a, Some(p)))
+    } else {
+        transfer::apply(ctx, repo, &dest, &remote, &changes, &options, &mut journal)
+            .await
+            .map(|a| (a, None))
+    };
+    match result {
+        Ok((applied, report)) => {
+            outcome.parts = applied.parts;
+            outcome.verified = applied.verified;
+            outcome.warnings.extend(applied.warnings);
+            outcome.purge_report = report;
+            if r.set_upstream {
+                set_upstream(repo, &dest, r, &updates).await?;
+            }
+            let status = if applied.verified {
+                Status::Succeeded
+            } else {
+                Status::Partial
+            };
+            outcome.operation = Some(journal.finish(status, None)?);
+            Ok(outcome)
+        }
+        Err(e) => {
+            let id = journal.op.id.clone();
+            let status =
+                if e.code == ErrorCode::PartialFailure || journal.op.steps.iter().any(|s| s.name == "push" && s.ok) {
+                    Status::Partial
+                } else {
+                    Status::Failed
+                };
+            journal.finish(status, Some(&e))?;
+            let mut details = e.details.clone().unwrap_or_else(|| serde_json::json!({}));
+            if let Some(o) = details.as_object_mut() {
+                o.insert("operation".into(), id.into());
+            }
+            Err(e.details(details))
+        }
+    }
+}
+
+fn lfs_notice(d: &crate::provider::Descriptor, report: &ScanReport, warnings: &mut Vec<String>) -> Result<()> {
+    if let Support::No(reason) = d.support(Capability::Lfs) {
+        return Err(GmError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "the push contains {} Git LFS pointer(s), but {} cannot store LFS files",
+                report.lfs_pointers, d.name
+            ),
+        )
+        .cause(reason)
+        .hint("clones from this service would miss the file contents; use a service with LFS support"));
+    }
+    warnings.push(format!(
+        "{} Git LFS pointer(s) found: gm did not scan the LFS files. The git-lfs pre-push hook uploads them; run `git lfs push` if it is not installed",
+        report.lfs_pointers
+    ));
+    Ok(())
+}
+
+async fn set_upstream(repo: &Repo, dest: &Dest, r: &PushRequest, updates: &[Update]) -> Result<()> {
+    let mut pairs: Vec<(String, String)> = updates
+        .iter()
+        .filter(|u| u.change.new.is_some())
+        .filter_map(|u| Some((u.source.clone()?, u.change.name.clone())))
+        .collect();
+    if pairs.is_empty() && r.refspecs.len() <= 1 {
+        // Already up to date: the branch still gets its upstream, as with Git.
+        let head = current_branch(repo).await?;
+        let spec = r
+            .refspecs
+            .first()
+            .map(String::as_str)
+            .unwrap_or("HEAD")
+            .trim_start_matches('+');
+        let (s, t) = spec.split_once(':').unwrap_or((spec, spec));
+        let full = |x: &str| {
+            if x == "HEAD" {
+                head.clone()
+            } else if x.starts_with("refs/") {
+                Some(x.to_owned())
+            } else {
+                Some(format!("refs/heads/{x}"))
+            }
+        };
+        if let (Some(s), Some(t)) = (full(s), full(t)) {
+            pairs.push((s, t));
+        }
+    }
+    for (source, name) in pairs {
+        let source = repo
+            .git
+            .ok(["rev-parse", "--symbolic-full-name", &source])
+            .await
+            .unwrap_or_default();
+        if let (Some(branch), true) = (source.strip_prefix("refs/heads/"), name.starts_with("refs/heads/")) {
+            repo.git
+                .ok(["config", "--local", &format!("branch.{branch}.remote"), &dest.push_arg])
+                .await?;
+            repo.git
+                .ok(["config", "--local", &format!("branch.{branch}.merge"), &name])
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn purge(
+    ctx: &Ctx,
+    repo: &Repo,
+    dest: &Dest,
+    remote: &Refs,
+    changes: &[RefChange],
+    options: &Options,
+    journal: &mut Journal,
+) -> Result<(transfer::Applied, PurgeReport)> {
+    let old: Vec<(String, String)> = changes
+        .iter()
+        .filter(|c| c.destructive)
+        .filter_map(|c| Some((c.name.clone(), c.old.clone()?)))
+        .collect();
+    let id = journal.op.id.clone();
+    // The old commits are needed locally for the backup. These refs are removed afterwards.
+    let pins = transfer::pin_remote_commits(repo, dest.url.as_str(), &old, &format!("refs/gm/purge/{id}")).await?;
+    let extra: Refs = old.iter().cloned().collect();
+    let backup = crate::backup::create(ctx, repo, &extra, "before removing sensitive history", true).await;
+    let removed = match &backup {
+        Ok(_) => {
+            let include: Vec<String> = old.iter().map(|(_, o)| o.clone()).collect();
+            let exclude: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
+            repo.git.commits(&include, &exclude).await
+        }
+        Err(_) => Ok(vec![]),
+    };
+    for p in &pins {
+        repo.git.delete_ref(p).await?;
+    }
+    let backup = backup.map_err(|e| {
+        let mut e = e;
+        e.message = format!("{}; the sensitive history was not touched", e.message);
+        e
+    })?;
+    let removed = removed?;
+    journal.op.backup = Some(backup.id.clone());
+    journal.step("create_encrypted_backup", true, Some(backup.verified.clone()))?;
+
+    // Recorded first: even if this process dies, no later step may copy these commits.
+    Taint::add(ctx, repo, &id, &removed)?;
+    let applied = match transfer::apply(ctx, repo, dest, remote, changes, options, journal).await {
+        Ok(a) => a,
+        Err(e) => {
+            let unchanged = repo
+                .git
+                .ls_remote(dest.url.as_str())
+                .await
+                .is_ok_and(|now| now == *remote);
+            if unchanged {
+                Taint::remove(ctx, repo, &id)?;
+            }
+            return Err(e);
+        }
+    };
+    let taint = Taint::load(ctx, repo)?;
+    let (remaining, unchecked) = match repo.git.ls_remote(dest.url.as_str()).await {
+        Ok(after) => taint.affected(repo, &after).await?,
+        Err(_) => (vec![], vec!["(the remote could not be read)".into()]),
+    };
+    let (local, _) = taint.affected(repo, &repo.git.local_refs("refs/").await?).await?;
+    let mut others = vec![];
+    for b in &repo.config()?.backups {
+        if b.url == dest.url.as_str() {
+            continue;
+        }
+        let state = crate::sync::load_state(ctx, repo, &b.name)?;
+        let known: Refs = state.map(|s| s.refs).unwrap_or_default();
+        let (hit, _) = taint.affected(repo, &known).await?;
+        others.push(serde_json::json!({
+            "target": b.name,
+            "contains_removed_commits": if known.is_empty() { None } else { Some(!hit.is_empty()) },
+            "refs": hit,
+            "based_on": "the last synchronisation recorded by gm",
+        }));
+    }
+    let mut actions = vec![
+        "Revoke and replace every exposed credential now. Removing history does not make a leaked credential safe again.".to_owned(),
+        "Ask the hosting service to delete cached commits and pull-request refs; a normal push cannot remove them.".into(),
+        "Assume that clones, forks, archives and decentralised networks keep the old commits. gm cannot delete those copies.".into(),
+        format!("Keep or destroy the encrypted local backup {} yourself. gm never uploads it.", backup.id),
+    ];
+    if !remaining.is_empty() {
+        actions.push("Clean the refs in `remaining_remote_refs` the same way.".into());
+    }
+    if others.iter().any(|o| o["contains_removed_commits"] != false) {
+        actions.push("Repeat the purge for each backup target: `gm push <target> --purge-sensitive <refs>`. `gm sync` refuses to touch them until then.".into());
+    }
+    if !local.is_empty() {
+        actions.push("Local refs, reflogs and other clones still contain the old commits; delete them when they are no longer needed.".into());
+    }
+    journal.op.note = Some("removed commits are blocked from later pushes and synchronisation".into());
+    Ok((
+        applied,
+        PurgeReport {
+            encrypted_backup: backup.id,
+            removed_commits: removed.len(),
+            remaining_remote_refs: remaining,
+            unchecked_remote_refs: unchecked,
+            local_refs: local,
+            other_targets: others,
+            required_actions: actions,
+        },
+    ))
+}

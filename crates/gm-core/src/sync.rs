@@ -1,0 +1,588 @@
+//! Copies the primary remote to every backup target. Targets are independent: one failure
+//! never stops the others, and nothing is ever deleted from a target.
+
+use crate::bundle_remote;
+use crate::config::{BackupTarget, Visibility};
+use crate::ctx::Ctx;
+use crate::error::{ErrorCode, GmError, Result, err};
+use crate::fsutil::{read_json, write_json};
+use crate::git::{Refs, Repo};
+use crate::journal::{self, Journal, RefChange, Status, now};
+use crate::policy::{self, Taint};
+use crate::provider::{Capability, Registry, Support, require_enabled};
+use crate::remote_url::RemoteUrl;
+use crate::scan;
+use crate::transfer::{self, Dest, Options, is_rescue_ref};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{Mutex, Semaphore};
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncRequest {
+    /// Empty means every enabled target.
+    pub targets: Vec<String>,
+    /// Only targets whose last synchronisation did not succeed.
+    pub retry_failed: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetStatus {
+    Synced,
+    UpToDate,
+    Planned,
+    Failed,
+    /// A synchronisation started and never finished.
+    Running,
+    Never,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetState {
+    pub target: String,
+    pub status: TargetStatus,
+    pub last_attempt: String,
+    pub last_success: Option<String>,
+    /// Refs on the target after the last success.
+    #[serde(default)]
+    pub refs: Refs,
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetReport {
+    pub target: String,
+    pub provider: String,
+    pub url: String,
+    pub status: TargetStatus,
+    pub changes: Vec<RefChange>,
+    /// Refs that the primary does not have. Kept on purpose.
+    pub extra_refs: Vec<String>,
+    pub operation: Option<String>,
+    pub attempts: u32,
+    pub warnings: Vec<String>,
+    pub error: Option<GmError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncReport {
+    pub primary: String,
+    pub primary_refs: usize,
+    pub dry_run: bool,
+    pub targets: Vec<TargetReport>,
+    pub warnings: Vec<String>,
+}
+
+impl SyncReport {
+    pub fn failed(&self) -> Vec<&TargetReport> {
+        self.targets
+            .iter()
+            .filter(|t| t.status == TargetStatus::Failed)
+            .collect()
+    }
+}
+
+fn state_path(ctx: &Ctx, repo: &Repo, target: &str) -> PathBuf {
+    repo.state_dir(&ctx.paths).join("sync").join(format!("{target}.json"))
+}
+pub fn load_state(ctx: &Ctx, repo: &Repo, target: &str) -> Result<Option<TargetState>> {
+    read_json(&state_path(ctx, repo, target))
+}
+pub fn forget_state(ctx: &Ctx, repo: &Repo, target: &str) {
+    let _ = std::fs::remove_file(state_path(ctx, repo, target));
+}
+
+/// Fetches the primary's branches and tags into `refs/gm/primary/`.
+async fn snapshot(ctx: &Ctx, repo: &Repo, primary: &str) -> Result<Refs> {
+    let raw = repo.remote_url(primary).await?;
+    RemoteUrl::parse(&raw, &ctx.config.security.allowed_schemes)?;
+    // An empty answer must never look like "everything was deleted".
+    let listed = repo.git.ls_remote(&raw).await.map_err(|e| e.target(primary))?;
+    if listed.is_empty() {
+        return Err(GmError::new(ErrorCode::Rejected, format!("the primary remote {primary} has no branches or tags"))
+            .hint("the repository may have been deleted or recreated. Nothing was changed on the backups; restore from one with `gm restore`"));
+    }
+    let mut attempts = 0;
+    transfer::with_retries(ctx, &mut attempts, || async {
+        repo.git
+            .ok([
+                "fetch",
+                "--quiet",
+                "--prune",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--no-recurse-submodules",
+                "--",
+                &raw,
+                "+refs/heads/*:refs/gm/primary/heads/*",
+                "+refs/tags/*:refs/gm/primary/tags/*",
+            ])
+            .await
+    })
+    .await
+    .map_err(|e| e.target(primary))?;
+    let prefix = &ctx.config.backup.rescue_prefix;
+    let refs: Refs = repo
+        .git
+        .local_refs("refs/gm/primary/")
+        .await?
+        .into_iter()
+        .map(|(n, o)| (n.replacen("refs/gm/primary/", "refs/", 1), o))
+        .filter(|(n, _)| !is_rescue_ref(prefix, n))
+        .collect();
+    if refs.is_empty() {
+        return err(ErrorCode::Rejected, "the primary remote has nothing to synchronise");
+    }
+    Ok(refs)
+}
+
+fn select(ctx: &Ctx, repo: &Repo, all: &[BackupTarget], r: &SyncRequest) -> Result<Vec<BackupTarget>> {
+    for t in &r.targets {
+        if !all.iter().any(|b| b.name == *t) {
+            return Err(GmError::new(ErrorCode::NotFound, format!("no such backup target: {t}"))
+                .hint("`gm backup list` shows the targets"));
+        }
+    }
+    let mut chosen = vec![];
+    for b in all {
+        if !(r.targets.is_empty() && b.enabled || r.targets.contains(&b.name)) {
+            continue;
+        }
+        if r.retry_failed {
+            let state = load_state(ctx, repo, &b.name)?;
+            if state.is_some_and(|s| matches!(s.status, TargetStatus::Synced | TargetStatus::UpToDate)) {
+                continue;
+            }
+        }
+        chosen.push(b.clone());
+    }
+    Ok(chosen)
+}
+
+pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -> Result<SyncReport> {
+    let _lock = repo.lock(&ctx.paths)?;
+    let mut warnings: Vec<String> = journal::recover(ctx, repo)?
+        .into_iter()
+        .map(|id| format!("operation {id} was interrupted earlier; see `gm history show {id}`"))
+        .collect();
+    let config = repo.config()?;
+    let targets = select(ctx, repo, &config.backups, r)?;
+    if targets.is_empty() {
+        return Ok(SyncReport {
+            primary: config.primary,
+            primary_refs: 0,
+            dry_run: r.dry_run,
+            targets: vec![],
+            warnings,
+        });
+    }
+    let source = match prepare(ctx, repo, &config.primary).await {
+        Ok(s) => s,
+        Err(e) => {
+            // Remembered, so that `--retry-failed` picks the targets up again.
+            for t in &targets {
+                record(ctx, repo, &t.name, TargetStatus::Failed, None, Some(&e))?;
+            }
+            return Err(e);
+        }
+    };
+    let primary_visibility = policy::primary_visibility(ctx, registry, repo, &config, &mut warnings).await?;
+
+    let slots = Arc::new(Semaphore::new(ctx.config.network.jobs));
+    let scanning = Arc::new(Mutex::new(()));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, target) in targets.iter().cloned().enumerate() {
+        let job = Job {
+            ctx: ctx.clone(),
+            registry: registry.clone(),
+            repo: repo.clone(),
+            source: source.clone(),
+            primary_visibility,
+            scanning: scanning.clone(),
+            dry_run: r.dry_run,
+            target,
+        };
+        let slots = slots.clone();
+        tasks.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            (index, job.run().await)
+        });
+    }
+    let mut reports: Vec<Option<TargetReport>> = targets.iter().map(|_| None).collect();
+    while let Some(done) = tasks.join_next().await {
+        let (index, report) =
+            done.map_err(|e| GmError::new(ErrorCode::Internal, "a synchronisation task stopped").cause(e))?;
+        reports[index] = Some(report);
+    }
+    Ok(SyncReport {
+        primary: config.primary,
+        primary_refs: source.len(),
+        dry_run: r.dry_run,
+        targets: reports.into_iter().flatten().collect(),
+        warnings,
+    })
+}
+
+async fn prepare(ctx: &Ctx, repo: &Repo, primary: &str) -> Result<Refs> {
+    let source = snapshot(ctx, repo, primary).await?;
+    Taint::load(ctx, repo)?
+        .refuse(repo, &source, "the primary remote")
+        .await?;
+    Ok(source)
+}
+
+fn record(
+    ctx: &Ctx,
+    repo: &Repo,
+    name: &str,
+    status: TargetStatus,
+    refs: Option<Refs>,
+    error: Option<&GmError>,
+) -> Result<()> {
+    let old = load_state(ctx, repo, name).ok().flatten();
+    let time = now();
+    let good = matches!(status, TargetStatus::Synced | TargetStatus::UpToDate);
+    write_json(
+        &state_path(ctx, repo, name),
+        &TargetState {
+            target: name.into(),
+            status,
+            last_success: if good {
+                Some(time.clone())
+            } else {
+                old.as_ref().and_then(|o| o.last_success.clone())
+            },
+            last_attempt: time,
+            refs: refs.or_else(|| old.map(|o| o.refs)).unwrap_or_default(),
+            error: error.and_then(|e| serde_json::to_value(e).ok()),
+        },
+    )
+}
+
+struct Job {
+    ctx: Ctx,
+    registry: Registry,
+    repo: Repo,
+    source: Refs,
+    primary_visibility: Visibility,
+    scanning: Arc<Mutex<()>>,
+    dry_run: bool,
+    target: BackupTarget,
+}
+
+impl Job {
+    async fn run(self) -> TargetReport {
+        let mut report = TargetReport {
+            target: self.target.name.clone(),
+            provider: self.target.provider.clone(),
+            url: self.target.url.clone(),
+            status: TargetStatus::Running,
+            changes: vec![],
+            extra_refs: vec![],
+            operation: None,
+            attempts: 0,
+            warnings: vec![],
+            error: None,
+        };
+        let name = self.target.name.clone();
+        let result = if self.dry_run {
+            self.attempt(&mut report).await
+        } else {
+            match record(&self.ctx, &self.repo, &name, TargetStatus::Running, None, None) {
+                Ok(()) => self.attempt(&mut report).await,
+                Err(e) => Err(e),
+            }
+        };
+        let (status, refs, error) = match result {
+            Ok((status, refs)) => (status, refs, None),
+            Err(e) => (TargetStatus::Failed, None, Some(e.target(&name))),
+        };
+        report.status = status;
+        if !self.dry_run
+            && let Err(e) = record(&self.ctx, &self.repo, &name, status, refs, error.as_ref())
+        {
+            report.warnings.push(format!("the result could not be recorded: {e}"));
+        }
+        report.error = error;
+        report
+    }
+
+    async fn attempt(&self, report: &mut TargetReport) -> Result<(TargetStatus, Option<Refs>)> {
+        let (ctx, repo) = (&self.ctx, &self.repo);
+        let url = RemoteUrl::parse(&self.target.url, &ctx.config.security.allowed_schemes)?;
+        let provider = self.registry.get(&self.target.provider)?;
+        let d = provider.descriptor();
+        require_enabled(ctx, d)?;
+        d.require(Capability::Push)?;
+        let visibility = policy::visibility(
+            ctx,
+            provider.as_ref(),
+            &url,
+            self.target.visibility,
+            &mut report.warnings,
+        )
+        .await;
+        policy::check_exposure(
+            self.primary_visibility,
+            visibility,
+            self.target.allow_public,
+            &self.target.name,
+        )?;
+
+        if url.scheme == bundle_remote::SCHEME {
+            return self.bundle(&url, visibility, report).await;
+        }
+        let dest = Dest {
+            name: self.target.name.clone(),
+            provider: provider.clone(),
+            push_arg: url.as_str().into(),
+            url,
+        };
+        let mut source = self.source.clone();
+        if let Support::No(reason) = d.support(Capability::Tags) {
+            let before = source.len();
+            source.retain(|n, _| !n.starts_with("refs/tags/"));
+            if source.len() != before {
+                report.warnings.push(format!("tags were not copied: {reason}"));
+            }
+        }
+        let remote = transfer::with_retries(ctx, &mut report.attempts, || transfer::read_refs(repo, &dest)).await?;
+        let mut diff = transfer::diff(repo, &source, &remote).await?;
+        let prefix = &ctx.config.backup.rescue_prefix;
+        report.extra_refs = diff
+            .extra
+            .keys()
+            .filter(|n| !is_rescue_ref(prefix, n))
+            .cloned()
+            .collect();
+        report.changes = diff.changes.clone();
+        if diff.changes.is_empty() {
+            return Ok((TargetStatus::UpToDate, Some(remote)));
+        }
+        if diff.changes.iter().any(|c| c.destructive) {
+            d.require(Capability::ForcePush)?;
+            let old: Refs = diff
+                .changes
+                .iter()
+                .filter(|c| c.destructive)
+                .filter_map(|c| Some((c.name.clone(), c.old.clone()?)))
+                .collect();
+            let (hit, _) = Taint::load(ctx, repo)?.affected(repo, &old).await?;
+            if !hit.is_empty() {
+                return Err(GmError::new(ErrorCode::TaintedHistory, "this backup still holds history that was purged from another remote")
+                    .details(serde_json::json!({ "refs": hit }))
+                    .hint(format!("clean it with `gm push {} --purge-sensitive <branch>`; a normal synchronisation would copy the old commits into a rescue ref", self.target.name)));
+            }
+        }
+        self.scan(&diff.changes, &remote, visibility, d, report).await?;
+        if self.dry_run {
+            return Ok((TargetStatus::Planned, None));
+        }
+
+        let mut journal = Journal::begin(
+            ctx,
+            repo,
+            "sync",
+            &self.target.name,
+            &dest.url.display(),
+            diff.changes.clone(),
+        )?;
+        report.operation = Some(journal.op.id.clone());
+        let options = Options {
+            remote_rescue: true,
+            no_verify: true,
+            ..Default::default()
+        };
+        let mut current = remote;
+        loop {
+            match transfer::apply(ctx, repo, &dest, &current, &diff.changes, &options, &mut journal).await {
+                Ok(applied) => {
+                    report.warnings.extend(applied.warnings);
+                    let after = repo
+                        .git
+                        .ls_remote(dest.url.as_str())
+                        .await
+                        .unwrap_or_else(|_| source.clone());
+                    if !applied.verified {
+                        let e = GmError::new(
+                            ErrorCode::PartialFailure,
+                            "the target does not show the expected commits after the push",
+                        );
+                        journal.finish(Status::Partial, Some(&e))?;
+                        return Err(e);
+                    }
+                    journal.finish(Status::Succeeded, None)?;
+                    return Ok((TargetStatus::Synced, Some(after)));
+                }
+                Err(e) if e.code == ErrorCode::Network && report.attempts <= ctx.config.network.retries => {
+                    report.attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(1 << report.attempts.min(5))).await;
+                    // A lost connection may hide a success, so compare again.
+                    match repo.git.ls_remote(dest.url.as_str()).await {
+                        Ok(r) => current = r,
+                        Err(_) => {
+                            journal.finish(Status::Failed, Some(&e))?;
+                            return Err(e);
+                        }
+                    }
+                    diff = transfer::diff(repo, &source, &current).await?;
+                }
+                Err(e) => {
+                    let status = if e.code == ErrorCode::PartialFailure {
+                        Status::Partial
+                    } else {
+                        Status::Failed
+                    };
+                    journal.finish(status, Some(&e))?;
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    async fn scan(
+        &self,
+        changes: &[RefChange],
+        remote: &Refs,
+        visibility: Visibility,
+        d: &crate::provider::Descriptor,
+        report: &mut TargetReport,
+    ) -> Result<()> {
+        // One at a time: the second target then finds most objects in the cache.
+        let _turn = self.scanning.lock().await;
+        let include: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
+        let exclude = self.repo.git.existing(remote.values()).await?;
+        let mut result = scan::scan(&self.ctx, &self.repo, &include, &exclude, visibility.exposes()).await?;
+        report.warnings.append(&mut result.warnings);
+        if result.lfs_pointers > 0 {
+            report.warnings.push(match d.support(Capability::Lfs) {
+                Support::No(reason) => format!(
+                    "the contents of {} Git LFS file(s) are not in this backup: {reason}",
+                    result.lfs_pointers
+                ),
+                _ => format!(
+                    "the contents of {} Git LFS file(s) were not copied; run `git lfs push --all {}`",
+                    result.lfs_pointers, self.target.url
+                ),
+            });
+        }
+        if result.findings.is_empty() {
+            Ok(())
+        } else {
+            Err(scan::secrets_error(&result))
+        }
+    }
+
+    async fn bundle(
+        &self,
+        url: &RemoteUrl,
+        visibility: Visibility,
+        report: &mut TargetReport,
+    ) -> Result<(TargetStatus, Option<Refs>)> {
+        let (ctx, repo) = (&self.ctx, &self.repo);
+        let remote = bundle_remote::Remote::new(ctx, url)?;
+        remote.kind().await?;
+        let manifest = transfer::with_retries(ctx, &mut report.attempts, || remote.manifest()).await?;
+        let last = manifest.bundles.last().map(|b| b.refs.clone()).unwrap_or_default();
+        let diff = transfer::diff(repo, &self.source, &last).await?;
+        report.changes = diff.changes;
+        if report.changes.is_empty() && diff.extra.is_empty() {
+            return Ok((TargetStatus::UpToDate, Some(last)));
+        }
+        if !diff.extra.is_empty() {
+            report.warnings.push(format!(
+                "{} ref(s) are gone from the primary; older bundles keep them",
+                diff.extra.len()
+            ));
+        }
+        let changes = report.changes.clone();
+        let d = self.registry.get(&self.target.provider)?.descriptor();
+        self.scan(&changes, &Refs::new(), visibility, d, report).await?;
+        if self.dry_run {
+            return Ok((TargetStatus::Planned, None));
+        }
+        let mut journal = Journal::begin(ctx, repo, "sync", &self.target.name, &url.display(), changes)?;
+        report.operation = Some(journal.op.id.clone());
+        match remote.upload(ctx, repo, &self.source, &manifest).await {
+            Ok(w) => {
+                report.warnings.extend(w);
+                journal.step("upload_bundle", true, None)?;
+                journal.finish(Status::Succeeded, None)?;
+                Ok((TargetStatus::Synced, Some(self.source.clone())))
+            }
+            Err(e) => {
+                journal.finish(Status::Failed, Some(&e))?;
+                Err(e)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Comparison {
+    pub target: String,
+    pub enabled: bool,
+    pub state: Option<TargetState>,
+    /// `in_sync`, `behind`, `unreachable` or `not_checked`.
+    pub live: &'static str,
+    pub changes: Vec<RefChange>,
+    pub extra_refs: Vec<String>,
+    pub error: Option<GmError>,
+}
+
+/// Compares recorded state with the refs that the remotes have right now. Changes nothing remote.
+pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool) -> Result<Vec<Comparison>> {
+    let _lock = repo.lock(&ctx.paths)?;
+    journal::recover(ctx, repo)?;
+    let config = repo.config()?;
+    let source = if offline || config.backups.is_empty() {
+        None
+    } else {
+        Some(snapshot(ctx, repo, &config.primary).await?)
+    };
+    let mut out = vec![];
+    for b in &config.backups {
+        let mut c = Comparison {
+            target: b.name.clone(),
+            enabled: b.enabled,
+            state: load_state(ctx, repo, &b.name)?,
+            live: "not_checked",
+            changes: vec![],
+            extra_refs: vec![],
+            error: None,
+        };
+        if let Some(source) = &source {
+            match remote_refs(ctx, registry, repo, b).await {
+                Ok(remote) => {
+                    let diff = transfer::diff(repo, source, &remote).await?;
+                    c.live = if diff.changes.is_empty() { "in_sync" } else { "behind" };
+                    c.changes = diff.changes;
+                    c.extra_refs = diff
+                        .extra
+                        .into_keys()
+                        .filter(|n| !is_rescue_ref(&ctx.config.backup.rescue_prefix, n))
+                        .collect();
+                }
+                Err(e) => {
+                    c.live = "unreachable";
+                    c.error = Some(e);
+                }
+            }
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+async fn remote_refs(ctx: &Ctx, registry: &Registry, repo: &Repo, b: &BackupTarget) -> Result<Refs> {
+    require_enabled(ctx, registry.get(&b.provider)?.descriptor())?;
+    let url = RemoteUrl::parse(&b.url, &ctx.config.security.allowed_schemes)?;
+    if url.scheme == bundle_remote::SCHEME {
+        let m = bundle_remote::Remote::new(ctx, &url)?.manifest().await?;
+        return Ok(m.bundles.last().map(|b| b.refs.clone()).unwrap_or_default());
+    }
+    repo.git.ls_remote(url.as_str()).await
+}

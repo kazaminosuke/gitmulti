@@ -1,0 +1,30 @@
+//! Core of gmulti: safe pushes, backups and synchronisation on top of the system's Git.
+//!
+//! The core never prints and never asks. Operations that need a decision return
+//! `confirmation_required` together with the plan.
+
+pub mod archive;
+pub mod backup;
+pub mod bundle_remote;
+pub mod config;
+pub mod ctx;
+pub mod error;
+pub mod exec;
+pub mod fsutil;
+pub mod git;
+pub mod http;
+pub mod journal;
+pub mod paths;
+pub mod policy;
+pub mod provider;
+pub mod push;
+pub mod redact;
+pub mod remote_url;
+pub mod restore;
+pub mod scan;
+pub mod secretstore;
+pub mod sync;
+pub mod transfer;
+
+pub use ctx::Ctx;
+pub use error::{ErrorCode, GmError, Result};

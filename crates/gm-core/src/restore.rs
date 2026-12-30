@@ -1,0 +1,351 @@
+//! Recovery. Always writes to a new local branch or a new directory, never over existing work.
+
+use crate::backup::{self, Meta};
+use crate::bundle_remote;
+use crate::ctx::Ctx;
+use crate::error::{ErrorCode, GmError, Result, err};
+use crate::git::{Git, Refs, Repo, check_ref_name};
+use crate::journal;
+use crate::remote_url::RemoteUrl;
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Restored {
+    pub source: String,
+    pub original_ref: String,
+    pub commit: String,
+    pub branch: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoredDir {
+    pub source: String,
+    pub path: String,
+    pub refs: Refs,
+    pub head: Option<String>,
+}
+
+fn full(name: &str) -> String {
+    if name.starts_with("refs/") {
+        name.into()
+    } else {
+        format!("refs/heads/{name}")
+    }
+}
+
+/// Chooses a ref: the requested one, or the only one there is.
+fn pick<'a>(refs: &'a Refs, wanted: Option<&str>) -> Result<(&'a String, &'a String)> {
+    let found = match wanted {
+        Some(w) => refs
+            .get_key_value(&full(w))
+            .or_else(|| refs.get_key_value(&format!("refs/tags/{w}"))),
+        None if refs.len() == 1 => refs.iter().next(),
+        None => None,
+    };
+    found.ok_or_else(|| {
+        GmError::new(
+            if wanted.is_some() {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::Usage
+            },
+            if wanted.is_some() {
+                "this source does not have that ref"
+            } else {
+                "this source has several refs; choose one with --ref"
+            },
+        )
+        .details(serde_json::json!({ "available": refs.keys().collect::<Vec<_>>() }))
+    })
+}
+
+async fn create_branch(repo: &Repo, source: &str, original: &str, oid: &str, wanted: Option<&str>) -> Result<Restored> {
+    let short = original
+        .trim_start_matches("refs/heads/")
+        .trim_start_matches("refs/tags/");
+    let branch = wanted.map_or_else(
+        || format!("gm-restored/{short}-{}", &oid[..8.min(oid.len())]),
+        str::to_owned,
+    );
+    let full = format!("refs/heads/{branch}");
+    check_ref_name(&full)?;
+    let commit = repo
+        .git
+        .rev_parse(&format!("{oid}^{{commit}}"))
+        .await?
+        .ok_or_else(|| GmError::new(ErrorCode::NotFound, format!("{oid} is not a commit")))?;
+    if let Some(existing) = repo.git.rev_parse(&full).await? {
+        if existing == commit {
+            return Ok(Restored {
+                source: source.into(),
+                original_ref: original.into(),
+                commit,
+                branch,
+                warnings: vec!["the branch already existed".into()],
+            });
+        }
+        return Err(
+            GmError::new(ErrorCode::Rejected, format!("branch {branch} already exists"))
+                .hint("choose another name with --branch"),
+        );
+    }
+    // The empty old value makes Git refuse if the branch appears in the meantime.
+    repo.git.ok(["update-ref", &full, &commit, ""]).await?;
+    Ok(Restored {
+        source: source.into(),
+        original_ref: original.into(),
+        commit,
+        branch,
+        warnings: vec![],
+    })
+}
+
+/// Restores commits that a push or a synchronisation replaced.
+pub async fn from_operation(
+    ctx: &Ctx,
+    repo: &Repo,
+    id: &str,
+    name: Option<&str>,
+    branch: Option<&str>,
+    identity: Option<&Path>,
+) -> Result<Restored> {
+    let _lock = repo.lock(&ctx.paths)?;
+    let op = journal::get(ctx, repo, id)?;
+    if let Some(b) = &op.backup {
+        let meta = backup::get(ctx, repo, b)?;
+        return restore_backup(ctx, repo, &meta, name, branch, identity).await;
+    }
+    let old: Refs = op
+        .rescues
+        .iter()
+        .map(|r| (r.original.clone(), r.commit.clone()))
+        .collect();
+    if old.is_empty() {
+        return Err(GmError::new(ErrorCode::NotFound, "this operation did not replace any commit").target(id));
+    }
+    let (original, oid) = pick(&old, name)?;
+    if !repo.git.has_object(oid).await? {
+        let rescue = op
+            .rescues
+            .iter()
+            .find(|r| &r.original == original)
+            .and_then(|r| r.remote_ref.clone());
+        let Some(r) = rescue else {
+            return Err(GmError::new(
+                ErrorCode::NotFound,
+                "the commit is no longer in this clone and has no rescue ref on the remote",
+            ));
+        };
+        fetch_exact(repo, &op.url, &r, oid).await?;
+    }
+    create_branch(repo, &format!("operation {id}"), original, oid, branch).await
+}
+
+async fn fetch_exact(repo: &Repo, url: &str, name: &str, oid: &str) -> Result<()> {
+    check_ref_name(name)?;
+    repo.git
+        .ok([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            url,
+            name,
+        ])
+        .await?;
+    if repo.git.has_object(oid).await? {
+        Ok(())
+    } else {
+        err(
+            ErrorCode::RemoteChanged,
+            format!("{name} no longer points to the saved commit"),
+        )
+    }
+}
+
+pub async fn from_backup(
+    ctx: &Ctx,
+    repo: &Repo,
+    id: &str,
+    name: Option<&str>,
+    branch: Option<&str>,
+    identity: Option<&Path>,
+) -> Result<Restored> {
+    let _lock = repo.lock(&ctx.paths)?;
+    let meta = backup::get(ctx, repo, id)?;
+    restore_backup(ctx, repo, &meta, name, branch, identity).await
+}
+
+/// Refs in the backup by their original name. Saved remote commits win over local refs.
+fn backup_refs(meta: &Meta) -> Refs {
+    let mut refs: Refs = meta.refs.clone();
+    refs.retain(|n, _| n.starts_with("refs/heads/") || n.starts_with("refs/tags/"));
+    if meta.sensitive {
+        refs.extend(meta.extra.clone());
+    }
+    refs
+}
+
+async fn restore_backup(
+    ctx: &Ctx,
+    repo: &Repo,
+    meta: &Meta,
+    name: Option<&str>,
+    branch: Option<&str>,
+    identity: Option<&Path>,
+) -> Result<Restored> {
+    let refs = backup_refs(meta);
+    let (original, oid) = pick(
+        &refs,
+        name.or(if meta.sensitive && meta.extra.len() == 1 {
+            meta.extra.keys().next().map(String::as_str)
+        } else {
+            None
+        }),
+    )?;
+    if !repo.git.has_object(oid).await? {
+        let bundle = backup::open_bundle(ctx, repo, meta, identity).await?;
+        unbundle(&repo.git, bundle.path()).await?;
+    }
+    let mut r = create_branch(repo, &format!("local backup {}", meta.id), original, oid, branch).await?;
+    if meta.sensitive {
+        r.warnings
+            .push("this branch contains the sensitive history that was purged; gm refuses to push it".into());
+    }
+    Ok(r)
+}
+
+/// Adds the objects of a bundle without changing any ref.
+async fn unbundle(git: &Git, path: &Path) -> Result<()> {
+    git.ok(["bundle", "unbundle", &path.to_string_lossy()]).await.map(drop)
+}
+
+/// Restores a ref from another remote, a backup target or an rclone bundle.
+pub async fn from_remote(
+    ctx: &Ctx,
+    repo: &Repo,
+    url: &RemoteUrl,
+    label: &str,
+    name: Option<&str>,
+    branch: Option<&str>,
+) -> Result<Restored> {
+    let _lock = repo.lock(&ctx.paths)?;
+    if url.scheme == bundle_remote::SCHEME {
+        crate::fsutil::private_dir(&ctx.paths.cache)?;
+        let work = tempfile::Builder::new()
+            .prefix("bundle-")
+            .tempdir_in(&ctx.paths.cache)?;
+        let (file, entry) = bundle_remote::Remote::new(ctx, url)?
+            .download(work.path(), None)
+            .await?;
+        let (original, oid) = pick(&entry.refs, name)?;
+        unbundle(&repo.git, &file).await?;
+        return create_branch(repo, label, original, oid, branch).await;
+    }
+    let refs = repo.git.ls_remote(url.as_str()).await?;
+    let (original, oid) = pick(&refs, name)?;
+    fetch_exact(repo, url.as_str(), original, oid).await?;
+    create_branch(repo, label, original, oid, branch).await
+}
+
+fn check_new_dir(dir: &Path) -> Result<()> {
+    let used = match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if used {
+        return Err(GmError::new(
+            ErrorCode::Rejected,
+            format!("{} already exists and is not empty", dir.display()),
+        )
+        .hint("choose a new directory; gm does not write into existing ones"));
+    }
+    Ok(())
+}
+
+/// Rebuilds a whole repository from a local backup file, even if the original clone is gone.
+pub async fn backup_to_dir(ctx: &Ctx, meta: &Meta, identity: Option<&Path>, dir: &Path) -> Result<RestoredDir> {
+    check_new_dir(dir)?;
+    crate::fsutil::private_dir(&ctx.paths.cache)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix("restore-")
+        .suffix(".bundle")
+        .tempfile_in(&ctx.paths.cache)?;
+    backup::decrypt(ctx, meta, identity, tmp.as_file_mut())?;
+    bundle_to_dir(
+        ctx,
+        tmp.path(),
+        &backup_refs(meta),
+        dir,
+        &format!("local backup {}", meta.id),
+    )
+    .await
+}
+
+pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>, dir: &Path) -> Result<RestoredDir> {
+    check_new_dir(dir)?;
+    crate::fsutil::private_dir(&ctx.paths.cache)?;
+    let work = tempfile::Builder::new()
+        .prefix("bundle-")
+        .tempdir_in(&ctx.paths.cache)?;
+    let (bundle, entry) = bundle_remote::Remote::new(ctx, url)?
+        .download(work.path(), file)
+        .await?;
+    bundle_to_dir(ctx, &bundle, &entry.refs, dir, &url.display()).await
+}
+
+pub(crate) async fn bundle_to_dir(
+    ctx: &Ctx,
+    bundle: &Path,
+    refs: &Refs,
+    dir: &Path,
+    source: &str,
+) -> Result<RestoredDir> {
+    let path = dir.to_string_lossy().into_owned();
+    let outer = Git::new(ctx, std::env::current_dir()?)?;
+    let format = if refs.values().any(|o| o.len() == 64) {
+        "sha256"
+    } else {
+        "sha1"
+    };
+    outer
+        .ok(["init", "--quiet", &format!("--object-format={format}"), "--", &path])
+        .await?;
+    let git = Git::new(ctx, dir)?;
+    unbundle(&git, bundle).await?;
+    finish_dir(&git, refs, &path, source).await
+}
+
+/// Creates the refs, checks the objects and checks out a branch in a new repository.
+pub(crate) async fn finish_dir(git: &Git, refs: &Refs, path: &str, source: &str) -> Result<RestoredDir> {
+    let mut input = String::new();
+    for (n, o) in refs {
+        check_ref_name(n)?;
+        input.push_str(&format!("create {n} {o}\n"));
+    }
+    let out = git.cmd(["update-ref", "--stdin"]).stdin(input).output().await?;
+    if !out.ok() {
+        return Err(crate::git::git_error("git update-ref", &out.stderr));
+    }
+    git.ok(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])
+        .await?;
+    let head = ["refs/heads/main", "refs/heads/master"]
+        .iter()
+        .find(|h| refs.contains_key(**h))
+        .map(|h| (*h).to_owned())
+        .or_else(|| refs.keys().find(|n| n.starts_with("refs/heads/")).cloned());
+    if let Some(h) = &head {
+        git.ok(["symbolic-ref", "HEAD", h]).await?;
+        git.ok(["reset", "--quiet", "--hard"]).await?;
+    }
+    Ok(RestoredDir {
+        source: source.into(),
+        path: path.into(),
+        refs: refs.clone(),
+        head,
+    })
+}
