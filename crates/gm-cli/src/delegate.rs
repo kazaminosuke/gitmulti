@@ -49,6 +49,7 @@ pub async fn run(app: &App, command: &str, mut args: Vec<String>) -> Result<Repl
     match command {
         "clone" => check_clone(app, &args)?,
         "remote" => check_remote(app, &args)?,
+        "fetch" | "pull" => check_fetch(app, &args).await?,
         _ => {}
     }
     if app.global.dry_run {
@@ -123,52 +124,178 @@ fn checked_url(app: &App, raw: &str) -> Result<RemoteUrl> {
     Ok(url)
 }
 
-/// Options of `git clone` that take a separate value.
-const CLONE_VALUES: &[&str] = &[
-    "-o",
-    "--origin",
-    "-b",
-    "--branch",
-    "-u",
-    "--upload-pack",
-    "--reference",
-    "--reference-if-able",
-    "-c",
-    "--config",
-    "--depth",
-    "--shallow-since",
-    "--shallow-exclude",
-    "--template",
-    "--separate-git-dir",
-    "-j",
-    "--jobs",
-    "--filter",
-    "--server-option",
-    "--bundle-uri",
-    "--ref-format",
-    "--revision",
-];
+/// What gm must know about the options of a Git command to find the URL in its arguments.
+struct Syntax {
+    /// Short options with a value.
+    short: &'static str,
+    /// Long options with a value.
+    long: &'static [&'static str],
+    /// Long options without a value, or with an optional one after `=`.
+    flags: &'static [&'static str],
+}
+
+const CLONE: Syntax = Syntax {
+    short: "obucj",
+    long: &[
+        "origin",
+        "branch",
+        "upload-pack",
+        "reference",
+        "reference-if-able",
+        "config",
+        "depth",
+        "shallow-since",
+        "shallow-exclude",
+        "template",
+        "separate-git-dir",
+        "jobs",
+        "filter",
+        "server-option",
+        "bundle-uri",
+        "ref-format",
+        "revision",
+    ],
+    flags: &[
+        "verbose",
+        "quiet",
+        "progress",
+        "checkout",
+        "bare",
+        "mirror",
+        "local",
+        "hardlinks",
+        "shared",
+        "recursive",
+        "recurse-submodules",
+        "single-branch",
+        "tags",
+        "shallow-submodules",
+        "remote-submodules",
+        "dissociate",
+        "reject-shallow",
+        "sparse",
+        "also-filter-submodules",
+        "ipv4",
+        "ipv6",
+    ],
+};
+
+type Options = Vec<(String, Option<String>)>;
+
+/// Splits arguments into options and other arguments, in the same way as Git.
+fn parse(syntax: &Syntax, args: &[String]) -> Result<(Options, Vec<String>)> {
+    let (mut options, mut rest) = (vec![], vec![]);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if a == "--" {
+            rest.extend(args.cloned());
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_owned())),
+                None => (long, None),
+            };
+            let plain = name.strip_prefix("no-").unwrap_or(name);
+            if syntax.long.contains(&name) {
+                let value = value.or_else(|| args.next().cloned());
+                options.push((name.to_owned(), value));
+            } else if syntax.flags.contains(&plain) || syntax.long.contains(&plain) {
+                options.push((name.to_owned(), value));
+            } else {
+                // Git accepts shortened names, which could hide an option that gm checks.
+                return Err(
+                    GmError::new(ErrorCode::Usage, format!("gm does not know the option --{name}"))
+                        .hint("write the option in full, or run git itself"),
+                );
+            }
+        } else if a.len() > 1 && a.starts_with('-') {
+            let letters = &a[1..];
+            for (i, c) in letters.char_indices() {
+                if !syntax.short.contains(c) {
+                    options.push((c.to_string(), None));
+                    continue;
+                }
+                let attached = &letters[i + c.len_utf8()..];
+                let value = if attached.is_empty() {
+                    args.next().cloned()
+                } else {
+                    Some(attached.to_owned())
+                };
+                options.push((c.to_string(), value));
+                break;
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((options, rest))
+}
+
+fn no_custom_program(what: &str) -> GmError {
+    GmError::new(ErrorCode::Unsupported, format!("gm does not run {what}")).hint("if you trust it, run git itself")
+}
+
+/// Settings that `git clone -c` may set. Many others name a program that Git would run.
+fn harmless_setting(entry: &str) -> bool {
+    let key = entry.split('=').next().unwrap_or("").to_ascii_lowercase();
+    const SECTIONS: &[&str] = &[
+        "user", "branch", "fetch", "pull", "push", "gc", "pack", "index", "feature", "checkout", "advice", "rebase",
+        "merge", "color", "column", "status", "log",
+    ];
+    const KEYS: &[&str] = &[
+        "core.autocrlf",
+        "core.eol",
+        "core.safecrlf",
+        "core.symlinks",
+        "core.filemode",
+        "core.ignorecase",
+        "core.longpaths",
+        "core.sparsecheckout",
+        "core.sparsecheckoutcone",
+        "core.compression",
+        "core.precomposeunicode",
+        "core.quotepath",
+        "commit.gpgsign",
+        "tag.gpgsign",
+        "http.postbuffer",
+        "http.version",
+        "http.lowspeedlimit",
+        "http.lowspeedtime",
+        "submodule.recurse",
+    ];
+    // `merge.<driver>.driver` is a program.
+    let parts = key.split('.').count();
+    KEYS.contains(&key.as_str())
+        || key
+            .split_once('.')
+            .is_some_and(|(s, _)| SECTIONS.contains(&s) && (parts == 2 || s == "branch"))
+}
 
 fn check_clone(app: &App, args: &[String]) -> Result<()> {
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "-u" || a.starts_with("--upload-pack") {
-            return Err(GmError::new(
-                ErrorCode::Unsupported,
-                "gm does not run a custom upload-pack program",
-            ));
+    let (options, rest) = parse(&CLONE, args)?;
+    for (name, value) in &options {
+        let value = value.as_deref().unwrap_or("");
+        match name.as_str() {
+            "u" | "upload-pack" => return Err(no_custom_program("a custom upload-pack program")),
+            "c" | "config" if !harmless_setting(value) => {
+                return Err(GmError::new(
+                    ErrorCode::Unsupported,
+                    "gm does not pass this setting to a clone, because it could run a program or weaken a check",
+                )
+                .target(value.split('=').next().unwrap_or(""))
+                .hint("set it with `git config` after the clone"));
+            }
+            "template" if !value.is_empty() => {
+                return Err(no_custom_program("hooks from a template directory"));
+            }
+            "bundle-uri" => {
+                checked_url(app, value)?;
+            }
+            _ => {}
         }
-        if a == "--" {
-            i += 1;
-            break;
-        }
-        if !a.starts_with('-') || a == "-" {
-            break;
-        }
-        i += if CLONE_VALUES.contains(&a) { 2 } else { 1 };
     }
-    let Some(raw) = args.get(i) else {
+    let Some(raw) = rest.first() else {
         return Err(GmError::new(ErrorCode::Usage, "gm clone needs a repository URL"));
     };
     let url = checked_url(app, raw)?;
@@ -179,6 +306,54 @@ fn check_clone(app: &App, args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Options of `git fetch` and `git pull` that take a separate value.
+const FETCH_VALUES: &[&str] = &[
+    "--depth",
+    "--deepen",
+    "--shallow-since",
+    "--shallow-exclude",
+    "--jobs",
+    "-j",
+    "--refmap",
+    "--server-option",
+    "-o",
+    "--negotiation-tip",
+    "--filter",
+    "--strategy",
+    "-s",
+    "--strategy-option",
+    "-X",
+    "--cleanup",
+];
+
+/// A fetch may name a URL instead of a remote.
+async fn check_fetch(app: &App, args: &[String]) -> Result<()> {
+    let mut plain = vec![];
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if options && a == "--" {
+            options = false;
+        } else if options && a.starts_with("--upl") {
+            return Err(no_custom_program("a custom upload-pack program"));
+        } else if options && a.len() > 1 && a.starts_with('-') {
+            i += usize::from(FETCH_VALUES.contains(&a));
+        } else {
+            plain.push(a);
+        }
+    }
+    let Some(first) = plain.first() else { return Ok(()) };
+    let git = Git::new(&app.ctx, &app.cwd)?;
+    let remotes = git.output(["remote"]).await?.text();
+    // A plain word is a remote, a group of remotes or a directory below this one.
+    if remotes.lines().any(|r| r == *first) || !first.contains(['/', ':']) {
+        return Ok(());
+    }
+    checked_url(app, first).map(drop)
 }
 
 fn check_remote(app: &App, args: &[String]) -> Result<()> {
@@ -383,6 +558,46 @@ mod tests {
         assert_eq!(v["files"][0]["path"], "file with space");
         assert_eq!(v["files"][1]["original_path"], "old");
         assert_eq!(v["files"][2]["state"], "untracked");
+    }
+
+    #[test]
+    fn clone_options_are_read_like_git_reads_them() {
+        let read = |args: &[&str]| parse(&CLONE, &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
+        let has = |args: &[&str], name: &str, value: &str| {
+            read(args)
+                .unwrap()
+                .0
+                .contains(&(name.to_owned(), Some(value.to_owned())))
+        };
+        assert!(has(&["-qutouch x", "url"], "u", "touch x"));
+        assert!(has(&["-u", "prog", "url"], "u", "prog"));
+        assert!(has(&["url", "--upload-pack=prog"], "upload-pack", "prog"));
+        assert!(has(&["-ccore.sshCommand=x", "url"], "c", "core.sshCommand=x"));
+        assert!(read(&["--upload-p=prog", "url"]).is_err());
+        assert_eq!(
+            read(&["--depth", "1", "-b", "main", "url", "dir"]).unwrap().1,
+            ["url", "dir"]
+        );
+        assert_eq!(read(&["--no-tags", "--", "-odd"]).unwrap().1, ["-odd"]);
+    }
+
+    #[test]
+    fn only_harmless_settings_reach_a_clone() {
+        for ok in ["core.autocrlf=input", "user.name=x", "branch.main.rebase=true"] {
+            assert!(harmless_setting(ok), "{ok}");
+        }
+        for bad in [
+            "core.sshCommand=x",
+            "Core.SSHCommand=x",
+            "credential.helper=!x",
+            "remote.origin.uploadpack=x",
+            "merge.ours.driver=x",
+            "filter.lfs.smudge=x",
+            "protocol.ext.allow=always",
+            "",
+        ] {
+            assert!(!harmless_setting(bad), "{bad}");
+        }
     }
 
     #[test]
