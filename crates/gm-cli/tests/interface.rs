@@ -1,0 +1,359 @@
+//! The contract for scripts and agents: JSON, exit codes, delegation, providers and logins.
+
+mod common;
+use common::*;
+use std::fs;
+
+#[test]
+fn usage_errors_are_json_too() {
+    let s = Sandbox::new();
+    s.gm(&["no-such-command"]).fails(2, "usage");
+    s.gm(&["push", "--no-such-option"]).fails(2, "usage");
+    s.gm(&["push"]).fails(14, "not_a_repository");
+    s.gm(&["push", "--mirror"]).fails(2, "usage");
+    let r = s.text(&["push"]);
+    assert_eq!(r.code, 14);
+    assert!(r.stdout.is_empty() && r.stderr.starts_with("error[not_a_repository]") && r.stderr.contains("hint:"));
+}
+
+#[test]
+fn every_command_explains_itself() {
+    let s = Sandbox::new();
+    for c in gm_cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
+        assert!(c.get_about().is_some(), "{}", c.get_name());
+        let r = s.text(&[c.get_name(), "--help"]);
+        assert_eq!(r.code, 0, "{}: {}", c.get_name(), r.stderr);
+        assert!(r.stdout.len() > 100, "{}", c.get_name());
+    }
+}
+
+#[test]
+fn git_commands_keep_their_meaning_and_gain_json() {
+    let s = Sandbox::new();
+    s.gm(&["init", "--dry-run"]).ok();
+    assert!(!s.work().join(".git").exists());
+    s.gm(&["init", "-q"]).ok();
+    fs::write(s.work().join("a file.txt"), "x").unwrap();
+    let v = s.gm(&["status"]).ok();
+    assert_eq!(v["data"]["files"][0]["path"], "a file.txt");
+    s.gm(&["add", "--dry-run", "."]).ok();
+    assert_eq!(s.gm(&["status"]).ok()["data"]["files"][0]["state"], "untracked");
+    s.gm(&["add", "."]).ok();
+    // Without a message Git would open an editor.
+    assert_eq!(s.gm(&["commit"]).code, 1);
+    s.gm(&["commit", "-m", "--json"]).ok();
+    let v = s.gm(&["log"]).ok();
+    assert_eq!(v["data"]["commits"][0]["subject"], "--json");
+    s.gm(&["branch", "topic"]).ok();
+    let v = s.gm(&["branch"]).ok();
+    assert_eq!(v["data"]["branches"].as_array().unwrap().len(), 2);
+    assert_eq!(v["data"]["branches"][0]["current"], true);
+    s.gm(&["remote", "add", "r", "/tmp/none.git"]).ok();
+    assert_eq!(
+        s.gm(&["remote", "-v"]).ok()["data"]["remotes"][0]["fetch"],
+        "/tmp/none.git"
+    );
+    fs::write(s.work().join("a file.txt"), "changed").unwrap();
+    s.gm(&["restore", "a file.txt"]).ok();
+    assert_eq!(fs::read_to_string(s.work().join("a file.txt")).unwrap(), "x");
+    let r = s.text(&["status", "--short"]);
+    assert_eq!((r.code, r.stdout.as_str()), (0, ""));
+    assert_ne!(s.text(&["log", "--no-such-option"]).code, 0);
+}
+
+#[test]
+fn clone_and_fetch_use_git() {
+    let (s, origin) = Sandbox::with_origin();
+    s.gm(&["clone", "--depth", "1", &format!("file://{origin}"), "copy"])
+        .ok();
+    assert!(s.work().join("copy/a.txt").exists());
+    s.gm(&["fetch", "origin"]).ok();
+    s.gm(&["pull", "--ff-only"]).ok();
+    s.gm(&["clone", "rad://z3x", "x"]).fails(9, "provider_disabled");
+    s.gm(&["clone", "/nonexistent.git", "x"]).fails(14, "not_found");
+}
+
+#[test]
+fn experimental_and_public_providers_are_off_by_default() {
+    let s = Sandbox::new();
+    let v = s.gm(&["provider", "list"]).ok();
+    for p in v["data"]["providers"].as_array().unwrap() {
+        if p["maturity"] == "experimental" || p["public_only"] == true {
+            assert_eq!(p["enabled"], false, "{}", p["id"]);
+        }
+    }
+    s.gm(&["auth", "status", "radicle"]).fails(9, "provider_disabled");
+    let v = s.gm(&["provider", "enable", "freenet"]).ok();
+    assert!(v["warnings"][0].as_str().unwrap().contains("public"));
+    s.gm(&["repo", "create", "x", "--provider", "freenet", "--public"])
+        .fails(9, "unsupported");
+    s.gm(&["provider", "check", "freenet"]).fails(13, "dependency_missing");
+    s.gm(&["provider", "info", "nope"]).fails(14, "not_found");
+}
+
+fn gitlab(line: &str, _: usize) -> Answer {
+    match line {
+        "GET /user" => (200, "", r#"{"username":"alice"}"#.into()),
+        "GET /projects/alice%2Fdemo" | "GET /projects/alice%2Fdemo?statistics=true" => (
+            200,
+            "",
+            r#"{"path_with_namespace":"alice/demo","http_url_to_repo":"https://gitgud.io/alice/demo.git","visibility":"private","default_branch":"main","statistics":{"repository_size":42}}"#.into(),
+        ),
+        "GET /namespaces/alice" => (200, "", r#"{"id":7}"#.into()),
+        "POST /projects" => (201, "", r#"{"path_with_namespace":"alice/new","http_url_to_repo":"https://gitgud.io/alice/new.git","visibility":"private"}"#.into()),
+        l if l.starts_with("GET /projects?") => (200, "X-Total: 1\r\n", r#"[{"path_with_namespace":"alice/demo","visibility":"internal"}]"#.into()),
+        _ => (404, "", r#"{"message":"404 Not Found"}"#.into()),
+    }
+}
+
+#[test]
+fn a_hosted_provider_works_against_its_api() {
+    let mut s = Sandbox::new();
+    let mock = Mock::new(gitlab);
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &mock.url])
+        .ok();
+    s.gm(&["repo", "list", "--provider", "gitgud"])
+        .fails(3, "keyring_unavailable");
+    let token = format!("glpat-{}", "Zx81Qw92Er73Ty64Ui55");
+    s.env.push(("GM_GITGUD_TOKEN".into(), token.clone()));
+    let v = s.gm(&["auth", "status", "gitgud"]).ok();
+    assert_eq!(v["data"]["providers"][0]["status"]["account"], "alice");
+    assert_eq!(v["data"]["providers"][0]["status"]["managed_by"], "environment");
+    let v = s.gm(&["repo", "info", "https://gitgud.io/alice/demo.git"]).ok();
+    assert_eq!(
+        (
+            v["data"]["repository"]["visibility"].as_str(),
+            v["data"]["repository"]["size_bytes"].as_u64()
+        ),
+        (Some("private"), Some(42))
+    );
+    let v = s.gm(&["repo", "list", "--provider", "gitgud"]).ok();
+    assert_eq!(v["data"]["repositories"][0]["visibility"], "unlisted");
+    s.gm(&["repo", "create", "alice/new", "--provider", "gitgud", "--dry-run"])
+        .ok();
+    assert!(mock.requests.lock().unwrap().iter().all(|r| !r.starts_with("POST")));
+    s.gm(&["repo", "create", "alice/new", "--provider", "gitgud"]).ok();
+    let post = mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.starts_with("POST"))
+        .unwrap()
+        .clone();
+    assert!(post.contains(r#""visibility":"private""#) && post.contains(r#""namespace_id":7"#));
+    s.gm(&["repo", "info", "alice/none", "--provider", "gitgud"])
+        .fails(14, "not_found");
+    s.gm(&["repo", "info", "../../user", "--provider", "gitgud"])
+        .fails(2, "usage");
+    s.assert_not_stored(&token);
+}
+
+#[test]
+fn rate_limits_and_refused_tokens_have_their_own_codes() {
+    let mut s = Sandbox::new();
+    s.env.push(("GM_GITGUD_TOKEN".into(), "abcdefgh12345678".into()));
+    let limited = Mock::new(|_, _| (429, "Retry-After: 3600\r\n", "{}".into()));
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &limited.url])
+        .ok();
+    let v = s.gm(&["repo", "list", "--provider", "gitgud"]).fails(8, "rate_limited");
+    assert_eq!(v["error"]["details"]["retry_after_secs"], 3600);
+    assert_eq!(limited.requests.lock().unwrap().len(), 1, "a long wait is not retried");
+
+    // A short wait is.
+    let brief = Mock::new(|l, n| {
+        if n == 1 {
+            (429, "Retry-After: 0\r\n", "{}".into())
+        } else {
+            gitlab(l, n)
+        }
+    });
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &brief.url])
+        .ok();
+    s.gm(&["repo", "list", "--provider", "gitgud"]).ok();
+    assert_eq!(brief.requests.lock().unwrap().len(), 2);
+
+    let refused = Mock::new(|_, _| (401, "", r#"{"message":"401 Unauthorized"}"#.into()));
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &refused.url])
+        .ok();
+    s.gm(&["auth", "status", "gitgud"]).fails(3, "auth_required");
+    s.gm(&["repo", "create", "x", "--provider", "gitgud"])
+        .fails(3, "auth_failed");
+
+    let broken = Mock::new(|_, _| (200, "", "<html>login</html>".into()));
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &broken.url])
+        .ok();
+    s.gm(&["repo", "list", "--provider", "gitgud"])
+        .fails(1, "external_tool_failed");
+
+    // The token must not follow a redirect to another host.
+    let thief = Mock::new(|_, _| (200, "", "{}".into()));
+    let target = format!("Location: {}/user\r\n", thief.url);
+    let target: &'static str = Box::leak(target.into_boxed_str());
+    let redirect = Mock::new(move |_, _| (302, target, String::new()));
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &redirect.url])
+        .ok();
+    s.gm(&["repo", "list", "--provider", "gitgud"])
+        .fails(1, "external_tool_failed");
+    assert!(thief.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tokens_reach_git_only_through_the_helper_and_only_for_their_host() {
+    let mut s = Sandbox::new();
+    let token = "abcdefgh12345678";
+    s.env.push(("GM_GITGUD_TOKEN".into(), token.into()));
+    let ask = |host: &str, protocol: &str| {
+        s.gm_stdin(
+            &["git-credential", "gitgud", "get"],
+            &format!("protocol={protocol}\nhost={host}\n\n"),
+        )
+        .stdout
+    };
+    assert!(ask("gitgud.io", "https").contains(&format!("password={token}")));
+    assert_eq!(ask("evil.example", "https"), "");
+    assert_eq!(ask("gitgud.io", "http"), "");
+    // A Git that records its arguments never sees the token.
+    s.tool("git", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/git-args\"\nenv | grep GIT_CONFIG_VALUE >> \"$HOME/git-args\"\nexec /usr/bin/git \"$@\"\n");
+    s.git(&["init", "-q"]);
+    s.gm(&["config", "set", "--global", "network.retries", "0"]).ok();
+    s.gm(&["config", "set", "--global", "network.timeout_secs", "5"]).ok();
+    s.gm(&["remote", "-v"]).ok();
+    s.commit("a", "a");
+    let log = fs::read_to_string(s.path("home/git-args")).unwrap();
+    assert!(log.contains("git-credential gitgud") && !log.contains(token));
+}
+
+#[test]
+fn logins_never_take_a_token_from_the_command_line() {
+    let s = Sandbox::new();
+    let v = s.gm(&["auth", "login", "gitgud"]).fails(2, "usage");
+    assert!(v["error"]["hint"].as_str().unwrap().contains("--token-stdin"));
+    // The official tool owns this login, and it needs a person.
+    s.gm(&["auth", "login", "github"]).fails(3, "auth_required");
+    s.gm(&["auth", "logout", "github"]).fails(9, "unsupported");
+    let mock = Mock::new(gitlab);
+    s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &mock.url])
+        .ok();
+    // No credential store: the login fails instead of writing the token elsewhere.
+    let r = s.gm_stdin(
+        &["--json", "auth", "login", "gitgud", "--token-stdin"],
+        "abcdefgh12345678\n",
+    );
+    r.fails(3, "keyring_unavailable");
+    s.assert_not_stored("abcdefgh12345678");
+}
+
+#[test]
+fn github_goes_through_gh() {
+    let s = Sandbox::new();
+    s.gm(&["auth", "status", "github"]).fails(3, "auth_required");
+    s.tool(
+        "gh",
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/gh-args"
+case "$1 $2" in
+  "auth status") echo '{"hosts":{"github.com":[{"active":true,"login":"alice","state":"success","gitProtocol":"ssh"}]}}';;
+  "repo create") echo "https://github.com/alice/demo";;
+  "repo view") echo '{"nameWithOwner":"alice/demo","url":"https://github.com/alice/demo","visibility":"PRIVATE","diskUsage":2}';;
+  "repo list") echo 'HTTP 403: API rate limit exceeded' >&2; exit 1;;
+esac
+"#,
+    );
+    assert_eq!(
+        s.gm(&["auth", "status", "github"]).ok()["data"]["providers"][0]["status"]["account"],
+        "alice"
+    );
+    let v = s.gm(&["repo", "create", "demo", "--description", "a; b $(id)"]).ok();
+    assert_eq!(
+        v["data"]["repository"]["clone_url"],
+        "https://github.com/alice/demo.git"
+    );
+    s.gm(&["repo", "list"]).fails(8, "rate_limited");
+    s.gm(&["repo", "create", "--", "--public"]).fails(2, "usage");
+    let args = fs::read_to_string(s.path("home/gh-args")).unwrap();
+    assert!(args.contains("repo create demo --private --description a; b $(id)"));
+}
+
+#[test]
+fn nostr_identities_show_only_public_keys() {
+    let s = Sandbox::new();
+    s.gm(&["provider", "enable", "nostr"]).ok();
+    s.tool(
+        "ngit",
+        "#!/bin/sh\necho '{\"accounts\":[{\"active\":true,\"name\":\"me\",\"npub\":\"npub1abc\"}]}'\n",
+    );
+    let v = s.gm(&["account", "list", "nostr"]).ok();
+    assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "npub1abc");
+    s.gm(&["account", "export", "nostr", "--to", "x"])
+        .fails(4, "confirmation_required");
+    s.gm(&["repo", "create", "x", "--provider", "nostr"])
+        .fails(12, "visibility_policy");
+}
+
+#[test]
+fn archiving_is_off_manual_and_needs_a_fresh_review() {
+    let (s, origin) = Sandbox::with_origin();
+    let url = "https://git.example.org/alice/demo";
+    s.git(&["config", &format!("url.{origin}.insteadOf"), url]);
+    let posted = "[{\"id\":5,\"save_request_status\":\"accepted\",\"save_task_status\":\"succeeded\",\"snapshot_swhid\":\"swh:1:snp:0123456789012345678901234567890123456789\"}]";
+    let mock = Mock::new(move |l, _| {
+        if l.contains("/visit/") {
+            (404, "", "{}".into())
+        } else {
+            (200, "", posted.into())
+        }
+    });
+    let count = || {
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST"))
+            .count()
+    };
+    s.gm(&["config", "set", "--global", "archive.endpoint", &mock.url]).ok();
+    s.gm(&["archive", "review", "--url", url]).fails(9, "provider_disabled");
+    s.gm(&["archive", "enable"]).ok();
+    s.gm(&["archive", "request", "--url", url])
+        .fails(4, "confirmation_required");
+    let v = s.gm(&["archive", "review", "--url", url]).ok();
+    let id = v["data"]["record"]["review_id"].as_str().unwrap().to_owned();
+    s.gm(&["archive", "request", "--url", url])
+        .fails(4, "confirmation_required");
+    s.commit("new.txt", "x");
+    s.git(&["push", "-q", "origin", "main"]);
+    s.gm(&["archive", "request", "--url", url, "--approve", &id])
+        .fails(7, "remote_changed");
+    assert_eq!(count(), 0);
+    let v = s.gm(&["archive", "review", "--url", url]).ok();
+    let id = v["data"]["record"]["review_id"].as_str().unwrap().to_owned();
+    let v = s.gm(&["archive", "request", "--url", url, "--approve", &id]).ok();
+    assert_eq!(
+        v["data"]["snapshot_swhid"],
+        "swh:1:snp:0123456789012345678901234567890123456789"
+    );
+    assert_eq!(count(), 1);
+    s.gm(&["archive", "request", "--url", url, "--approve", &id])
+        .fails(4, "confirmation_required");
+    s.gm(&["archive", "status", "--url", url]).ok();
+    assert!(
+        s.gm(&["archive", "list", "--due"]).ok()["data"]["repositories"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.gm(&["archive", "list"]).ok()["data"]["repositories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // A repository with a secret never gets a review ID.
+    s.commit("leak.txt", &fake_token());
+    s.git(&["push", "-q", "origin", "main"]);
+    s.gm(&["archive", "review", "--url", url]).fails(5, "secrets_detected");
+    s.gm(&["archive", "request", "--url", url])
+        .fails(4, "confirmation_required");
+}
