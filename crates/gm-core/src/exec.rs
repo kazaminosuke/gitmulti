@@ -81,6 +81,11 @@ impl Cmd {
         self
     }
 
+    pub fn max_output(mut self, bytes: usize) -> Self {
+        self.max_output = bytes;
+        self
+    }
+
     /// Redacted command line for messages and logs.
     pub fn display(&self) -> String {
         let mut parts = vec![
@@ -96,6 +101,13 @@ impl Cmd {
 
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.program);
+        // Hooks and helpers inherit the environment and may print it. Git gets a token only
+        // through the credential helper.
+        for (k, _) in std::env::vars_os() {
+            if crate::relay::hidden(&k) {
+                c.env_remove(k);
+            }
+        }
         c.args(&self.args);
         if let Some(d) = &self.cwd {
             c.current_dir(d);
@@ -130,6 +142,7 @@ impl Cmd {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| self.spawn_error(e))?;
+        let pid = child.id();
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
@@ -145,12 +158,12 @@ impl Cmd {
             };
             let (mut out, mut errs) = (Vec::new(), Vec::new());
             let mut out_reader = (&mut stdout).take(limit + 1);
-            let mut err_reader = (&mut stderr).take(4 << 20);
-            let ((), a, b) = tokio::join!(
-                feed,
-                out_reader.read_to_end(&mut out),
-                err_reader.read_to_end(&mut errs)
-            );
+            let messages = async {
+                (&mut stderr).take(4 << 20).read_to_end(&mut errs).await?;
+                // The rest is dropped, but it must be read, or the child would wait forever.
+                tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await
+            };
+            let ((), a, b) = tokio::join!(feed, out_reader.read_to_end(&mut out), messages);
             a?;
             b?;
             if out.len() as u64 > limit {
@@ -169,11 +182,17 @@ impl Cmd {
                 tracing::debug!(command = %self.display(), ?code, "done");
                 Ok(Output { code, stdout, stderr })
             }
-            Err(_) => Err(GmError::new(
-                ErrorCode::Timeout,
-                format!("{} did not finish in {}s", self.display(), self.timeout.as_secs()),
-            )
-            .hint("raise network.timeout_secs, or check the service and the connection")),
+            Err(_) => {
+                // Git's own children, such as ssh, would otherwise go on with the transfer.
+                if let Some(pid) = pid {
+                    kill_tree(pid);
+                }
+                Err(GmError::new(
+                    ErrorCode::Timeout,
+                    format!("{} did not finish in {}s", self.display(), self.timeout.as_secs()),
+                )
+                .hint("raise network.timeout_secs, or check the service and the connection"))
+            }
         }
     }
 
@@ -191,6 +210,45 @@ impl Cmd {
         };
         Ok(status.code().unwrap_or(128))
     }
+}
+
+/// Ends a process and everything it started, parents first.
+#[cfg(unix)]
+fn kill_tree(root: u32) {
+    use rustix::process::{Pid, Signal, kill_process};
+    let parents = process_parents();
+    let mut all = vec![root];
+    let mut i = 0;
+    while i < all.len() {
+        let parent = all[i];
+        all.extend(parents.iter().filter(|(_, p)| *p == parent).map(|(c, _)| *c));
+        i += 1;
+    }
+    for pid in all {
+        if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
+}
+#[cfg(not(unix))]
+fn kill_tree(_: u32) {}
+
+/// `(process, parent)` for every process that is visible.
+#[cfg(unix)]
+fn process_parents() -> Vec<(u32, u32)> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+    else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut n = l.split_whitespace().map(|n| n.parse().ok());
+            Some((n.next()??, n.next()??))
+        })
+        .collect()
 }
 
 /// Finds an executable on PATH. Skips relative PATH entries, which would let a
@@ -260,6 +318,28 @@ mod tests {
         assert_eq!(slow.output().await.unwrap_err().code, ErrorCode::Timeout);
         let missing = Cmd::new("/nonexistent/tool").output().await.unwrap_err();
         assert_eq!(missing.code, ErrorCode::DependencyMissing);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_also_ends_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("late");
+        let script = format!("(sleep 1; echo x > '{}') & wait", file.display());
+        let slow = Cmd::new("sh").args(["-c", &script]).timeout(Duration::from_millis(200));
+        assert_eq!(slow.output().await.unwrap_err().code, ErrorCode::Timeout);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn very_long_messages_do_not_block() {
+        let out = Cmd::new("sh")
+            .args(["-c", "head -c 6000000 /dev/zero | tr '\\0' x >&2; echo done"])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.text().trim(), "done");
     }
 
     #[tokio::test]

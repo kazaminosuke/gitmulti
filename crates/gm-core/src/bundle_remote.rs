@@ -2,15 +2,20 @@
 //!
 //! URL form: `rclone-bundle://<rclone remote>/<path>`. A bundle keeps every ref and the exact
 //! commit IDs, and an old state is never overwritten.
+//!
+//! Storage has no locks, so two computers may write at the same time. The truth is therefore in
+//! immutable files: each bundle has a record next to it (`<bundle>.json`). The manifest is only
+//! an index, and gm rebuilds it when it is missing, damaged or incomplete.
 
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
-use crate::exec::{Cmd, require};
-use crate::git::{Refs, Repo};
+use crate::exec::{Cmd, Output, require};
+use crate::git::{Git, Refs, Repo};
 use crate::journal::now;
 use crate::paths::random_hex;
 use crate::remote_url::RemoteUrl;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const SCHEME: &str = "rclone-bundle";
@@ -115,14 +120,14 @@ impl Remote {
             })
     }
 
-    pub async fn manifest(&self) -> Result<Manifest> {
+    /// The index file as it is stored, or `None` when it cannot be used.
+    async fn index(&self) -> Result<Option<Manifest>> {
         let out = self.cmd().arg("cat").arg(self.at(MANIFEST)).output().await?;
         match out.code {
-            Some(0) if !out.stdout.is_empty() => {
-                let m: Manifest = serde_json::from_slice(&out.stdout).map_err(|_| {
-                    GmError::new(ErrorCode::ExternalToolFailed, "the backup manifest is damaged")
-                        .target(self.at(MANIFEST))
-                })?;
+            Some(0) => {
+                let Ok(m) = serde_json::from_slice::<Manifest>(&out.stdout) else {
+                    return Ok(None);
+                };
                 if m.version != 1 {
                     return err(
                         ErrorCode::Unsupported,
@@ -135,15 +140,147 @@ impl Remote {
                         "the backup manifest names an unexpected file",
                     );
                 }
-                Ok(m)
+                Ok(Some(m))
             }
             // 3 and 4: directory or file not found.
-            Some(0 | 3 | 4) => Ok(Manifest {
-                version: 1,
-                bundles: vec![],
-            }),
+            Some(3 | 4) => Ok(None),
             _ => Err(self.fail("read the backup manifest", &out.stderr)),
         }
+    }
+
+    /// Names and sizes of the stored files.
+    async fn files(&self) -> Result<BTreeMap<String, u64>> {
+        let out = self
+            .cmd()
+            .args(["lsjson", "--files-only", "--no-modtime"])
+            .arg(format!("{}:{}", self.name, self.path))
+            .output()
+            .await?;
+        match out.code {
+            Some(0) => {}
+            Some(3) => return Ok(BTreeMap::new()),
+            _ => return Err(self.fail("list the backup", &out.stderr)),
+        }
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)
+            .map_err(|_| GmError::new(ErrorCode::ExternalToolFailed, "rclone printed an unknown format"))?;
+        Ok(list
+            .iter()
+            .filter_map(|f| Some((f["Name"].as_str()?.to_owned(), f["Size"].as_u64().unwrap_or(0))))
+            .collect())
+    }
+
+    async fn record(&self, file: &str) -> Option<Entry> {
+        let out = self
+            .cmd()
+            .arg("cat")
+            .arg(self.at(&format!("{file}.json")))
+            .output()
+            .await
+            .ok()
+            .filter(Output::ok)?;
+        let entry: Entry = serde_json::from_slice(&out.stdout).ok()?;
+        (entry.file == file).then_some(entry)
+    }
+
+    /// Reads a bundle that has no record. Bundles of older gm versions have none.
+    async fn adopt(&self, ctx: &Ctx, git: &Git, file: &str) -> Result<Entry> {
+        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
+        let local = work.path().join("bundle");
+        self.fetch(file, &local).await?;
+        let (size, sha256) = crate::backup::sha256_file(&local)?;
+        let path = local.to_string_lossy().into_owned();
+        let mut refs: Refs = git
+            .ok(["bundle", "list-heads", &path])
+            .await?
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(o, n)| (n.to_owned(), o.to_owned()))
+            .collect();
+        refs.retain(|n, _| n.starts_with("refs/"));
+        // Restoring it once is the only proof that it is complete.
+        crate::restore::bundle_to_dir(ctx, &local, &refs, &work.path().join("check"), file).await?;
+        Ok(Entry {
+            file: file.into(),
+            created_at: now(),
+            size,
+            sha256,
+            refs,
+        })
+    }
+
+    /// The stored bundles, newest last, and what a person should know about them.
+    pub async fn manifest(&self, ctx: &Ctx, git: &Git) -> Result<(Manifest, Vec<String>)> {
+        let index = self.index().await?;
+        let usable = index.is_some();
+        let files = self.files().await?;
+        let mut warnings = vec![];
+        let mut found: BTreeMap<String, Entry> = index
+            .map(|m| m.bundles)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| (b.file.clone(), b))
+            .collect();
+        let listed = found.len();
+        found.retain(|f, _| files.contains_key(f));
+        if found.len() < listed {
+            warnings.push(format!(
+                "{} bundle(s) named in the manifest no longer exist on the storage",
+                listed - found.len()
+            ));
+        }
+        for file in files.keys().filter(|f| valid_file(f)) {
+            if found.contains_key(file) {
+                continue;
+            }
+            let entry = match self.record(file).await {
+                Some(e) => Ok(e),
+                // Another computer may be uploading it right now.
+                None if usable => Err(GmError::new(
+                    ErrorCode::NotFound,
+                    "it has no record; the upload may be incomplete",
+                )),
+                None => self.adopt(ctx, git, file).await,
+            };
+            match entry {
+                Ok(e) => {
+                    warnings.push(format!("the manifest did not name the bundle {file}; gm uses it again"));
+                    found.insert(file.clone(), e);
+                }
+                Err(e) => warnings.push(format!("the bundle {file} was left out: {e}")),
+            }
+        }
+        // The file names contain the time and sort by it.
+        let bundles = found.into_values().collect();
+        Ok((Manifest { version: 1, bundles }, warnings))
+    }
+
+    async fn put(&self, file: &str, value: &impl Serialize) -> Result<()> {
+        let out = self
+            .cmd()
+            .arg("rcat")
+            .arg(self.at(file))
+            .stdin(serde_json::to_vec_pretty(value)?)
+            .output()
+            .await?;
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(self.fail("write the backup manifest", &out.stderr))
+        }
+    }
+
+    /// Old bundles that hold nothing beyond the new one. The others stay, whatever their number.
+    async fn redundant(&self, repo: &Repo, all: &[Entry], refs: &Refs, keep: usize) -> Result<Vec<String>> {
+        let newest: Vec<String> = refs.values().cloned().collect();
+        let mut out = vec![];
+        for entry in &all[..all.len().saturating_sub(keep)] {
+            let tips: Vec<String> = entry.refs.values().cloned().collect();
+            let known = repo.git.existing(&tips).await?;
+            if tips.iter().all(|t| known.contains(t)) && repo.git.new_objects(&tips, &newest).await?.is_empty() {
+                out.push(entry.file.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Uploads one bundle with exactly `refs`.
@@ -188,33 +325,70 @@ impl Remote {
             warnings.push("the uploaded bundle is large, so only its size was compared".into());
         }
 
-        let mut next = manifest.clone();
-        next.version = 1;
-        next.bundles.push(Entry {
-            file,
+        let entry = Entry {
+            file: file.clone(),
             created_at: now(),
             size,
             sha256,
             refs: refs.clone(),
-        });
+        };
+        self.put(&format!("{file}.json"), &entry).await?;
+
         let keep = ctx.config.backup.keep_bundles.max(1);
-        let old: Vec<Entry> = next.bundles.drain(..next.bundles.len().saturating_sub(keep)).collect();
-        // The manifest changes before old files go, so it never names a missing file.
-        let out = self
-            .cmd()
-            .arg("rcat")
-            .arg(self.at(MANIFEST))
-            .stdin(serde_json::to_vec_pretty(&next)?)
-            .output()
-            .await?;
-        if !out.ok() {
-            return Err(self.fail("write the backup manifest", &out.stderr));
-        }
-        for entry in old {
-            let out = self.cmd().arg("deletefile").arg(self.at(&entry.file)).output().await?;
-            if !out.ok() {
-                warnings.push(format!("the old bundle {} was not deleted", entry.file));
+        let mut next = manifest.clone();
+        next.bundles.push(entry);
+        let old = self.redundant(repo, &next.bundles, refs, keep).await?;
+        // Another computer may write its own manifest at the same time. The records keep both
+        // bundles; the loop makes it likely that the manifest also names both.
+        let mut complete = false;
+        for _ in 0..3 {
+            next.version = 1;
+            next.bundles.sort_by(|a, b| a.file.cmp(&b.file));
+            next.bundles.dedup_by(|a, b| a.file == b.file);
+            // The manifest changes before old files go, so it never names a missing file.
+            next.bundles.retain(|b| !old.contains(&b.file));
+            self.put(MANIFEST, &next).await?;
+            let Some(stored) = self.index().await? else { continue };
+            complete = next
+                .bundles
+                .iter()
+                .all(|b| stored.bundles.iter().any(|s| s.file == b.file));
+            if complete {
+                break;
             }
+            next.bundles.extend(stored.bundles);
+        }
+        if !complete {
+            warnings.push(
+                "the manifest does not name the new bundle yet; the next `gm sync` adds it from the bundle's own record"
+                    .into(),
+            );
+        }
+        for name in &old {
+            let out = self.cmd().arg("deletefile").arg(self.at(name)).output().await?;
+            if !out.ok() {
+                warnings.push(format!("the old bundle {name} was not deleted"));
+                continue;
+            }
+            // Older gm versions wrote no record.
+            let _ = self
+                .cmd()
+                .arg("deletefile")
+                .arg(self.at(&format!("{name}.json")))
+                .output()
+                .await?;
+        }
+        if !old.is_empty() {
+            warnings.push(format!(
+                "deleted {} older bundle(s), because the new one contains everything in them",
+                old.len()
+            ));
+        }
+        if next.bundles.len() > keep {
+            warnings.push(format!(
+                "{} bundles are stored, more than backup.keep_bundles = {keep}, because the older ones hold commits that the new one does not have",
+                next.bundles.len()
+            ));
         }
         Ok(warnings)
     }
@@ -229,8 +403,8 @@ impl Remote {
     }
 
     /// Downloads a bundle and checks it. The newest one by default.
-    pub async fn download(&self, dir: &Path, file: Option<&str>) -> Result<(PathBuf, Entry)> {
-        let manifest = self.manifest().await?;
+    pub async fn download(&self, ctx: &Ctx, git: &Git, dir: &Path, file: Option<&str>) -> Result<(PathBuf, Entry)> {
+        let (manifest, _) = self.manifest(ctx, git).await?;
         let entry = match file {
             Some(f) => manifest.bundles.iter().find(|b| b.file == f),
             None => manifest.bundles.last(),

@@ -65,7 +65,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T
                 format!("state file is damaged: {}", path.display()),
             )
             .cause(format!("line {} column {}", e.line(), e.column()))
-            .hint("move the file away and retry; GM rebuilds sync state from the remotes")
+            .hint("restore the file from a backup of your state directory, or move it away and retry: gm then starts without what it recorded there")
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),

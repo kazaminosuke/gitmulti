@@ -36,6 +36,30 @@ impl Reply {
     }
 }
 
+/// The name this program was started with. `gm` is only a short name that the user may choose.
+pub fn program() -> &'static str {
+    let first = std::env::args_os().next().unwrap_or_default();
+    let stem = std::path::Path::new(&first).file_stem().unwrap_or_default();
+    if stem == "gm" { "gm" } else { "gmulti" }
+}
+
+/// Commands in messages must work when they are copied.
+fn named(text: &str) -> String {
+    if program() == "gm" {
+        return text.to_owned();
+    }
+    text.replace("`gm ", "`gmulti ").replace("\n  gm ", "\n  gmulti ")
+}
+
+fn rename(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = named(s),
+        Value::Array(a) => a.iter_mut().for_each(rename),
+        Value::Object(o) => o.values_mut().for_each(rename),
+        _ => {}
+    }
+}
+
 pub fn finish(command: &str, json_mode: bool, result: Result<Reply, GmError>) -> u8 {
     let reply = result.unwrap_or_else(|e| Reply {
         error: Some(e),
@@ -46,6 +70,19 @@ pub fn finish(command: &str, json_mode: bool, result: Result<Reply, GmError>) ->
         (None, Some(c)) => c,
         _ => 0,
     };
+    let mut reply = reply;
+    for w in &mut reply.warnings {
+        *w = named(w);
+    }
+    if let Some(e) = &mut reply.error {
+        e.message = named(&e.message);
+        e.hint = e.hint.as_deref().map(named);
+    }
+    for list in ["/checks", "/required_actions", "/push/required_actions"] {
+        if let Some(v) = reply.data.pointer_mut(list) {
+            rename(v);
+        }
+    }
     // A closed pipe is not an error worth a panic.
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
@@ -67,7 +104,7 @@ pub fn finish(command: &str, json_mode: bool, result: Result<Reply, GmError>) ->
         return code;
     }
     if !reply.text.is_empty() {
-        let _ = writeln!(out, "{}", redact(reply.text.trim_end_matches('\n')));
+        let _ = writeln!(out, "{}", redact(named(reply.text.trim_end_matches('\n')).as_str()));
     }
     for w in &reply.warnings {
         let _ = writeln!(err, "warning: {}", redact(w));

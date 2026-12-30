@@ -87,6 +87,10 @@ case "$1" in
     case "$b" in /*) ;; *) b=$(path "$b"); mkdir -p "$(dirname "$b")";; esac
     cp "$a" "$b";;
   deletefile) rm "$(path "$2")";;
+  lsjson) d=$(path "$4"); [ -d "$d" ] || { echo 'directory not found' >&2; exit 3; }
+    sep='['; for f in "$d"/*; do [ -f "$f" ] || continue
+      printf '%s{"Name":"%s","Size":%s}' "$sep" "$(basename "$f")" "$(stat -c %s "$f")"; sep=,
+    done; [ "$sep" = , ] || printf '['; echo ']';;
   *) echo "unexpected: $*" >&2; exit 9;;
 esac
 "#;

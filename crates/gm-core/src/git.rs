@@ -12,6 +12,9 @@ pub type Refs = BTreeMap<String, String>;
 
 pub const MIN_VERSION: (u32, u32) = (2, 36);
 
+/// Git ignores a graft file that does not exist without a message.
+const NO_FILE: &str = "/dev/null/none";
+
 #[derive(Debug, Clone)]
 pub struct Git {
     program: PathBuf,
@@ -66,6 +69,16 @@ impl Git {
             .env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // A push sends the real objects. Replacement objects and grafts would show gm other
+            // contents and another history than the ones that leave this machine.
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", NO_FILE)
+            .max_output(i32::MAX as usize)
+    }
+
+    /// The start of every push. User settings must not add refs or submodules to the plan.
+    pub fn push(&self) -> Cmd {
+        self.cmd(["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no"])
     }
 
     pub async fn output<I: IntoIterator<Item = S>, S: AsRef<str>>(&self, args: I) -> Result<Output> {
@@ -124,15 +137,67 @@ impl Git {
         Ok(parse_refs(&text))
     }
 
-    /// Heads and tags of a remote. Peeled tag entries are left out.
+    /// Heads and tags of a remote.
     pub async fn ls_remote(&self, url: &str) -> Result<Refs> {
+        heads_and_tags(&self.ls_remote_all(url).await?)
+    }
+
+    /// Every ref that a remote shows, such as notes and pull requests. Peeled tag entries are
+    /// left out. Names are not checked, because services use this space for their own refs.
+    pub async fn ls_remote_all(&self, url: &str) -> Result<Refs> {
         let text = self.ok(["ls-remote", "--quiet", "--", url]).await?;
         let mut refs = parse_refs(&text);
-        refs.retain(|r, _| (r.starts_with("refs/heads/") || r.starts_with("refs/tags/")) && !r.ends_with("^{}"));
-        for name in refs.keys() {
-            check_ref_name(name)?;
-        }
+        refs.retain(|r, _| r.starts_with("refs/") && !r.ends_with("^{}"));
         Ok(refs)
+    }
+
+    /// History ends at a shallow boundary, so a copy of this repository would be incomplete.
+    pub async fn is_shallow(&self) -> Result<bool> {
+        Ok(self.ok(["rev-parse", "--is-shallow-repository"]).await? == "true")
+    }
+
+    /// The URL that a push to `raw` really uses. Git's `url.*.insteadOf` and `pushInsteadOf`
+    /// may point reads and writes at different places, so gm resolves them once and uses the
+    /// result for both.
+    pub async fn resolve_url(&self, raw: &str) -> Result<String> {
+        let rules = self.url_rules().await?;
+        let url = rules.push(raw);
+        self.check_stable(&rules, raw, &url)?;
+        Ok(url)
+    }
+
+    fn check_stable(&self, rules: &UrlRules, raw: &str, url: &str) -> Result<()> {
+        if rules.push(url) == url && rules.fetch(url) == url {
+            return Ok(());
+        }
+        Err(GmError::new(
+            ErrorCode::Unsupported,
+            "Git's url.*.insteadOf settings rewrite this URL more than once",
+        )
+        .target(raw)
+        .cause("reads and pushes would use different repositories, so gm could not protect the destination")
+        .hint("change the insteadOf or pushInsteadOf rule so that its result does not match another rule"))
+    }
+
+    async fn url_rules(&self) -> Result<UrlRules> {
+        let out = self
+            .output([
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^url\..*\.(insteadof|pushinsteadof)$",
+            ])
+            .await?;
+        let mut rules = UrlRules::default();
+        for (key, prefix) in out.text().split('\0').filter_map(|e| e.split_once('\n')) {
+            let Some(rest) = key.strip_prefix("url.") else { continue };
+            if let Some(base) = rest.strip_suffix(".pushinsteadof") {
+                rules.push.push((prefix.into(), base.into()));
+            } else if let Some(base) = rest.strip_suffix(".insteadof") {
+                rules.fetch.push((prefix.into(), base.into()));
+            }
+        }
+        Ok(rules)
     }
 
     pub async fn update_ref(&self, name: &str, oid: &str) -> Result<()> {
@@ -218,6 +283,42 @@ impl Git {
     }
 }
 
+#[derive(Default)]
+struct UrlRules {
+    /// `(prefix, replacement)`
+    fetch: Vec<(String, String)>,
+    push: Vec<(String, String)>,
+}
+
+impl UrlRules {
+    fn apply(rules: &[(String, String)], url: &str) -> Option<String> {
+        rules
+            .iter()
+            .filter(|(prefix, _)| url.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(prefix, base)| format!("{base}{}", &url[prefix.len()..]))
+    }
+    fn fetch(&self, url: &str) -> String {
+        Self::apply(&self.fetch, url).unwrap_or_else(|| url.into())
+    }
+    fn push(&self, url: &str) -> String {
+        Self::apply(&self.push, url).unwrap_or_else(|| self.fetch(url))
+    }
+}
+
+/// The refs that make up a backup.
+pub fn heads_and_tags(all: &Refs) -> Result<Refs> {
+    let refs: Refs = all
+        .iter()
+        .filter(|(r, _)| r.starts_with("refs/heads/") || r.starts_with("refs/tags/"))
+        .map(|(r, o)| (r.clone(), o.clone()))
+        .collect();
+    for name in refs.keys() {
+        check_ref_name(name)?;
+    }
+    Ok(refs)
+}
+
 fn rev_input(include: &[String], exclude: &[String]) -> String {
     let mut s = String::new();
     for i in include {
@@ -258,6 +359,13 @@ pub fn check_ref_name(name: &str) -> Result<()> {
         || name.ends_with('.')
         || name.split('/').any(|p| p.starts_with('.'))
         || name.chars().any(|c| c.is_control() || " ~^:?*[\\\u{7f}".contains(c));
+    if name.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(
+            GmError::new(ErrorCode::Unsupported, "gm supports only ref names in UTF-8")
+                .cause(name.escape_debug().to_string())
+                .hint("rename the branch or tag with Git"),
+        );
+    }
     if bad {
         Err(
             GmError::new(ErrorCode::Rejected, "the remote has a ref with an invalid name")
@@ -286,15 +394,33 @@ impl Repo {
             return Err(e);
         }
         let common_dir = PathBuf::from(out.text().trim_end());
-        let id = match git.config_get("gm.repositoryid").await?.as_deref().map(RepoId::parse) {
-            Some(Some(id)) => id,
-            _ => {
-                let id = RepoId::generate()?;
-                git.ok(["config", "--local", "gm.repositoryid", id.as_str()]).await?;
-                id
-            }
+        // A link could make gm write its files somewhere else.
+        if common_dir
+            .join("gm")
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(GmError::new(
+                ErrorCode::InvalidConfig,
+                "the directory `gm` inside the Git directory is a symbolic link",
+            )
+            .target(common_dir.join("gm").display().to_string())
+            .hint("replace the link with a real directory"));
+        }
+        // A new ID is stored only when gm changes something; see `lock`.
+        let id = match Self::stored_id(&git).await? {
+            Some(id) => id,
+            None => RepoId::generate()?,
         };
         Ok(Self { git, common_dir, id })
+    }
+
+    async fn stored_id(git: &Git) -> Result<Option<RepoId>> {
+        Ok(git
+            .config_get("gm.repositoryid")
+            .await?
+            .as_deref()
+            .and_then(RepoId::parse))
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -306,11 +432,27 @@ impl Repo {
     pub fn state_dir(&self, paths: &Paths) -> PathBuf {
         paths.repo_state(&self.id)
     }
-    pub fn lock(&self, paths: &Paths) -> Result<crate::fsutil::Lock> {
+    /// Every change happens under this lock. It also gives the repository its permanent ID.
+    pub async fn lock(&self, paths: &Paths) -> Result<crate::fsutil::Lock> {
+        if Self::stored_id(&self.git).await?.is_none() {
+            let _naming = crate::fsutil::Lock::acquire(&self.common_dir.join("gm").join("id.lock"), "this repository")?;
+            if Self::stored_id(&self.git).await?.is_none() {
+                self.git
+                    .ok(["config", "--local", "gm.repositoryid", self.id.as_str()])
+                    .await?;
+            }
+        }
+        if Self::stored_id(&self.git).await?.as_ref() != Some(&self.id) {
+            return Err(GmError::new(
+                ErrorCode::Locked,
+                "another gm process has just registered this repository",
+            )
+            .hint("run the command again"));
+        }
         crate::fsutil::Lock::acquire(&self.state_dir(paths).join("repo.lock"), "this repository")
     }
 
-    /// The single push URL of a configured remote.
+    /// The single push URL of a configured remote, with Git's rewriting rules applied.
     pub async fn remote_url(&self, name: &str) -> Result<String> {
         crate::paths::validate_name("remote", name)?;
         let out = self
@@ -324,7 +466,10 @@ impl Repo {
         let text = out.text();
         let urls: Vec<&str> = text.lines().collect();
         match urls.as_slice() {
-            [one] => Ok((*one).to_owned()),
+            [one] => {
+                self.git.check_stable(&self.git.url_rules().await?, one, one)?;
+                Ok((*one).to_owned())
+            }
             _ => Err(GmError::new(
                 ErrorCode::Unsupported,
                 format!("remote {name} has {} push URLs", urls.len()),
@@ -353,6 +498,9 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
     for (i, (k, v)) in entries.into_iter().enumerate() {
         env.push((format!("GIT_CONFIG_KEY_{}", start + i), k));
         env.push((format!("GIT_CONFIG_VALUE_{}", start + i), v));
+    }
+    if let Some(relay) = &ctx.token_relay {
+        env.push((crate::relay::ENV.to_owned(), relay.address()));
     }
     if ctx.non_interactive {
         env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));

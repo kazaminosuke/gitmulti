@@ -54,6 +54,8 @@ pub struct Api {
     auth: Auth,
     /// Gerrit prefixes JSON with `)]}'`.
     pub strip_xssi: bool,
+    /// Keeps the waiting time that the service asks for.
+    pub cooldown: Option<crate::cooldown::Cooldown>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +80,7 @@ impl Api {
             base,
             auth,
             strip_xssi: false,
+            cooldown: None,
         })
     }
 
@@ -93,6 +96,9 @@ impl Api {
     }
 
     pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Reply> {
+        if let Some(c) = &self.cooldown {
+            c.check()?;
+        }
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -103,6 +109,9 @@ impl Api {
             };
             let wait = wait.unwrap_or(1 << attempt);
             if method != Method::GET || !error.retryable || attempt >= 3 || wait > MAX_WAIT {
+                if let Some(c) = &self.cooldown {
+                    c.note(&error);
+                }
                 return Err(error);
             }
             tracing::warn!(%error, wait, "retrying");
@@ -270,7 +279,15 @@ impl Api {
         if let Some(m) = message {
             error = error.cause(m);
         }
-        let wait = number("retry-after");
+        // GitHub, GitLab and others name the time of the reset instead of a duration.
+        let reset = || {
+            ["x-ratelimit-reset", "ratelimit-reset"]
+                .iter()
+                .find_map(|h| number(h))
+                .map(|t| t.saturating_sub(u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or(0)))
+                .filter(|_| limited)
+        };
+        let wait = number("retry-after").or_else(reset);
         if let Some(w) = wait {
             error = error.details(serde_json::json!({ "retry_after_secs": w }));
         }

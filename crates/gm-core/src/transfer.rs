@@ -54,7 +54,7 @@ pub async fn is_destructive(repo: &Repo, name: &str, old: Option<&str>, new: Opt
         (Some(_), None) => true,
         (Some(o), Some(n)) if o == n => false,
         // Moving a tag always loses the old one.
-        (Some(_), Some(_)) if !name.starts_with("refs/heads/") => true,
+        (Some(_), Some(_)) if name.starts_with("refs/tags/") => true,
         (Some(o), Some(n)) => repo.git.is_ancestor(o, n).await? != Some(true),
     })
 }
@@ -79,6 +79,12 @@ pub async fn diff(repo: &Repo, source: &Refs, remote: &Refs) -> Result<Diff> {
         .map(|(n, o)| (n.clone(), o.clone()))
         .collect();
     Ok(Diff { changes, extra })
+}
+
+/// Gerrit and some other services turn a push to `refs/for/<branch>` into a review. The ref
+/// itself never exists, so there is nothing to compare or to read back.
+pub fn is_review_ref(name: &str) -> bool {
+    name.starts_with("refs/for/")
 }
 
 pub fn is_rescue_ref(prefix: &str, name: &str) -> bool {
@@ -162,13 +168,21 @@ pub async fn apply(
     let mut applied = Applied::default();
     let known = repo.git.existing(remote.values()).await?;
     let plan = plan_parts(ctx, repo, dest, changes, &known, &mut applied.warnings).await?;
+    if options.atomic && plan.len() > 1 {
+        return Err(GmError::new(
+            ErrorCode::LimitExceeded,
+            format!("the data needs {} pushes, which cannot be atomic", plan.len()),
+        )
+        .target(&dest.name)
+        .hint("nothing was pushed; repeat without --atomic, or push fewer refs"));
+    }
 
     if !options.no_rescue {
-        rescue(ctx, repo, dest, changes, options, journal).await?;
+        rescue(ctx, repo, dest, remote, changes, options, journal).await?;
     }
     if !dest.url.is_native() {
         // Helpers cannot be trusted to enforce a lease, so compare right before the push.
-        let current = repo.git.ls_remote(dest.url.as_str()).await?;
+        let current = repo.git.ls_remote_all(dest.url.as_str()).await?;
         for c in changes {
             if current.get(&c.name) != c.old.as_ref() {
                 return Err(changed(&c.name));
@@ -177,16 +191,29 @@ pub async fn apply(
     }
     applied.parts = plan.len();
     for (i, group) in plan.iter().enumerate() {
-        push_group(repo, dest, group, options).await.inspect_err(|e| {
-            let _ = journal.step("push", false, Some(format!("part {} of {}: {e}", i + 1, plan.len())));
-        })?;
-        journal.step("push", true, Some(format!("part {} of {}", i + 1, plan.len())))?;
+        let part = format!("part {} of {}", i + 1, plan.len());
+        if let Err(e) = push_group(repo, dest, group, options).await {
+            let seen = outcome(repo, dest, group, &e).await;
+            journal.step("push", seen == Outcome::Applied, Some(format!("{part}: {e}")))?;
+            if seen != Outcome::Applied {
+                // Earlier parts are on the remote whatever happened to this one.
+                let seen = if i > 0 { Outcome::Partial } else { seen };
+                return Err(with_outcome(e, seen));
+            }
+            applied.warnings.push(format!(
+                "the push to {} reported an error, but the remote has the new commits: {e}",
+                dest.name
+            ));
+            continue;
+        }
+        journal.step("push", true, Some(part))?;
     }
-    match repo.git.ls_remote(dest.url.as_str()).await {
+    match repo.git.ls_remote_all(dest.url.as_str()).await {
         Ok(after) => {
+            unplanned(repo, dest, remote, &after, changes, journal, &mut applied.warnings).await?;
             let wrong: Vec<&str> = changes
                 .iter()
-                .filter(|c| after.get(&c.name) != c.new.as_ref())
+                .filter(|c| !is_review_ref(&c.name) && after.get(&c.name) != c.new.as_ref())
                 .map(|c| c.name.as_str())
                 .collect();
             applied.verified = wrong.is_empty();
@@ -206,6 +233,95 @@ pub async fn apply(
     Ok(applied)
 }
 
+/// What a failed push left on the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Applied,
+    Unchanged,
+    Partial,
+    Unknown,
+}
+
+/// Records the outcome in `details.remote_state` for people, agents and the journal.
+fn with_outcome(mut e: GmError, outcome: Outcome) -> GmError {
+    let mut details = e.details.take().unwrap_or_else(|| serde_json::json!({}));
+    details["remote_state"] = serde_json::to_value(outcome).unwrap_or_default();
+    if outcome == Outcome::Unknown {
+        e = e.hint("the connection failed during the push and the remote could not be read again; run `gm push` once more: it compares first and sends only what is missing");
+    }
+    e.details(details)
+}
+
+/// The journal status that belongs to a failed `apply`.
+pub fn failed_status(e: &GmError) -> crate::journal::Status {
+    use crate::journal::Status;
+    match e.details.as_ref().and_then(|d| d["remote_state"].as_str()) {
+        Some("partial") => Status::Partial,
+        Some("unknown") => Status::Unknown,
+        _ if e.code == ErrorCode::PartialFailure => Status::Partial,
+        _ => Status::Failed,
+    }
+}
+
+/// A lost connection may hide a success, so the remote is asked again.
+async fn outcome(repo: &Repo, dest: &Dest, group: &[RefChange], e: &GmError) -> Outcome {
+    match e.code {
+        ErrorCode::PartialFailure => return Outcome::Partial,
+        ErrorCode::Network | ErrorCode::Timeout | ErrorCode::GitFailed | ErrorCode::Internal => {}
+        // The server answered and refused.
+        _ => return Outcome::Unchanged,
+    }
+    if group.iter().any(|c| is_review_ref(&c.name)) {
+        return Outcome::Unknown;
+    }
+    let Ok(now) = repo.git.ls_remote_all(dest.url.as_str()).await else {
+        return Outcome::Unknown;
+    };
+    let done = group.iter().filter(|c| now.get(&c.name) == c.new.as_ref()).count();
+    match done {
+        n if n == group.len() => Outcome::Applied,
+        0 => Outcome::Unchanged,
+        _ => Outcome::Partial,
+    }
+}
+
+/// Reports commits of this clone that reached refs outside the plan, for example through a hook.
+async fn unplanned(
+    repo: &Repo,
+    dest: &Dest,
+    before: &Refs,
+    after: &Refs,
+    changes: &[RefChange],
+    journal: &Journal,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let ours = |name: &String| {
+        changes.iter().any(|c| c.name == *name)
+            || journal.op.rescues.iter().any(|r| r.remote_ref.as_ref() == Some(name))
+    };
+    let new: Refs = after
+        .iter()
+        .filter(|(n, _)| n.starts_with("refs/heads/") || n.starts_with("refs/tags/"))
+        .filter(|(n, o)| before.get(*n) != Some(o) && !ours(n))
+        .map(|(n, o)| (n.clone(), o.clone()))
+        .collect();
+    let known = repo.git.existing(new.values()).await?;
+    let names: Vec<&str> = new
+        .iter()
+        .filter(|(_, o)| known.contains(o))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if !names.is_empty() {
+        warnings.push(format!(
+            "refs on {} changed during this push although they were not part of the plan, so gm did not scan them for it: {}",
+            dest.name,
+            names.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn changed(name: &str) -> GmError {
     GmError::new(
         ErrorCode::RemoteChanged,
@@ -218,6 +334,7 @@ async fn rescue(
     ctx: &Ctx,
     repo: &Repo,
     dest: &Dest,
+    remote: &Refs,
     changes: &[RefChange],
     options: &Options,
     journal: &mut Journal,
@@ -250,9 +367,19 @@ async fn rescue(
             } else {
                 ("heads", name.trim_start_matches("refs/heads/"))
             };
-            format!("refs/{kind}/{prefix}/{id}/{rest}")
+            // An earlier attempt may already have saved this commit.
+            let start = format!("refs/{kind}/{prefix}/");
+            let end = format!("/{rest}");
+            remote
+                .iter()
+                .find(|(n, o)| {
+                    *o == oid && n.starts_with(&start) && n.ends_with(&end) && !changes.iter().any(|c| c.name == **n)
+                })
+                .map_or_else(|| format!("{start}{id}/{rest}"), |(n, _)| n.clone())
         });
-        if let Some(r) = &remote_ref {
+        if let Some(r) = &remote_ref
+            && !remote.contains_key(r)
+        {
             remote_refs.push((r.clone(), oid.clone()));
         }
         journal.op.rescues.push(Rescue {
@@ -272,10 +399,7 @@ async fn rescue(
         .refuse(repo, &as_refs, "the rescue ref for the current remote history")
         .await?;
 
-    let mut cmd = repo
-        .git
-        .cmd(["push", "--porcelain", "--no-verify"])
-        .timeout(ctx.timeout());
+    let mut cmd = repo.git.push().arg("--no-verify").timeout(ctx.timeout());
     if dest.url.is_native() {
         cmd = cmd.args(remote_refs.iter().map(|(r, _)| format!("--force-with-lease={r}:")));
     }
@@ -284,28 +408,37 @@ async fn rescue(
         .arg(dest.url.as_str())
         .args(remote_refs.iter().map(|(r, o)| format!("{o}:{r}")))
         .output()
-        .await
-        .map_err(failed)?;
-    if !out.ok() {
-        let e = git_error("git push (rescue refs)", &format!("{}\n{}", out.text(), out.stderr));
-        journal.step("create_remote_rescue_refs", false, Some(e.to_string()))?;
-        return Err(failed(e));
-    }
-    let after = repo.git.ls_remote(dest.url.as_str()).await.map_err(failed)?;
+        .await;
+    let problem = match out {
+        Ok(o) if o.ok() => None,
+        Ok(o) => Some(git_error(
+            "git push (rescue refs)",
+            &format!("{}\n{}", o.text(), o.stderr),
+        )),
+        Err(e) => Some(e),
+    };
+    // Only what the remote shows counts. After a lost answer the refs may well be there.
+    let after = match repo.git.ls_remote(dest.url.as_str()).await {
+        Ok(a) => a,
+        Err(e) => {
+            let e = problem.unwrap_or(e);
+            journal.step("create_remote_rescue_refs", false, Some(e.to_string()))?;
+            return Err(failed(e));
+        }
+    };
     for (r, oid) in &remote_refs {
         if after.get(r) != Some(oid) {
-            journal.step("verify_remote_rescue_refs", false, Some(r.clone()))?;
-            return Err(failed(GmError::new(
-                ErrorCode::RescueFailed,
-                format!("{r} is not visible on the remote"),
-            )));
+            let e = problem
+                .unwrap_or_else(|| GmError::new(ErrorCode::RescueFailed, format!("{r} is not visible on the remote")));
+            journal.step("create_remote_rescue_refs", false, Some(e.to_string()))?;
+            return Err(failed(e));
         }
     }
     journal.step("create_remote_rescue_refs", true, None)
 }
 
 async fn push_group(repo: &Repo, dest: &Dest, group: &[RefChange], options: &Options) -> Result<()> {
-    let mut args = vec!["push".to_owned(), "--porcelain".into()];
+    let mut args: Vec<String> = vec![];
     if options.no_verify {
         args.push("--no-verify".into());
     }
@@ -331,9 +464,8 @@ async fn push_group(repo: &Repo, dest: &Dest, group: &[RefChange], options: &Opt
         };
         args.push(format!("{force}{}:{}", c.new.as_deref().unwrap_or(""), c.name));
     }
-    let cmd = repo.git.cmd(args);
     let what = format!("git push to {}", dest.name);
-    let out = cmd.output().await?;
+    let out = repo.git.push().args(args).output().await?;
     let results = parse_porcelain(&out.text());
     let refused: Vec<&RefResult> = results.iter().filter(|r| r.flag == '!').collect();
     if out.ok() && refused.is_empty() {
@@ -567,9 +699,9 @@ where
     }
 }
 
-/// Reads a remote and adds context to a failure.
+/// Reads every ref of a remote and adds context to a failure.
 pub async fn read_refs(repo: &Repo, dest: &Dest) -> Result<Refs> {
-    repo.git.ls_remote(dest.url.as_str()).await.map_err(|e| {
+    repo.git.ls_remote_all(dest.url.as_str()).await.map_err(|e| {
         let (code, _) = classify(e.cause.as_deref().unwrap_or(""));
         let mut e = e.target(&dest.name);
         e.code = if code == ErrorCode::GitFailed { e.code } else { code };

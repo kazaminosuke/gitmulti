@@ -41,7 +41,7 @@ fn help(out: &mut String, path: &str, mut command: clap::Command) {
 
 #[test]
 fn cli_reference_is_current() {
-    let mut out = format!("# Command reference\n\n{HEAD}`gm` and `gmulti` are the same program.\n\n");
+    let mut out = format!("# Command reference\n\n{HEAD}`gm` is an optional short name for the same program.\n\n");
     help(&mut out, "", gm_cli::command());
     check("CLI.md", &(out.trim_end().to_owned() + "\n"));
 }

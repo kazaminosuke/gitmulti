@@ -68,6 +68,35 @@ pub fn broken_config(e: GmError) -> Reply {
     reply
 }
 
+/// Oh My Zsh and similar setups define `gm` as `git merge`. An alias wins over a program on PATH.
+fn shell_alias() -> Option<String> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let zdot = std::env::var_os("ZDOTDIR").map_or_else(|| home.clone(), Into::into);
+    [
+        zdot.join(".zshrc"),
+        zdot.join(".zsh_aliases"),
+        home.join(".bashrc"),
+        home.join(".bash_aliases"),
+        home.join(".aliases"),
+        home.join(".config/fish/config.fish"),
+    ]
+    .into_iter()
+    .find(|f| std::fs::read_to_string(f).is_ok_and(|t| defines_gm(&t)))
+    .map(|f| f.display().to_string())
+}
+
+fn defines_gm(setup: &str) -> bool {
+    setup.lines().map(str::trim_start).any(|l| {
+        let alias = l
+            .strip_prefix("alias ")
+            .or_else(|| l.strip_prefix("abbr -a "))
+            .map(|a| a.trim_start_matches("-g ").trim_start());
+        alias.is_some_and(|a| a.starts_with("gm=") || a.starts_with("gm "))
+            // The alias comes from the `git` plugin that these lines load.
+            || !l.starts_with('#') && (l.contains("oh-my-zsh") || l.contains("cachyos-config.zsh"))
+    })
+}
+
 /// Git configuration keys that may hold a secret in plain text. Only names are read.
 fn suspicious(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
@@ -183,6 +212,15 @@ pub async fn run(app: &App, online: bool) -> Result<Reply> {
         );
     }
 
+    if let Some(file) = shell_alias() {
+        r.add(
+            "warning",
+            "command name",
+            format!("the shell setup in {file} may define `gm` as an alias of `git merge`"),
+            Some("`gm push` would then run `git merge push`; use the command `gmulti`"),
+        );
+    }
+
     if let Some(g) = &git {
         let out = g
             .output(["config", "--list", "--name-only", "--show-scope", "-z"])
@@ -196,11 +234,16 @@ pub async fn run(app: &App, online: bool) -> Result<Reply> {
             }
         }
         for k in keys {
+            let hint = if k.starts_with("nostr.") {
+                "docs/AUTH.md explains how to move the key into the credential store with `ngit account login`, without showing it"
+            } else {
+                "move the value into a credential store with the tool that owns it; gm does not change it"
+            };
             r.add(
                 "warning",
                 "plain-text secret",
                 format!("the Git configuration has the key {k}"),
-                Some("move the value into a credential store with the tool that owns it; gm does not change it"),
+                Some(hint),
             );
         }
     }
@@ -264,6 +307,12 @@ async fn repository(app: &App, repo: &Repo, r: &mut Report) {
             Ok(Some(s)) if matches!(s.status, TargetStatus::Synced | TargetStatus::UpToDate) => {
                 r.add("ok", &name, format!("last success {}", s.last_attempt), None)
             }
+            Ok(Some(s)) if s.status == TargetStatus::Deferred => r.add(
+                "warning",
+                &name,
+                format!("not synchronised since the push of {}", s.last_attempt),
+                Some("`gm sync` updates it now"),
+            ),
             Ok(Some(s)) => r.add(
                 "warning",
                 &name,
@@ -284,7 +333,7 @@ async fn repository(app: &App, repo: &Repo, r: &mut Report) {
     let unfinished = journal::list(ctx, repo)
         .unwrap_or_default()
         .into_iter()
-        .filter(|o| matches!(o.status, Status::Running | Status::Interrupted))
+        .filter(|o| matches!(o.status, Status::Running | Status::Interrupted | Status::Unknown))
         .count();
     if unfinished > 0 {
         r.add(
@@ -298,6 +347,21 @@ async fn repository(app: &App, repo: &Repo, r: &mut Report) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gm_alias_is_noticed() {
+        for yes in [
+            "alias gm='git merge'",
+            "  alias -g gm=x",
+            "source $ZSH/oh-my-zsh.sh",
+            "alias gm 'git merge'",
+        ] {
+            assert!(super::defines_gm(yes), "{yes}");
+        }
+        for no in ["alias gmt='x'", "# source oh-my-zsh.sh", "export PATH=gm"] {
+            assert!(!super::defines_gm(no), "{no}");
+        }
+    }
+
     #[test]
     fn only_secret_like_keys_are_reported() {
         for k in [

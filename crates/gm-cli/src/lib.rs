@@ -8,10 +8,11 @@ mod logging;
 mod output;
 
 use args::{Cli, Command};
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use gm_core::paths::Paths;
 use gm_core::provider::{Registry, is_enabled};
-use gm_core::secretstore::OsStore;
+use gm_core::relay;
+use gm_core::secretstore::{OsStore, Secret};
 use gm_core::{Ctx, ErrorCode, GmError, Result};
 use output::Reply;
 use std::io::IsTerminal;
@@ -39,7 +40,11 @@ pub fn command() -> clap::Command {
 }
 
 pub fn main() -> ExitCode {
-    let mut cli = match Cli::try_parse() {
+    let parsed = Cli::command()
+        .name(output::program())
+        .try_get_matches()
+        .and_then(|m| <Cli as clap::FromArgMatches>::from_arg_matches(&m));
+    let mut cli = match parsed {
         Ok(c) => c,
         Err(e) => return ExitCode::from(usage_error(&e)),
     };
@@ -123,6 +128,7 @@ fn name(c: &Command) -> &'static str {
         Command::Repo(_) => "repo",
         Command::Provider(_) => "provider",
         Command::Backup(_) => "backup",
+        Command::Primary(_) => "primary",
         Command::Doctor { .. } => "doctor",
         Command::Scan(_) => "scan",
         Command::Archive(_) => "archive",
@@ -151,23 +157,33 @@ async fn run(cli: Cli) -> Result<Reply> {
         Ok(c) => c,
         // Diagnosis and repair must work with a broken configuration.
         Err(e) if matches!(cli.command, Command::Doctor { .. }) => return Ok(doctor::broken_config(e)),
+        Err(_) if commands::repairs_config(&cli.command) => {
+            Ctx::with_config(paths.clone(), Default::default(), Arc::new(OsStore))
+        }
         Err(e) => return Err(e),
     };
     ctx.non_interactive = cli.global.non_interactive;
     ctx.helper_exe = std::env::current_exe().ok();
+    let mut from_environment = vec![];
     for p in &registry.0 {
         let d = p.descriptor();
         if let Some(t) = d.token
             && is_enabled(&ctx, d)
         {
+            let own = std::env::var(t.env).ok().filter(|v| !v.trim().is_empty());
             // Asking the credential store here could open an unlock dialog for every Git command.
-            let has_token = std::env::var_os(t.env).is_some_and(|v| !v.is_empty())
+            let has_token = own.is_some()
+                || relay::offers(d.id)
                 || ctx.config.providers.get(d.id).is_some_and(|c| c.account.is_some());
             if has_token {
                 ctx.token_hosts.push((t.git_host.into(), d.id.into()));
             }
+            if let Some(token) = own {
+                from_environment.push((d.id.to_owned(), Secret::new(token)));
+            }
         }
     }
+    ctx.token_relay = relay::Relay::serve(from_environment)?.map(Arc::new);
     let app = App {
         ctx,
         registry,

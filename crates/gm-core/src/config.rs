@@ -178,6 +178,9 @@ pub struct ProviderConfig {
     pub max_object_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_repo_bytes: Option<u64>,
+    /// Shortest time between two synchronisations that follow a push.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_sync_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -214,6 +217,9 @@ pub struct BackupTarget {
     /// The user accepted that a private repository is copied to this non-private target.
     #[serde(default)]
     pub allow_public: bool,
+    /// Whether `gm push` synchronises this target. The provider decides when this is not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_push: Option<bool>,
 }
 fn yes() -> bool {
     true
@@ -293,7 +299,7 @@ pub fn parse<T: Versioned>(text: &str, origin: &str) -> Result<T> {
         // `message()` leaves out the quoted source line, which could hold a secret.
         GmError::new(ErrorCode::InvalidConfig, format!("{origin} is not valid"))
             .cause(e.message())
-            .hint("fix the file, or move it away to start from the defaults")
+            .hint("fix the file, replace it with `gm config import`, or move it away to start from the defaults")
     };
     let head: Head = toml::from_str(text).map_err(invalid)?;
     if let Some(v) = head.version
@@ -346,6 +352,12 @@ pub fn update<T: Versioned, R>(path: &Path, change: impl FnOnce(&mut T) -> Resul
     Ok(result)
 }
 
+/// Replaces a file, even when the old one cannot be read any more.
+pub fn replace<T: Versioned>(path: &Path, config: &T) -> Result<()> {
+    let _lock = Lock::acquire(&path.with_extension("lock"), "the configuration")?;
+    save(path, config)
+}
+
 /// Dotted-key access for `gm config`.
 pub fn get_key<T: Versioned>(config: &T, key: &str) -> Result<serde_json::Value> {
     let value = serde_json::to_value(config)?;
@@ -386,7 +398,10 @@ pub fn set_key<T: Versioned>(config: &T, key: &str, raw: Option<&[String]>) -> R
             let new = match current {
                 Some(serde_json::Value::Array(_)) => serde_json::json!(values),
                 Some(serde_json::Value::Bool(_)) => serde_json::json!(parse_bool(one()?)?),
-                _ if last.starts_with("max_") || matches!(current, Some(serde_json::Value::Number(_))) => {
+                _ if last.starts_with("max_")
+                    || last.starts_with("min_")
+                    || matches!(current, Some(serde_json::Value::Number(_))) =>
+                {
                     serde_json::json!(
                         one()?
                             .parse::<u64>()

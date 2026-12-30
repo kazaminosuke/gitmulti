@@ -19,19 +19,26 @@ pub struct Ctx {
     pub non_interactive: bool,
     /// `(host, provider id)` pairs whose Git credentials come from GM.
     pub token_hosts: Vec<(String, String)>,
+    /// Hands tokens from the environment to the credential helper.
+    pub token_relay: Option<Arc<crate::relay::Relay>>,
 }
 
 impl Ctx {
     pub fn new(paths: Paths, secrets: Arc<dyn SecretStore>) -> Result<Self> {
         let config = config::load(&paths.global_config())?;
-        Ok(Self {
+        Ok(Self::with_config(paths, config, secrets))
+    }
+
+    pub fn with_config(paths: Paths, config: GlobalConfig, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
             paths,
             config,
             secrets,
             helper_exe: None,
             non_interactive: true,
             token_hosts: vec![],
-        })
+            token_relay: None,
+        }
     }
 
     pub fn timeout(&self) -> Duration {
@@ -72,6 +79,9 @@ impl Ctx {
             && !v.trim().is_empty()
         {
             return Ok(Some((Secret::new(v), "environment")));
+        }
+        if let Some(v) = crate::relay::ask(d.id) {
+            return Ok(Some((v, "environment")));
         }
         // A login records the account name. Without one there is nothing to look up, and
         // public requests work on machines that have no credential store.

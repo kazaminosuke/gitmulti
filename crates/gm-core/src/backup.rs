@@ -52,6 +52,13 @@ pub fn parse_recipient(s: &str) -> Result<Box<dyn age::Recipient + Send>> {
 
 /// Creates the backup key in the system credential store and returns its public recipient.
 pub fn key_init(ctx: &Ctx) -> Result<String> {
+    if let Some(recipient) = key_public(ctx)?
+        && !ctx.config.backup.recipients.contains(&recipient)
+    {
+        // An earlier run stored the key and stopped before it changed the configuration.
+        add_recipient(ctx, &recipient)?;
+        return Ok(recipient);
+    }
     if ctx.secrets.get(BACKUP_KEY)?.is_some() {
         return Err(
             GmError::new(ErrorCode::Rejected, "a backup key already exists; it was not replaced").hint(
@@ -69,13 +76,48 @@ pub fn key_init(ctx: &Ctx) -> Result<String> {
             "the credential store did not keep the backup key",
         );
     }
+    add_recipient(ctx, &recipient)?;
+    Ok(recipient)
+}
+
+fn add_recipient(ctx: &Ctx, recipient: &str) -> Result<()> {
     config::update::<GlobalConfig, _>(&ctx.paths.global_config(), |c| {
-        if !c.backup.recipients.contains(&recipient) {
-            c.backup.recipients.push(recipient.clone());
+        if !c.backup.recipients.iter().any(|r| r == recipient) {
+            c.backup.recipients.push(recipient.into());
         }
         Ok(())
-    })?;
-    Ok(recipient)
+    })
+}
+
+/// Whether new backups can be read back here, with the key in the credential store.
+pub fn can_decrypt(ctx: &Ctx) -> bool {
+    key_public(ctx)
+        .ok()
+        .flatten()
+        .is_some_and(|k| ctx.config.backup.recipients.contains(&k))
+}
+
+fn export_record(ctx: &Ctx) -> PathBuf {
+    ctx.paths.state.join("backup-key-exports.json")
+}
+
+/// A warning when the only private key lies in this computer's credential store.
+pub fn key_notice(ctx: &Ctx) -> Option<String> {
+    let own = key_public(ctx).ok().flatten()?;
+    let recipients = &ctx.config.backup.recipients;
+    let exported: Vec<String> = read_json(&export_record(ctx)).ok().flatten().unwrap_or_default();
+    if recipients.iter().any(|r| *r != own) || !recipients.contains(&own) || exported.contains(&own) {
+        return None;
+    }
+    Some("the only backup key is in this computer's credential store. If the computer is lost, no backup can be read: run `gm backup key export --to <file> --confirm-secret-export` and keep the file somewhere else".into())
+}
+
+pub fn shallow_error() -> GmError {
+    GmError::new(
+        ErrorCode::BackupFailed,
+        "this is a shallow clone, so a backup of it could not be restored",
+    )
+    .hint("run `git fetch --unshallow`, then retry")
 }
 
 /// The recipient that belongs to the key in the credential store.
@@ -100,6 +142,13 @@ pub fn key_export(ctx: &Ctx, to: &Path) -> Result<()> {
     let mut f = create_private(to)?;
     writeln!(f, "{}", secret.expose())?;
     f.sync_all()?;
+    if let Some(own) = key_public(ctx)? {
+        let mut exported: Vec<String> = read_json(&export_record(ctx)).ok().flatten().unwrap_or_default();
+        if !exported.contains(&own) {
+            exported.push(own);
+            write_json(&export_record(ctx), &exported)?;
+        }
+    }
     Ok(())
 }
 
@@ -157,13 +206,19 @@ pub async fn create(ctx: &Ctx, repo: &Repo, extra: &Refs, reason: &str, sensitiv
         .map(|r| parse_recipient(r))
         .collect::<Result<Vec<_>>>()?;
     let id = format!("bk-{}-{}", crate::journal::stamp(), random_hex(4)?);
-    let refs = repo.git.local_refs("refs/").await?;
+    if repo.git.is_shallow().await? {
+        return Err(shallow_error());
+    }
+    let mut refs = repo.git.local_refs("refs/").await?;
+    refs.retain(|n, _| !is_temporary(n));
+    let unnamed = unnamed_commits(repo).await?;
     let mut temporary = vec![];
-    for (i, oid) in extra.values().enumerate() {
+    for (i, oid) in extra.values().chain(unnamed.values()).enumerate() {
         let name = format!("refs/gm/tmp/{id}/{i}");
         repo.git.update_ref(&name, oid).await?;
         temporary.push(name);
     }
+    refs.extend(unnamed);
     let folder = dir(ctx, repo);
     fsutil::private_dir(&folder)?;
     let file = folder.join(format!("{id}.bundle.age"));
@@ -200,6 +255,34 @@ pub async fn create(ctx: &Ctx, repo: &Repo, extra: &Refs, reason: &str, sensitiv
     }
     write_json(&folder.join(format!("{id}.json")), &meta)?;
     Ok(meta)
+}
+
+/// Refs that exist only while an operation runs.
+pub fn is_temporary(name: &str) -> bool {
+    name.starts_with("refs/gm/tmp/") || name.starts_with("refs/gm/purge/")
+}
+
+pub const STASH: &str = "refs/gm/stash/";
+pub const DETACHED: &str = "refs/gm/detached-head";
+
+/// Commits that no ref names: older stash entries and a detached HEAD.
+async fn unnamed_commits(repo: &Repo) -> Result<Refs> {
+    let mut out = Refs::new();
+    let log = repo
+        .git
+        .output(["log", "--walk-reflogs", "--format=%H", "refs/stash", "--"])
+        .await?;
+    if log.ok() {
+        for (i, oid) in log.text().lines().enumerate() {
+            out.insert(format!("{STASH}{i:06}"), oid.into());
+        }
+    }
+    if !repo.git.output(["symbolic-ref", "--quiet", "HEAD"]).await?.ok()
+        && let Some(oid) = repo.git.rev_parse("HEAD").await?
+    {
+        out.insert(DETACHED.into(), oid);
+    }
+    Ok(out)
 }
 
 async fn write_bundle(
@@ -353,6 +436,23 @@ pub fn get(ctx: &Ctx, repo: &Repo, id: &str) -> Result<Meta> {
     read_json(&dir(ctx, repo).join(format!("{id}.json")))?.ok_or_else(|| {
         GmError::new(ErrorCode::NotFound, format!("no such local backup: {id}")).hint("`gm backup local` shows them")
     })
+}
+
+/// Rebuilds the repository in a temporary directory, which is the only proof that a backup works.
+pub async fn verify(ctx: &Ctx, meta: &Meta, identity_file: Option<&Path>) -> Result<()> {
+    let work = fsutil::WorkDir::new(&ctx.paths.cache)?;
+    crate::restore::backup_to_dir(ctx, meta, identity_file, &work.path().join("check"))
+        .await
+        .map(drop)
+        .map_err(|e| match e.code {
+            ErrorCode::GitFailed => GmError::new(
+                ErrorCode::BackupFailed,
+                format!("backup {} is readable, but it cannot be restored", meta.id),
+            )
+            .cause(&e)
+            .hint("it was probably made from a shallow or damaged clone; make a new backup from a complete one"),
+            _ => e,
+        })
 }
 
 /// Decrypts a backup into a temporary bundle that is deleted with the returned directory.

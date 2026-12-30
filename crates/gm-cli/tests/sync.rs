@@ -231,8 +231,11 @@ fn bundles_on_encrypted_storage_round_trip() {
     fs::write(s.path("home/rclone-offline"), "").unwrap();
     s.gm(&["config", "set", "--global", "network.retries", "0"]).ok();
     s.commit("c.txt", "three\n");
-    let v = s.gm(&["push"]).fails(11, "partial_failure");
-    assert_eq!(v["data"]["sync"]["targets"][0]["error"]["code"], "network");
+    // Every synchronisation uploads the whole repository, so pushes in quick succession share one.
+    let v = s.gm(&["push"]).ok();
+    assert_eq!(v["data"]["sync"]["targets"][0]["status"], "deferred");
+    let v = s.gm(&["sync"]).fails(11, "partial_failure");
+    assert_eq!(v["data"]["targets"][0]["error"]["code"], "network");
 }
 
 #[test]

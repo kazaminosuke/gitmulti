@@ -111,8 +111,14 @@ pub async fn from_operation(
     branch: Option<&str>,
     identity: Option<&Path>,
 ) -> Result<Restored> {
-    let _lock = repo.lock(&ctx.paths)?;
+    let _lock = repo.lock(&ctx.paths).await?;
     let op = journal::get(ctx, repo, id)?;
+    // Some URLs hold a key, which the journal does not keep. The configuration still has it.
+    let url = if op.url.contains(crate::redact::MASK) {
+        configured_url(repo, &op.target).await?
+    } else {
+        op.url.clone()
+    };
     if let Some(b) = &op.backup {
         let meta = backup::get(ctx, repo, b)?;
         return restore_backup(ctx, repo, &meta, name, branch, identity).await;
@@ -138,9 +144,16 @@ pub async fn from_operation(
                 "the commit is no longer in this clone and has no rescue ref on the remote",
             ));
         };
-        fetch_exact(repo, &op.url, &r, oid).await?;
+        fetch_exact(repo, &url, &r, oid).await?;
     }
     create_branch(repo, &format!("operation {id}"), original, oid, branch).await
+}
+
+async fn configured_url(repo: &Repo, target: &str) -> Result<String> {
+    match repo.config()?.backups.iter().find(|b| b.name == target) {
+        Some(b) => Ok(b.url.clone()),
+        None => repo.remote_url(target).await,
+    }
 }
 
 async fn fetch_exact(repo: &Repo, url: &str, name: &str, oid: &str) -> Result<()> {
@@ -174,7 +187,7 @@ pub async fn from_backup(
     branch: Option<&str>,
     identity: Option<&Path>,
 ) -> Result<Restored> {
-    let _lock = repo.lock(&ctx.paths)?;
+    let _lock = repo.lock(&ctx.paths).await?;
     let meta = backup::get(ctx, repo, id)?;
     restore_backup(ctx, repo, &meta, name, branch, identity).await
 }
@@ -182,7 +195,7 @@ pub async fn from_backup(
 /// Refs in the backup by their original name. Saved remote commits win over local refs.
 fn backup_refs(meta: &Meta) -> Refs {
     let mut refs: Refs = meta.refs.clone();
-    refs.retain(|n, _| n.starts_with("refs/heads/") || n.starts_with("refs/tags/"));
+    refs.retain(|n, _| !backup::is_temporary(n));
     if meta.sensitive {
         refs.extend(meta.extra.clone());
     }
@@ -232,11 +245,11 @@ pub async fn from_remote(
     name: Option<&str>,
     branch: Option<&str>,
 ) -> Result<Restored> {
-    let _lock = repo.lock(&ctx.paths)?;
+    let _lock = repo.lock(&ctx.paths).await?;
     if url.scheme == bundle_remote::SCHEME {
         let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
         let (file, entry) = bundle_remote::Remote::new(ctx, url)?
-            .download(work.path(), None)
+            .download(ctx, &repo.git, work.path(), None)
             .await?;
         let (original, oid) = pick(&entry.refs, name)?;
         unbundle(&repo.git, &file).await?;
@@ -283,10 +296,51 @@ pub async fn backup_to_dir(ctx: &Ctx, meta: &Meta, identity: Option<&Path>, dir:
 pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>, dir: &Path) -> Result<RestoredDir> {
     check_new_dir(dir)?;
     let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
+    let git = Git::new(ctx, std::env::current_dir()?)?;
     let (bundle, entry) = bundle_remote::Remote::new(ctx, url)?
-        .download(work.path(), file)
+        .download(ctx, &git, work.path(), file)
         .await?;
     bundle_to_dir(ctx, &bundle, &entry.refs, dir, &url.display()).await
+}
+
+/// Copies every branch and tag of a Git remote into a new repository, including saved commits.
+pub async fn remote_to_dir(ctx: &Ctx, url: &RemoteUrl, dir: &Path) -> Result<RestoredDir> {
+    check_new_dir(dir)?;
+    let outer = Git::new(ctx, std::env::current_dir()?)?;
+    let refs = outer.ls_remote(url.as_str()).await?;
+    if refs.is_empty() {
+        return Err(GmError::new(ErrorCode::NotFound, "the remote has no branches or tags").target(url.display()));
+    }
+    let (git, path) = init_dir(ctx, &outer, &refs, dir).await?;
+    git.ok([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--",
+        url.as_str(),
+        "+refs/heads/*:refs/gm/restore/heads/*",
+        "+refs/tags/*:refs/gm/restore/tags/*",
+    ])
+    .await?;
+    let restored = finish_dir(&git, &refs, &path, &url.display()).await?;
+    for name in git.local_refs("refs/gm/restore/").await?.keys() {
+        git.delete_ref(name).await?;
+    }
+    Ok(restored)
+}
+
+async fn init_dir(ctx: &Ctx, outer: &Git, refs: &Refs, dir: &Path) -> Result<(Git, String)> {
+    let path = dir.to_string_lossy().into_owned();
+    let format = if refs.values().any(|o| o.len() == 64) {
+        "sha256"
+    } else {
+        "sha1"
+    };
+    outer
+        .ok(["init", "--quiet", &format!("--object-format={format}"), "--", &path])
+        .await?;
+    Ok((Git::new(ctx, dir)?, path))
 }
 
 pub(crate) async fn bundle_to_dir(
@@ -296,19 +350,28 @@ pub(crate) async fn bundle_to_dir(
     dir: &Path,
     source: &str,
 ) -> Result<RestoredDir> {
-    let path = dir.to_string_lossy().into_owned();
     let outer = Git::new(ctx, std::env::current_dir()?)?;
-    let format = if refs.values().any(|o| o.len() == 64) {
-        "sha256"
-    } else {
-        "sha1"
-    };
-    outer
-        .ok(["init", "--quiet", &format!("--object-format={format}"), "--", &path])
-        .await?;
-    let git = Git::new(ctx, dir)?;
+    let (git, path) = init_dir(ctx, &outer, refs, dir).await?;
     unbundle(&git, bundle).await?;
     finish_dir(&git, refs, &path, source).await
+}
+
+/// Stash entries live in a reflog, which a bundle does not carry. Puts them back in order.
+async fn restore_stash(git: &Git, refs: &Refs) -> Result<()> {
+    let entries: Vec<&String> = refs
+        .iter()
+        .filter(|(n, _)| n.starts_with(backup::STASH))
+        .map(|(_, o)| o)
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    git.ok(["update-ref", "-d", "refs/stash"]).await?;
+    for oid in entries.into_iter().rev() {
+        let message = git.ok(["log", "-1", "--format=%s", oid.as_str()]).await?;
+        git.ok(["stash", "store", "-m", &message, oid.as_str()]).await?;
+    }
+    Ok(())
 }
 
 /// Creates the refs, checks the objects and checks out a branch in a new repository.
@@ -324,6 +387,7 @@ pub(crate) async fn finish_dir(git: &Git, refs: &Refs, path: &str, source: &str)
     }
     git.ok(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])
         .await?;
+    restore_stash(git, refs).await?;
     let head = ["refs/heads/main", "refs/heads/master"]
         .iter()
         .find(|h| refs.contains_key(**h))

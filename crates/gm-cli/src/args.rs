@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "gm",
+    name = "gmulti",
     version,
     about = "One Git workflow for many hosting services, with protected pushes and independent backups",
-    long_about = "gm (gmulti) runs the system's Git and adds what Git does not do: it scans everything a push would \
+    long_about = "gmulti runs the system's Git and adds what Git does not do: it scans everything a push would \
 send for secrets, saves commits before they are replaced, copies the primary repository to independent backup targets, \
-and restores from them.\n\nCommands with the same name as a Git command accept Git's options.",
+and restores from them. `gm` is an optional short name for the same program.\n\nCommands with the same name as a Git command accept Git's options.",
     after_long_help = EXIT_CODES,
     subcommand_required = true,
     arg_required_else_help = true
@@ -41,7 +41,9 @@ const EXIT_CODES: &str = "Exit codes:
  14  not found, or not a Git repository
 
 With --json, standard output holds one document: {schema, command, ok, data, warnings, error}.
-`error.code` is stable; messages may change. gm never asks questions with --json or --non-interactive.";
+`error.code` is stable; messages may change. gmulti never asks questions with --json or --non-interactive.
+Without --json, the commands init, clone, add, commit, pull, fetch, status, branch, remote and log end with Git's own
+exit code when Git was started.";
 
 #[derive(Debug, Args, Clone)]
 pub struct Global {
@@ -134,6 +136,9 @@ pub enum Command {
     /// Manage backup targets and encrypted local backups
     #[command(subcommand)]
     Backup(BackupCommand),
+    /// Replace a lost primary repository
+    #[command(subcommand)]
+    Primary(PrimaryCommand),
     /// Check the installation and this repository
     Doctor {
         /// Also contact the enabled providers
@@ -242,6 +247,7 @@ pub struct SyncArgs {
     after_help = "gm restores into a new local branch or a new directory and never changes the primary remote.\n\n\
 Examples:\n  gm restore --op op-20260101T000000Z-1a2b3c4d\n  gm restore --from-backup bk-... --ref main --branch rescued\n  \
 gm restore --from-remote my-backup --ref main\n  gm restore --from-remote rclone-bundle://enc/project --to ./project\n  \
+gm restore --from-remote https://example.com/me/project.git --to ./project\n  \
 gm restore --staged file.txt        (git restore)"
 )]
 pub struct RestoreArgs {
@@ -278,6 +284,15 @@ pub struct RestoreArgs {
 pub enum HistoryCommand {
     /// Show one operation in full
     Show { id: String },
+    /// List what was purged and is blocked from later pushes
+    Purged,
+    /// Allow purged content again, after you checked that it is not sensitive
+    Release {
+        /// A purge operation, or one commit or file object
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[derive(Debug, Args, Clone)]
@@ -454,6 +469,23 @@ impl From<Declared> for Visibility {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum PrimaryCommand {
+    /// Copy every branch and tag of a backup to the primary remote, which must be new and empty
+    #[command(
+        after_help = "First create an empty repository and point the primary remote to it:\n  gm remote set-url origin <new URL>\n  \
+gm primary rebuild --from <backup> --dry-run\n  gm primary rebuild --from <backup>\n\nThe command only adds refs. It never replaces or deletes any."
+    )]
+    Rebuild {
+        /// A backup target or the URL of a backup
+        #[arg(long, value_name = "BACKUP")]
+        from: String,
+        /// Accept sending a private repository to a new primary that is not private
+        #[arg(long)]
+        allow_public: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum BackupCommand {
     /// Add a repository that receives a copy of the primary
     Add {
@@ -468,6 +500,10 @@ pub enum BackupCommand {
         /// Accept copying a private repository to this target although it is not private
         #[arg(long)]
         allow_public: bool,
+        /// Whether `gm push` also synchronises this target. Default: yes, except for networks
+        /// where every synchronisation publishes permanent data
+        #[arg(long, value_name = "BOOL")]
+        after_push: Option<bool>,
     },
     /// List backup targets with their last result
     List,
@@ -484,7 +520,7 @@ pub enum BackupCommand {
     },
     /// List encrypted local backups
     Local,
-    /// Check that a local backup is intact and can be decrypted
+    /// Decrypt a local backup and rebuild the repository from it in a temporary directory
     Verify {
         id: String,
         #[arg(long, value_name = "FILE")]

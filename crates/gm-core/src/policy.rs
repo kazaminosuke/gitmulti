@@ -5,10 +5,10 @@ use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::fsutil::{read_json, write_json};
 use crate::git::{Refs, Repo};
-use crate::provider::{Provider, Registry};
+use crate::provider::{Capability, Descriptor, Provider, Registry, Support};
 use crate::remote_url::RemoteUrl;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 /// What is known about who can read a repository.
@@ -64,6 +64,20 @@ pub async fn visibility(
     }
 }
 
+/// Some services cannot keep a private repository private.
+pub fn refuse_private(d: &Descriptor, seen: Visibility, name: &str) -> Result<()> {
+    match d.support(Capability::PrivateRepos) {
+        Support::No(why) if seen == Visibility::Private && !d.public_only => Err(GmError::new(
+            ErrorCode::VisibilityPolicy,
+            format!("gm does not send private repositories to {}", d.name),
+        )
+        .cause(why)
+        .target(name)
+        .hint("use another provider, or wait for a fixed release of the service's software")),
+        _ => Ok(()),
+    }
+}
+
 pub async fn primary_visibility(
     ctx: &Ctx,
     registry: &Registry,
@@ -101,10 +115,26 @@ pub fn check_exposure(primary: Visibility, target: Seen, allowed: bool, name: &s
     .hint("make the target private, declare visibility with `gm config set primary_visibility public`, or accept publication with --allow-public"))
 }
 
-/// Commits that were removed from a remote on purpose, by the operation that removed them.
+/// What was removed from a remote on purpose, by the operation that removed it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Taint {
+    /// Commits.
     pub operations: BTreeMap<String, BTreeSet<String>>,
+    /// Files that only the removed commits had, as `object -> path`. They catch a secret that
+    /// comes back in a new commit, for example after a cherry-pick.
+    #[serde(default)]
+    pub objects: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub released: Vec<Released>,
+}
+
+/// Something that a person allowed again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Released {
+    /// An operation or an object.
+    pub id: String,
+    pub reason: String,
+    pub at: String,
 }
 
 fn taint_path(ctx: &Ctx, repo: &Repo) -> PathBuf {
@@ -113,60 +143,162 @@ fn taint_path(ctx: &Ctx, repo: &Repo) -> PathBuf {
 
 impl Taint {
     pub fn load(ctx: &Ctx, repo: &Repo) -> Result<Self> {
-        Ok(read_json(&taint_path(ctx, repo))?.unwrap_or_default())
+        let path = taint_path(ctx, repo);
+        let main = read_json(&path);
+        if let Ok(Some(t)) = main {
+            return Ok(t);
+        }
+        // Without the record nothing would stop the purged history, so a second copy exists.
+        match (main, read_json(&copy_path(&path))) {
+            (_, Ok(Some(t))) => {
+                tracing::warn!("the record of purged commits is missing or damaged; using its copy");
+                Ok(t)
+            }
+            (Ok(_), Ok(None)) => Ok(Self::default()),
+            (Err(e), _) | (_, Err(e)) => Err(GmError::new(
+                ErrorCode::InvalidConfig,
+                format!("the record of purged commits is damaged: {}", path.display()),
+            )
+            .cause(e.cause.unwrap_or_default())
+            .hint("do not delete it: without it gm would send the purged history again. Restore both purged-commits files from a backup of your state directory; `gm history` still lists the purge operations")),
+        }
     }
-    pub fn add(ctx: &Ctx, repo: &Repo, op: &str, commits: &[String]) -> Result<()> {
+
+    fn save(&self, ctx: &Ctx, repo: &Repo) -> Result<()> {
+        let path = taint_path(ctx, repo);
+        write_json(&copy_path(&path), self)?;
+        write_json(&path, self)
+    }
+
+    pub fn add(ctx: &Ctx, repo: &Repo, op: &str, commits: &[String], objects: BTreeMap<String, String>) -> Result<()> {
         let mut t = Self::load(ctx, repo)?;
         t.operations.insert(op.into(), commits.iter().cloned().collect());
-        write_json(&taint_path(ctx, repo), &t)
+        t.objects.insert(op.into(), objects);
+        t.save(ctx, repo)
     }
+
+    /// Forgets an operation that did not happen.
     pub fn remove(ctx: &Ctx, repo: &Repo, op: &str) -> Result<()> {
         let mut t = Self::load(ctx, repo)?;
         t.operations.remove(op);
-        write_json(&taint_path(ctx, repo), &t)
-    }
-    pub fn is_empty(&self) -> bool {
-        self.operations.values().all(BTreeSet::is_empty)
-    }
-    fn all(&self) -> HashSet<&str> {
-        self.operations.values().flatten().map(String::as_str).collect()
+        t.objects.remove(op);
+        t.save(ctx, repo)
     }
 
-    /// Names of the refs whose history contains a purged commit. Refs whose commit is not
-    /// available locally are returned separately.
-    pub async fn affected(&self, repo: &Repo, refs: &Refs) -> Result<(Vec<String>, Vec<String>)> {
-        let (mut hit, mut unknown) = (vec![], vec![]);
+    /// Allows an operation's commits and files, or one object, again. The caller holds the lock.
+    pub fn release(ctx: &Ctx, repo: &Repo, id: &str, reason: &str) -> Result<usize> {
+        let mut t = Self::load(ctx, repo)?;
+        let mut count = t.operations.remove(id).map_or(0, |c| c.len());
+        count += t.objects.remove(id).map_or(0, |o| o.len());
+        for commits in t.operations.values_mut() {
+            count += usize::from(commits.remove(id));
+        }
+        for objects in t.objects.values_mut() {
+            count += usize::from(objects.remove(id).is_some());
+        }
+        if count == 0 {
+            return Err(
+                GmError::new(ErrorCode::NotFound, format!("nothing is blocked under {id}"))
+                    .hint("`gm history purged` lists the operations and objects"),
+            );
+        }
+        t.released.push(Released {
+            id: id.into(),
+            reason: reason.into(),
+            at: crate::journal::now(),
+        });
+        t.save(ctx, repo)?;
+        Ok(count)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.operations.values().all(BTreeSet::is_empty) && self.objects.values().all(BTreeMap::is_empty)
+    }
+
+    /// Blocked object to `(operation, path)`.
+    fn all(&self) -> HashMap<&str, (&str, &str)> {
+        let commits = self
+            .operations
+            .iter()
+            .flat_map(|(op, c)| c.iter().map(move |c| (c.as_str(), (op.as_str(), ""))));
+        let files = self
+            .objects
+            .iter()
+            .flat_map(|(op, o)| o.iter().map(move |(o, p)| (o.as_str(), (op.as_str(), p.as_str()))));
+        files.chain(commits).collect()
+    }
+
+    /// Blocked objects for each ref, and the refs whose commit is not available locally.
+    async fn search(&self, repo: &Repo, refs: &Refs) -> Result<(BTreeMap<String, Vec<String>>, Vec<String>)> {
         if self.is_empty() {
-            return Ok((hit, unknown));
+            return Ok(Default::default());
         }
         let bad = self.all();
-        for (name, oid) in refs {
-            if bad.contains(oid.as_str()) {
-                hit.push(name.clone());
-            } else if !repo.git.has_object(oid).await? {
-                unknown.push(name.clone());
-            } else if repo
-                .git
-                .commits(std::slice::from_ref(oid), &[])
-                .await
-                .is_ok_and(|c| c.iter().any(|c| bad.contains(c.as_str())))
-            {
-                hit.push(name.clone());
+        let known: BTreeSet<String> = repo.git.existing(refs.values()).await?.into_iter().collect();
+        let unknown = refs
+            .iter()
+            .filter(|(_, o)| !known.contains(*o))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let blocked = async |tips: &[String]| -> Result<Vec<String>> {
+            let objects = repo.git.new_objects(tips, &[]).await?;
+            Ok(objects
+                .into_iter()
+                .map(|(o, _)| o)
+                .filter(|o| bad.contains_key(o.as_str()))
+                .collect())
+        };
+        let mut hits = BTreeMap::new();
+        let tips: Vec<String> = known.into_iter().collect();
+        // Usually nothing is found, and one walk over everything is enough.
+        if !tips.is_empty() && !blocked(&tips).await?.is_empty() {
+            for tip in tips {
+                let found = blocked(std::slice::from_ref(&tip)).await?;
+                if !found.is_empty() {
+                    for (name, _) in refs.iter().filter(|(_, o)| **o == tip) {
+                        hits.insert(name.clone(), found.clone());
+                    }
+                }
             }
         }
-        Ok((hit, unknown))
+        Ok((hits, unknown))
+    }
+
+    /// Names of the refs whose history contains something that was purged. Refs whose commit is
+    /// not available locally are returned separately.
+    pub async fn affected(&self, repo: &Repo, refs: &Refs) -> Result<(Vec<String>, Vec<String>)> {
+        let (hits, unknown) = self.search(repo, refs).await?;
+        Ok((hits.into_keys().collect(), unknown))
     }
 
     pub async fn refuse(&self, repo: &Repo, refs: &Refs, what: &str) -> Result<()> {
-        let (hit, _) = self.affected(repo, refs).await?;
-        if hit.is_empty() {
+        let (hits, _) = self.search(repo, refs).await?;
+        if hits.is_empty() {
             return Ok(());
         }
+        let bad = self.all();
+        let objects: BTreeSet<&String> = hits.values().flatten().collect();
+        let shown: Vec<_> = objects
+            .iter()
+            .take(20)
+            .map(|o| {
+                let (operation, path) = bad.get(o.as_str()).copied().unwrap_or_default();
+                serde_json::json!({ "object": o, "operation": operation, "path": path })
+            })
+            .collect();
         Err(GmError::new(
             ErrorCode::TaintedHistory,
-            format!("{what} contains commits that were purged because they held sensitive data; nothing was sent"),
+            format!("{what} contains commits or files that were purged because they held sensitive data; nothing was sent"),
         )
-        .details(serde_json::json!({ "refs": hit }))
-        .hint("rebase the branch onto the cleaned history. To clean this remote, push the cleaned branch to it with --purge-sensitive"))
+        .details(serde_json::json!({
+            "refs": hits.keys().collect::<Vec<_>>(),
+            "objects": shown,
+            "object_count": objects.len(),
+        }))
+        .hint("rebase the branch onto the cleaned history. To clean this remote, push the cleaned branch to it with --purge-sensitive. For content that is not sensitive, run `gm history release <operation or object> --reason <text>`"))
     }
+}
+
+fn copy_path(path: &std::path::Path) -> PathBuf {
+    path.with_file_name("purged-commits.copy.json")
 }

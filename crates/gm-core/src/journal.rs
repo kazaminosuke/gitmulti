@@ -19,6 +19,8 @@ pub enum Status {
     Failed,
     /// The process ended without finishing.
     Interrupted,
+    /// The connection failed during the push and the remote could not be read afterwards.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,7 +165,7 @@ pub fn get(ctx: &Ctx, repo: &Repo, id: &str) -> Result<Operation> {
 
 /// Marks operations that a dead process left behind. The caller holds the repository lock,
 /// so no other operation can be running.
-pub fn recover(ctx: &Ctx, repo: &Repo) -> Result<Vec<String>> {
+pub async fn recover(ctx: &Ctx, repo: &Repo) -> Result<Vec<String>> {
     let mut found = vec![];
     for mut op in list(ctx, repo)? {
         if op.status == Status::Running {
@@ -173,6 +175,12 @@ pub fn recover(ctx: &Ctx, repo: &Repo) -> Result<Vec<String>> {
                 Some("the process ended before this operation finished; compare `changes` with the remote".into());
             write_json(&dir(ctx, repo).join(format!("{}.json", op.id)), &op)?;
             found.push(op.id);
+        }
+    }
+    // Whatever these refs held for a dead process is on the remote or in its backup.
+    for prefix in ["refs/gm/tmp/", "refs/gm/purge/"] {
+        for name in repo.git.local_refs(prefix).await?.keys() {
+            repo.git.delete_ref(name).await?;
         }
     }
     Ok(found)

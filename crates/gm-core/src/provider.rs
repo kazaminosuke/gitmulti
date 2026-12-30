@@ -198,9 +198,36 @@ pub enum LoginOutcome {
     RunInteractive(crate::exec::Cmd),
 }
 
+/// How often gm may send data without being asked for each time.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Pacing {
+    /// Whether `gm push` also synchronises this kind of target. `gm sync` always does.
+    pub after_push: bool,
+    /// Shortest time between two synchronisations that follow a push.
+    pub min_interval_secs: u64,
+    /// Sent with each synchronisation, for example to keep the service from starting CI jobs.
+    pub push_options: &'static [&'static str],
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn descriptor(&self) -> &'static Descriptor;
+
+    fn pacing(&self) -> Pacing {
+        let (after_push, min_interval_secs) = match self.descriptor().kind {
+            // Every synchronisation publishes events or transactions that stay forever.
+            Kind::Decentralized => (false, 600),
+            Kind::Hosted => (true, 60),
+            // Every synchronisation uploads the whole repository.
+            Kind::Storage => (true, 600),
+            Kind::Helper => (true, 0),
+        };
+        Pacing {
+            after_push,
+            min_interval_secs,
+            push_options: &[],
+        }
+    }
 
     fn matches(&self, url: &RemoteUrl) -> bool {
         let d = self.descriptor();

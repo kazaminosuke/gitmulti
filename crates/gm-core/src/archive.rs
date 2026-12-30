@@ -114,7 +114,7 @@ fn anonymous(git: &Git) -> Git {
 
 pub async fn review(ctx: &Ctx, registry: &Registry, repo: &Repo, raw: &str) -> Result<Review> {
     require_on(ctx)?;
-    let _lock = repo.lock(&ctx.paths)?;
+    let _lock = repo.lock(&ctx.paths).await?;
     let url = origin_url(ctx, raw)?;
     let provider = registry.for_url(&url)?;
     let public = anonymous(&repo.git);
@@ -169,7 +169,8 @@ pub async fn review(ctx: &Ctx, registry: &Registry, repo: &Repo, raw: &str) -> R
         .refuse(repo, &fetched, "the public repository")
         .await?;
     let tips: Vec<String> = fetched.values().cloned().collect();
-    let report = scan::scan(ctx, repo, &tips, &[], true).await?;
+    let names: Vec<String> = fetched.keys().cloned().collect();
+    let report = scan::scan(ctx, repo, &tips, &[], &names, true).await?;
     let mut record = load(ctx, url.as_str())?;
     record.last_reviewed = Some(now());
     record.reviewed_refs = fetched;
@@ -206,7 +207,7 @@ fn review_id(r: &Record) -> String {
 
 pub async fn request(ctx: &Ctx, repo: &Repo, raw: &str, approve: Option<&str>) -> Result<Record> {
     require_on(ctx)?;
-    let _lock = repo.lock(&ctx.paths)?;
+    let _lock = repo.lock(&ctx.paths).await?;
     let url = origin_url(ctx, raw)?;
     let mut record = load(ctx, url.as_str())?;
     let Some(id) = record.review_id.clone() else {

@@ -15,6 +15,8 @@ pub enum ErrorCode {
     AuthRequired,
     AuthFailed,
     ConfirmationRequired,
+    /// Reserved. An outdated confirmation is reported as `confirmation_required` with
+    /// `details.stale_confirmation`.
     ConfirmationMismatch,
     SecretsDetected,
     ScanFailed,

@@ -3,13 +3,14 @@
 
 use crate::bundle_remote;
 use crate::config::{BackupTarget, Visibility};
+use crate::cooldown::Cooldown;
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
 use crate::fsutil::{read_json, write_json};
-use crate::git::{Refs, Repo};
+use crate::git::{Refs, Repo, heads_and_tags};
 use crate::journal::{self, Journal, RefChange, Status, now};
 use crate::policy::{self, Taint};
-use crate::provider::{Capability, Registry, Support, require_enabled};
+use crate::provider::{Capability, Provider, Registry, Support, require_enabled};
 use crate::remote_url::RemoteUrl;
 use crate::scan;
 use crate::transfer::{self, Dest, Options, is_rescue_ref};
@@ -24,6 +25,8 @@ pub struct SyncRequest {
     pub targets: Vec<String>,
     /// Only targets whose last synchronisation did not succeed.
     pub retry_failed: bool,
+    /// This follows a push. Targets may ask for a break between such synchronisations.
+    pub after_push: bool,
     pub dry_run: bool,
 }
 
@@ -36,6 +39,9 @@ pub enum TargetStatus {
     Failed,
     /// A synchronisation started and never finished.
     Running,
+    /// Not started yet, to spare the service. The next `gm sync` does it.
+    Deferred,
+    /// Reserved. A target without a record has no state at all.
     Never,
 }
 
@@ -96,6 +102,13 @@ pub fn forget_state(ctx: &Ctx, repo: &Repo, target: &str) {
 
 /// Fetches the primary's branches and tags into `refs/gm/primary/`.
 async fn snapshot(ctx: &Ctx, repo: &Repo, primary: &str) -> Result<Refs> {
+    if repo.git.is_shallow().await? {
+        return Err(GmError::new(
+            ErrorCode::Rejected,
+            "this is a shallow clone, so the backups would be incomplete; nothing was sent",
+        )
+        .hint("run `git fetch --unshallow`, then retry"));
+    }
     let raw = repo.remote_url(primary).await?;
     RemoteUrl::parse(&raw, &ctx.config.security.allowed_schemes)?;
     // An empty answer must never look like "everything was deleted".
@@ -163,19 +176,36 @@ fn select(ctx: &Ctx, repo: &Repo, all: &[BackupTarget], r: &SyncRequest) -> Resu
 }
 
 pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -> Result<SyncReport> {
-    let _lock = repo.lock(&ctx.paths)?;
-    let mut warnings: Vec<String> = journal::recover(ctx, repo)?
+    let _lock = repo.lock(&ctx.paths).await?;
+    let mut warnings: Vec<String> = journal::recover(ctx, repo)
+        .await?
         .into_iter()
         .map(|id| format!("operation {id} was interrupted earlier; see `gm history show {id}`"))
         .collect();
     let config = repo.config()?;
-    let targets = select(ctx, repo, &config.backups, r)?;
+    let mut targets = select(ctx, repo, &config.backups, r)?;
+    let mut deferred = vec![];
+    if r.after_push {
+        let mut now = vec![];
+        for t in targets {
+            match reason_to_wait(ctx, registry, repo, &t)? {
+                Some(why) => {
+                    record(ctx, repo, &t.name, TargetStatus::Deferred, None, None)?;
+                    let mut report = empty_report(&t, TargetStatus::Deferred);
+                    report.warnings.push(why);
+                    deferred.push(report);
+                }
+                None => now.push(t),
+            }
+        }
+        targets = now;
+    }
     if targets.is_empty() {
         return Ok(SyncReport {
             primary: config.primary,
             primary_refs: 0,
             dry_run: r.dry_run,
-            targets: vec![],
+            targets: deferred,
             warnings,
         });
     }
@@ -221,9 +251,64 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
         primary: config.primary,
         primary_refs: source.len(),
         dry_run: r.dry_run,
-        targets: reports.into_iter().flatten().collect(),
+        targets: reports.into_iter().flatten().chain(deferred).collect(),
         warnings,
     })
+}
+
+fn empty_report(t: &BackupTarget, status: TargetStatus) -> TargetReport {
+    TargetReport {
+        target: t.name.clone(),
+        provider: t.provider.clone(),
+        url: t.url.clone(),
+        status,
+        changes: vec![],
+        extra_refs: vec![],
+        operation: None,
+        attempts: 0,
+        warnings: vec![],
+        error: None,
+    }
+}
+
+/// Why a push should not synchronise this target right now.
+fn reason_to_wait(ctx: &Ctx, registry: &Registry, repo: &Repo, t: &BackupTarget) -> Result<Option<String>> {
+    let Ok(provider) = registry.get(&t.provider) else {
+        // The synchronisation reports the problem.
+        return Ok(None);
+    };
+    let pacing = provider.pacing();
+    if !t.after_push.unwrap_or(pacing.after_push) {
+        return Ok(Some(format!(
+            "not synchronised after a push, because {}; run `gm sync {}` when the copy should be updated",
+            if t.after_push == Some(false) {
+                "the target is set to manual"
+            } else {
+                "every synchronisation publishes permanent data"
+            },
+            t.name
+        )));
+    }
+    let interval = ctx
+        .config
+        .providers
+        .get(&t.provider)
+        .and_then(|p| p.min_sync_interval_secs)
+        .unwrap_or(pacing.min_interval_secs);
+    let last = load_state(ctx, repo, &t.name)
+        .ok()
+        .flatten()
+        .and_then(|s| s.last_success)
+        .and_then(|t| t.parse::<jiff::Timestamp>().ok());
+    let Some(last) = last else { return Ok(None) };
+    let age = jiff::Timestamp::now().as_second() - last.as_second();
+    let interval = i64::try_from(interval).unwrap_or(i64::MAX);
+    Ok((0..interval).contains(&age).then(|| {
+        format!(
+            "the last synchronisation was {age} second(s) ago and this provider gets at most one every {interval} seconds; run `gm sync {}` to do it now",
+            t.name
+        )
+    }))
 }
 
 async fn prepare(ctx: &Ctx, repo: &Repo, primary: &str) -> Result<Refs> {
@@ -275,18 +360,7 @@ struct Job {
 
 impl Job {
     async fn run(self) -> TargetReport {
-        let mut report = TargetReport {
-            target: self.target.name.clone(),
-            provider: self.target.provider.clone(),
-            url: self.target.url.clone(),
-            status: TargetStatus::Running,
-            changes: vec![],
-            extra_refs: vec![],
-            operation: None,
-            attempts: 0,
-            warnings: vec![],
-            error: None,
-        };
+        let mut report = empty_report(&self.target, TargetStatus::Running);
         let name = self.target.name.clone();
         let result = if self.dry_run {
             self.attempt(&mut report).await
@@ -312,11 +386,28 @@ impl Job {
 
     async fn attempt(&self, report: &mut TargetReport) -> Result<(TargetStatus, Option<Refs>)> {
         let (ctx, repo) = (&self.ctx, &self.repo);
-        let url = RemoteUrl::parse(&self.target.url, &ctx.config.security.allowed_schemes)?;
+        let url = target_url(ctx, repo, &self.target).await?;
         let provider = self.registry.get(&self.target.provider)?;
         let d = provider.descriptor();
         require_enabled(ctx, d)?;
         d.require(Capability::Push)?;
+        let cooldown = Cooldown::for_url(ctx, d, &url);
+        cooldown.check()?;
+        let result = self.send(url, provider, report).await;
+        if let Err(e) = &result {
+            cooldown.note(e);
+        }
+        result
+    }
+
+    async fn send(
+        &self,
+        url: RemoteUrl,
+        provider: Arc<dyn Provider>,
+        report: &mut TargetReport,
+    ) -> Result<(TargetStatus, Option<Refs>)> {
+        let (ctx, repo) = (&self.ctx, &self.repo);
+        let d = provider.descriptor();
         let seen = policy::visibility(
             ctx,
             provider.as_ref(),
@@ -325,6 +416,7 @@ impl Job {
             &mut report.warnings,
         )
         .await;
+        policy::refuse_private(d, seen.visibility, &self.target.name)?;
         let visibility = policy::check_exposure(
             self.primary_visibility,
             seen,
@@ -349,7 +441,8 @@ impl Job {
                 report.warnings.push(format!("tags were not copied: {reason}"));
             }
         }
-        let remote = transfer::with_retries(ctx, &mut report.attempts, || transfer::read_refs(repo, &dest)).await?;
+        let all = transfer::with_retries(ctx, &mut report.attempts, || transfer::read_refs(repo, &dest)).await?;
+        let remote = heads_and_tags(&all)?;
         let mut diff = transfer::diff(repo, &source, &remote).await?;
         let prefix = &ctx.config.backup.rescue_prefix;
         report.extra_refs = diff
@@ -394,6 +487,7 @@ impl Job {
         let options = Options {
             remote_rescue: true,
             no_verify: true,
+            push_options: provider.pacing().push_options.iter().map(|o| (*o).to_owned()).collect(),
             ..Default::default()
         };
         let mut current = remote;
@@ -420,23 +514,18 @@ impl Job {
                 Err(e) if e.code == ErrorCode::Network && report.attempts <= ctx.config.network.retries => {
                     report.attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_secs(1 << report.attempts.min(5))).await;
-                    // A lost connection may hide a success, so compare again.
+                    // `apply` already looked for a hidden success. Something else may have changed.
                     match repo.git.ls_remote(dest.url.as_str()).await {
                         Ok(r) => current = r,
                         Err(_) => {
-                            journal.finish(Status::Failed, Some(&e))?;
+                            journal.finish(transfer::failed_status(&e), Some(&e))?;
                             return Err(e);
                         }
                     }
                     diff = transfer::diff(repo, &source, &current).await?;
                 }
                 Err(e) => {
-                    let status = if e.code == ErrorCode::PartialFailure {
-                        Status::Partial
-                    } else {
-                        Status::Failed
-                    };
-                    journal.finish(status, Some(&e))?;
+                    journal.finish(transfer::failed_status(&e), Some(&e))?;
                     return Err(e);
                 }
             }
@@ -454,8 +543,13 @@ impl Job {
         // One at a time: the second target then finds most objects in the cache.
         let _turn = self.scanning.lock().await;
         let include: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
+        let names: Vec<String> = changes
+            .iter()
+            .filter(|c| c.new.is_some())
+            .map(|c| c.name.clone())
+            .collect();
         let exclude = self.repo.git.existing(remote.values()).await?;
-        let mut result = scan::scan(&self.ctx, &self.repo, &include, &exclude, visibility.exposes()).await?;
+        let mut result = scan::scan(&self.ctx, &self.repo, &include, &exclude, &names, visibility.exposes()).await?;
         report.warnings.append(&mut result.warnings);
         if result.lfs_pointers > 0 {
             report.warnings.push(match d.support(Capability::Lfs) {
@@ -485,7 +579,9 @@ impl Job {
         let (ctx, repo) = (&self.ctx, &self.repo);
         let remote = bundle_remote::Remote::new(ctx, url)?;
         remote.kind().await?;
-        let manifest = transfer::with_retries(ctx, &mut report.attempts, || remote.manifest()).await?;
+        let (manifest, notes) =
+            transfer::with_retries(ctx, &mut report.attempts, || remote.manifest(ctx, &repo.git)).await?;
+        report.warnings.extend(notes);
         let last = manifest.bundles.last().map(|b| b.refs.clone()).unwrap_or_default();
         let diff = transfer::diff(repo, &self.source, &last).await?;
         report.changes = diff.changes;
@@ -521,6 +617,15 @@ impl Job {
     }
 }
 
+async fn target_url(ctx: &Ctx, repo: &Repo, t: &BackupTarget) -> Result<RemoteUrl> {
+    let schemes = &ctx.config.security.allowed_schemes;
+    let url = RemoteUrl::parse(&t.url, schemes)?;
+    if url.scheme == bundle_remote::SCHEME {
+        return Ok(url);
+    }
+    RemoteUrl::parse(&repo.git.resolve_url(&t.url).await?, schemes)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Comparison {
     pub target: String,
@@ -535,8 +640,8 @@ pub struct Comparison {
 
 /// Compares recorded state with the refs that the remotes have right now. Changes nothing remote.
 pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool) -> Result<Vec<Comparison>> {
-    let _lock = repo.lock(&ctx.paths)?;
-    journal::recover(ctx, repo)?;
+    let _lock = repo.lock(&ctx.paths).await?;
+    journal::recover(ctx, repo).await?;
     let config = repo.config()?;
     let source = if offline || config.backups.is_empty() {
         None
@@ -579,9 +684,9 @@ pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool)
 
 async fn remote_refs(ctx: &Ctx, registry: &Registry, repo: &Repo, b: &BackupTarget) -> Result<Refs> {
     require_enabled(ctx, registry.get(&b.provider)?.descriptor())?;
-    let url = RemoteUrl::parse(&b.url, &ctx.config.security.allowed_schemes)?;
+    let url = target_url(ctx, repo, b).await?;
     if url.scheme == bundle_remote::SCHEME {
-        let m = bundle_remote::Remote::new(ctx, &url)?.manifest().await?;
+        let (m, _) = bundle_remote::Remote::new(ctx, &url)?.manifest(ctx, &repo.git).await?;
         return Ok(m.bundles.last().map(|b| b.refs.clone()).unwrap_or_default());
     }
     repo.git.ls_remote(url.as_str()).await
