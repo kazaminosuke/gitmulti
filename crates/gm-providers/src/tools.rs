@@ -242,6 +242,7 @@ static RADICLE: Descriptor = Descriptor {
     notes: &[
         "Tested with rad 1.11.0 on local storage, without contacting other nodes.",
         "A push URL needs your node ID: rad://<repository>/<node>. `gm repo create` prints it.",
+        "rad 1.11.0 itself warns of a severe vulnerability in its network protocol. Do not rely on private repositories there.",
         "Data reaches other computers only while a node runs and the repository is seeded.",
     ],
 };
@@ -848,14 +849,11 @@ impl Provider for Tooled {
         Ok(info)
     }
 
-    async fn visibility(&self, ctx: &Ctx, url: &gm_core::remote_url::RemoteUrl) -> Result<Visibility> {
-        if self.d.public_only {
-            return Ok(Visibility::Public);
-        }
+    fn repo_name(&self, url: &gm_core::remote_url::RemoteUrl) -> String {
         match self.which {
-            Which::Radicle | Which::Tangled => Ok(self.repo_info(ctx, url.slug()).await?.visibility),
-            Which::Keybase => Ok(self.repo_info(ctx, url.as_str()).await?.visibility),
-            _ => Ok(Visibility::Unknown),
+            // The identifier is case-sensitive and stands where a host name usually is.
+            Which::Radicle | Which::Keybase => url.as_str().to_owned(),
+            _ => url.slug().to_owned(),
         }
     }
 

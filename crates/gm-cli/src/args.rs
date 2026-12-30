@@ -52,10 +52,10 @@ pub struct Global {
     #[arg(long, global = true, env = "GM_NON_INTERACTIVE", value_parser = clap::builder::FalseyValueParser::new(), action = clap::ArgAction::SetTrue)]
     pub non_interactive: bool,
     /// Show what would happen without changing anything
-    #[arg(long, short = 'n', global = true)]
+    #[arg(long, global = true)]
     pub dry_run: bool,
-    /// Run as if gm was started in this directory
-    #[arg(short = 'C', value_name = "PATH", global = true)]
+    /// Run as if gm was started in this directory. Goes before the command, as in Git
+    #[arg(short = 'C', value_name = "PATH")]
     pub directory: Option<PathBuf>,
     /// Print more diagnostics on standard error (repeat for more)
     #[arg(short, long, action = clap::ArgAction::Count)]
@@ -214,6 +214,9 @@ pub struct PushArgs {
     /// Accept sending a private repository to a destination that is not private
     #[arg(long)]
     pub allow_public: bool,
+    /// Same as --dry-run
+    #[arg(short = 'n')]
+    pub short_dry_run: bool,
     /// Do not synchronise the backup targets afterwards
     #[arg(long)]
     pub no_sync: bool,

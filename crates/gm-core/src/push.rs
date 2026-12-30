@@ -696,7 +696,17 @@ async fn purge(
     let removed = match &backup {
         Ok(_) => {
             let include: Vec<String> = old.iter().map(|(_, o)| o.clone()).collect();
-            let exclude: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
+            let mut exclude: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
+            if changes.iter().any(|c| c.new.is_none()) {
+                // A deleted branch shares history with others. Only what no ordinary branch
+                // on the remote keeps counts as removed.
+                let prefix = &ctx.config.backup.rescue_prefix;
+                let kept = remote
+                    .iter()
+                    .filter(|(n, _)| !changes.iter().any(|c| c.name == **n) && !transfer::is_rescue_ref(prefix, n))
+                    .map(|(_, o)| o);
+                exclude.extend(repo.git.existing(kept).await?);
+            }
             repo.git.commits(&include, &exclude).await
         }
         Err(_) => Ok(vec![]),
@@ -743,8 +753,10 @@ async fn purge(
         let state = crate::sync::load_state(ctx, repo, &b.name)?;
         let known: Refs = state.map(|s| s.refs).unwrap_or_default();
         let (hit, _) = taint.affected(repo, &known).await?;
+        let bundles = b.url.starts_with(crate::bundle_remote::SCHEME);
         others.push(serde_json::json!({
             "target": b.name,
+            "keeps_old_bundles": bundles,
             "contains_removed_commits": if known.is_empty() { None } else { Some(!hit.is_empty()) },
             "refs": hit,
             "based_on": "the last synchronisation recorded by gm",
@@ -759,7 +771,13 @@ async fn purge(
     if !remaining.is_empty() {
         actions.push("Clean the refs in `remaining_remote_refs` the same way.".into());
     }
-    if others.iter().any(|o| o["contains_removed_commits"] != false) {
+    if others.iter().any(|o| o["keeps_old_bundles"] == true) {
+        actions.push("Older bundles on rclone storage still contain the removed commits. Delete them with rclone after the next successful `gm sync`.".into());
+    }
+    if others
+        .iter()
+        .any(|o| o["keeps_old_bundles"] == false && o["contains_removed_commits"] != false)
+    {
         actions.push("Repeat the purge for each backup target: `gm push <target> --purge-sensitive <refs>`. `gm sync` refuses to touch them until then.".into());
     }
     if !local.is_empty() {

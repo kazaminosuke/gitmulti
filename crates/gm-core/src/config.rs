@@ -108,6 +108,7 @@ pub struct Security {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Network {
+    /// Longest time for one Git or tool command, including large transfers.
     pub timeout_secs: u64,
     pub retries: u32,
     /// Parallel synchronisations.
@@ -116,7 +117,7 @@ pub struct Network {
 impl Default for Network {
     fn default() -> Self {
         Self {
-            timeout_secs: 600,
+            timeout_secs: 1800,
             retries: 2,
             jobs: 4,
         }

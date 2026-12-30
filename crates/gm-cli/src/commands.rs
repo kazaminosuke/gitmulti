@@ -84,7 +84,7 @@ async fn push(app: &App, a: PushArgs) -> Result<Reply> {
         no_verify: a.no_verify,
         atomic: a.atomic,
         push_options: a.push_options,
-        dry_run: app.global.dry_run,
+        dry_run: app.global.dry_run || a.short_dry_run,
         confirm: a.confirm,
         local_rescue_only: a.rescue == Rescue::Local,
         purge_sensitive: a.purge_sensitive,
@@ -1037,11 +1037,7 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
                 };
                 if is_remote || name.contains(':') {
                     let (url, p) = any_url(app, local.as_ref(), &name).await?;
-                    let slug = if url.scheme == "keybase" {
-                        url.as_str().to_owned()
-                    } else {
-                        url.slug().to_owned()
-                    };
+                    let slug = p.repo_name(&url);
                     (p, slug)
                 } else {
                     (pick(None)?, name)
@@ -1645,7 +1641,10 @@ async fn archive_command(app: &App, c: ArchiveCommand) -> Result<Reply> {
                 return Ok(Reply::planned(format!("restore {swhid} into {}", to.display())));
             }
             match archive::restore(ctx, &swhid, &to, std::time::Duration::from_secs(wait.min(3600))).await? {
-                archive::Fetch::Restored(r) => Ok(restored_dir(&r)),
+                archive::Fetch::Restored(r) => {
+                    let text = restored_dir(&r).text;
+                    Ok(Reply::new(archive::Fetch::Restored(r), text))
+                }
                 pending @ archive::Fetch::Pending { .. } => Ok(Reply::new(
                     &pending,
                     "The archive is preparing the download. Run the same command again later, or add --wait <seconds>.",

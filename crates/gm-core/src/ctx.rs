@@ -73,6 +73,17 @@ impl Ctx {
         {
             return Ok(Some((Secret::new(v), "environment")));
         }
+        // A login records the account name. Without one there is nothing to look up, and
+        // public requests work on machines that have no credential store.
+        if self
+            .config
+            .providers
+            .get(d.id)
+            .and_then(|p| p.account.as_ref())
+            .is_none()
+        {
+            return Ok(None);
+        }
         Ok(self
             .secrets
             .get(&token_key(d.id, &self.account(d.id)))?

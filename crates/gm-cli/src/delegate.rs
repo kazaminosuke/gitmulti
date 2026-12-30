@@ -216,10 +216,12 @@ async fn structured(git: &Git, command: &str, args: &[String]) -> Result<Option<
                 "-z".into(),
                 "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cI%x1f%s%x1f%b".into(),
             ];
-            if !args
-                .iter()
-                .any(|a| a.starts_with("-n") || a.starts_with("--max-count") || a[1..].parse::<u32>().is_ok())
-            {
+            let limited = |a: &String| {
+                a.starts_with("-n")
+                    || a.starts_with("--max-count")
+                    || a.strip_prefix('-').is_some_and(|n| n.parse::<u32>().is_ok())
+            };
+            if !args.iter().any(limited) {
                 full.push("--max-count=50".into());
             }
             full.extend(args.iter().cloned());
@@ -298,6 +300,7 @@ async fn structured(git: &Git, command: &str, args: &[String]) -> Result<Option<
 /// Log arguments that select commits. Anything that changes the format goes to Git as is.
 fn log_filter(a: &str) -> bool {
     !a.starts_with('-')
+        || a == "-n"
         || a.strip_prefix("-n")
             .or(a.strip_prefix('-'))
             .is_some_and(|n| n.parse::<u32>().is_ok())

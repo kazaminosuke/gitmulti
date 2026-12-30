@@ -303,7 +303,7 @@ pub struct Mock {
     pub requests: Arc<Mutex<Vec<String>>>,
 }
 
-pub type Answer = (u16, &'static str, String);
+pub type Answer = (u16, &'static str, Vec<u8>);
 
 impl Mock {
     pub fn new(answer: impl Fn(&str, usize) -> Answer + Send + 'static) -> Self {
@@ -350,9 +350,10 @@ impl Mock {
                 let (status, headers, body) = answer(&line, count);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
                     body.len()
                 );
+                let _ = stream.write_all(&body);
             }
         });
         Self { url, requests }

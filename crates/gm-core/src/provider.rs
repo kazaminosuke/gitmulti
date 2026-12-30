@@ -212,6 +212,11 @@ pub trait Provider: Send + Sync {
                     .is_some_and(|h| d.hosts.contains(&h) || d.hosts.contains(&h.split(':').next().unwrap_or(h))))
     }
 
+    /// The name that `repo_info` expects for a URL.
+    fn repo_name(&self, url: &RemoteUrl) -> String {
+        url.slug().to_owned()
+    }
+
     async fn auth_status(&self, _ctx: &Ctx) -> Result<AuthStatus> {
         Err(self.descriptor().unsupported(Capability::AuthStatus))
     }
@@ -242,7 +247,7 @@ pub trait Provider: Send + Sync {
         }
         match self.descriptor().support(Capability::RepoInfo) {
             Support::No(_) => Ok(Visibility::Unknown),
-            _ => Ok(self.repo_info(ctx, url.slug()).await?.visibility),
+            _ => Ok(self.repo_info(ctx, &self.repo_name(url)).await?.visibility),
         }
     }
     /// Provider-specific checks for `gm doctor` and `gm provider check`.

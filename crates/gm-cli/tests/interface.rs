@@ -56,6 +56,17 @@ fn git_commands_keep_their_meaning_and_gain_json() {
     fs::write(s.work().join("a file.txt"), "changed").unwrap();
     s.gm(&["restore", "a file.txt"]).ok();
     assert_eq!(fs::read_to_string(s.work().join("a file.txt")).unwrap(), "x");
+    // Short options keep Git's meaning after the command name.
+    assert_eq!(
+        s.gm(&["log", "-n", "1"]).ok()["data"]["commits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.git(&["config", "core.hooksPath", "/nonexistent"]);
+    s.gm(&["commit", "--allow-empty", "-n", "-C", "HEAD"]).ok();
+    assert_eq!(s.gm(&["log"]).ok()["data"]["commits"].as_array().unwrap().len(), 2);
     let r = s.text(&["status", "--short"]);
     assert_eq!((r.code, r.stdout.as_str()), (0, ""));
     assert_ne!(s.text(&["log", "--no-such-option"]).code, 0);
@@ -113,7 +124,7 @@ fn a_hosted_provider_works_against_its_api() {
     s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &mock.url])
         .ok();
     s.gm(&["repo", "list", "--provider", "gitgud"])
-        .fails(3, "keyring_unavailable");
+        .fails(3, "auth_required");
     let token = format!("glpat-{}", "Zx81Qw92Er73Ty64Ui55");
     s.env.push(("GM_GITGUD_TOKEN".into(), token.clone()));
     let v = s.gm(&["auth", "status", "gitgud"]).ok();
@@ -190,7 +201,7 @@ fn rate_limits_and_refused_tokens_have_their_own_codes() {
     let thief = Mock::new(|_, _| (200, "", "{}".into()));
     let target = format!("Location: {}/user\r\n", thief.url);
     let target: &'static str = Box::leak(target.into_boxed_str());
-    let redirect = Mock::new(move |_, _| (302, target, String::new()));
+    let redirect = Mock::new(move |_, _| (302, target, vec![]));
     s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &redirect.url])
         .ok();
     s.gm(&["repo", "list", "--provider", "gitgud"])
@@ -356,4 +367,51 @@ fn archiving_is_off_manual_and_needs_a_fresh_review() {
     s.gm(&["archive", "review", "--url", url]).fails(5, "secrets_detected");
     s.gm(&["archive", "request", "--url", url])
         .fails(4, "confirmation_required");
+}
+
+#[test]
+fn an_archived_snapshot_can_be_restored() {
+    let (s, origin) = Sandbox::with_origin();
+    let head = s.git(&["rev-parse", "HEAD"]);
+    let dir = std::path::Path::new(&origin).parent().unwrap().to_owned();
+    let r: Run = s
+        .command("tar", &dir)
+        .args(["-cf", "vault.tar", "origin.git"])
+        .output()
+        .unwrap()
+        .into();
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let tar = fs::read(dir.join("vault.tar")).unwrap();
+    let mock = Mock::new(move |l, n| match l {
+        // Not cooked yet, then requested, then ready.
+        l if l.starts_with("POST") => (200, "", r#"{"status":"new"}"#.into()),
+        l if l.ends_with("/raw/") => (200, "", tar.clone()),
+        _ if n == 1 => (404, "", "{}".into()),
+        _ => (200, "", r#"{"status":"done"}"#.into()),
+    });
+    s.gm(&["config", "set", "--global", "archive.endpoint", &mock.url]).ok();
+    let id = "swh:1:snp:0123456789012345678901234567890123456789";
+    s.gm(&["archive", "restore", "swh:1:cnt:0123", "--to", "x"])
+        .fails(2, "usage");
+    assert_eq!(
+        s.gm(&["archive", "restore", id, "--to", "x"]).ok()["data"]["state"],
+        "pending"
+    );
+    assert_eq!(
+        s.gm(&["archive", "restore", id, "--to", "x"]).ok()["data"]["state"],
+        "restored"
+    );
+    assert_eq!(s.git_at(&s.work().join("x"), &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn radicle_reports_the_visibility_of_a_url() {
+    let s = Sandbox::new();
+    s.gm(&["provider", "enable", "radicle"]).ok();
+    s.tool(
+        "rad",
+        "#!/bin/sh\n[ \"$*\" = 'inspect rad:z2B7snsijC3Zuu --visibility' ] && echo private\n",
+    );
+    let v = s.gm(&["repo", "info", "rad://z2B7snsijC3Zuu/z6Mk"]).ok();
+    assert_eq!(v["data"]["repository"]["visibility"], "private");
 }

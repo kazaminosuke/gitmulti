@@ -348,3 +348,25 @@ fn a_backup_restores_after_the_clone_is_gone() {
     s.gm(&["restore", "--from-file", &file, "--to", "new2", "--identity-file", &key])
         .fails(1, "backup_failed");
 }
+
+#[test]
+fn purging_a_deleted_branch_does_not_block_shared_history() {
+    let (s, origin) = Sandbox::with_origin();
+    s.backup_key();
+    s.gm(&["backup", "add", "cloud", "rclone-bundle://enc/demo"]).ok();
+    s.git(&["checkout", "-q", "-b", "leak"]);
+    s.commit("p.txt", "personal data");
+    s.gm(&["push", "origin", "leak"]).ok();
+    s.git(&["checkout", "-q", "main"]);
+    let args = ["push", "origin", "--purge-sensitive", "--delete", "leak"];
+    let id = plan(&s.gm(&args).fails(4, "confirmation_required"));
+    let v = s.gm(&[&args[..], &["--confirm", &id]].concat()).ok();
+    let report = &v["data"]["push"]["purge_report"];
+    assert_eq!(report["removed_commits"], 1);
+    assert_eq!(report["remaining_remote_refs"].as_array().unwrap().len(), 0);
+    assert!(report["required_actions"].to_string().contains("Older bundles"));
+    s.commit("b.txt", "two\n");
+    s.gm(&["push"]).ok();
+    s.gm(&["push", "origin", "leak"]).fails(5, "tainted_history");
+    assert!(!s.refs(&origin).contains_key("refs/heads/leak"));
+}
