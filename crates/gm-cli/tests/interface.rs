@@ -415,3 +415,172 @@ fn radicle_reports_the_visibility_of_a_url() {
     let v = s.gm(&["repo", "info", "rad://z2B7snsijC3Zuu/z6Mk"]).ok();
     assert_eq!(v["data"]["repository"]["visibility"], "private");
 }
+
+/// Runs one hosted provider against answers in the form that its documentation or source shows.
+fn hosted(id: &str, answers: impl Fn(&str, usize) -> Answer + Send + Sync + 'static) -> (Sandbox, Mock) {
+    let mut s = Sandbox::new();
+    let mock = Mock::new(answers);
+    s.gm(&["provider", "enable", id]).ok();
+    s.gm(&[
+        "config",
+        "set",
+        "--global",
+        &format!("providers.{id}.endpoint"),
+        &mock.url,
+    ])
+    .ok();
+    s.env
+        .push((format!("GM_{}_TOKEN", id.to_uppercase()), "abcdefgh12345678".into()));
+    (s, mock)
+}
+
+fn seen(mock: &Mock, start: &str) -> String {
+    let all = mock.requests.lock().unwrap();
+    all.iter()
+        .find(|r| r.starts_with(start))
+        .unwrap_or_else(|| panic!("no {start} in {all:?}"))
+        .clone()
+}
+
+#[test]
+fn gerrithub_uses_authenticated_paths_and_strips_the_json_prefix() {
+    let (s, mock) = hosted("gerrithub", |l, _| match l {
+        "GET /a/accounts/self" => (200, "", ")]}'\n{\"_account_id\":1,\"username\":\"alice\"}".into()),
+        "GET /a/projects/alice%2Fdemo" => (
+            200,
+            "",
+            ")]}'\n{\"id\":\"alice%2Fdemo\",\"name\":\"alice/demo\"}".into(),
+        ),
+        "GET /a/projects/?n=5" => (200, "", ")]}'\n{\"alice/demo\":{\"id\":\"alice%2Fdemo\"}}".into()),
+        _ => (404, "", "Not found".into()),
+    });
+    s.gm(&["config", "set", "--global", "providers.gerrithub.account", "alice"])
+        .ok();
+    assert_eq!(
+        s.gm(&["auth", "status", "gerrithub"]).ok()["data"]["providers"][0]["status"]["account"],
+        "alice"
+    );
+    assert!(
+        seen(&mock, "GET /a/accounts/self")
+            .to_lowercase()
+            .contains("authorization: basic ")
+    );
+    let v = s.gm(&["repo", "info", "https://review.gerrithub.io/alice/demo"]).ok();
+    assert_eq!(
+        v["data"]["repository"]["clone_url"],
+        "https://review.gerrithub.io/alice/demo"
+    );
+    assert_eq!(v["data"]["repository"]["visibility"], "unknown");
+    let v = s.gm(&["repo", "list", "--provider", "gerrithub", "--limit", "5"]).ok();
+    assert_eq!(v["data"]["repositories"][0]["name"], "alice/demo");
+    s.gm(&["repo", "create", "alice/x", "--provider", "gerrithub"])
+        .fails(9, "unsupported");
+}
+
+#[test]
+fn gitmoap_looks_up_the_group_and_follows_pages() {
+    let repo = r#"{"full_path":"team/demo","visibility":"private","default_branch":"main"}"#;
+    let (s, mock) = hosted("gitmoap", move |l, _| match l {
+        "GET /user" => (200, "", r#"{"username":"alice"}"#.into()),
+        "GET /groups/by-path/team" => (200, "", r#"{"group_id":"g1","full_path":"team"}"#.into()),
+        "POST /repositories" | "GET /repositories/by-path/team%2Fdemo" => (200, "", repo.into()),
+        "GET /user/repositories?limit=100" => (200, "", format!(r#"{{"items":[{repo}],"next_token":"p 2"}}"#).into()),
+        "GET /user/repositories?limit=100&next_token=p%202" => {
+            (200, "", format!(r#"{{"items":[{repo}],"next_token":null}}"#).into())
+        }
+        _ => (404, "", "{}".into()),
+    });
+    s.gm(&["auth", "status", "gitmoap"]).ok();
+    s.gm(&["repo", "create", "demo", "--provider", "gitmoap"])
+        .fails(2, "usage");
+    let v = s.gm(&["repo", "create", "team/demo", "--provider", "gitmoap"]).ok();
+    assert_eq!(
+        v["data"]["repository"]["clone_url"],
+        "https://git.gitmoap.com/team/demo.git"
+    );
+    let post = seen(&mock, "POST /repositories");
+    assert!(
+        post.contains(r#""group_id":"g1""#) && post.contains(r#""repository_name":"demo""#),
+        "{post}"
+    );
+    assert_eq!(
+        s.gm(&["repo", "info", "team/demo", "--provider", "gitmoap"]).ok()["data"]["repository"]["visibility"],
+        "private"
+    );
+    assert_eq!(
+        s.gm(&["repo", "list", "--provider", "gitmoap"]).ok()["data"]["repositories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn smolforge_creates_only_in_the_own_account() {
+    let repo = r#"{"name":"demo","visibility":"unlisted","owner":{"username":"alice"}}"#;
+    let (s, mock) = hosted("smolforge", move |l, _| match l {
+        "GET /api/auth/whoami" => (200, "", r#"{"user":{"username":"alice"}}"#.into()),
+        "POST /api/repos" | "GET /api/repos/alice/demo" => (200, "", format!(r#"{{"repository":{repo}}}"#).into()),
+        "GET /api/repos" => (200, "", format!(r#"{{"repositories":[{repo}]}}"#).into()),
+        _ => (404, "", "{}".into()),
+    });
+    assert_eq!(
+        s.gm(&["auth", "status", "smolforge"]).ok()["data"]["providers"][0]["status"]["account"],
+        "alice"
+    );
+    s.gm(&["repo", "create", "bob/demo", "--provider", "smolforge"])
+        .fails(9, "unsupported");
+    let v = s.gm(&["repo", "create", "alice/demo", "--provider", "smolforge"]).ok();
+    assert_eq!(v["data"]["repository"]["name"], "alice/demo");
+    assert!(seen(&mock, "POST /api/repos").contains(r#""visibility":"private""#));
+    // A repository that anyone with the link can read is not private.
+    assert_eq!(
+        s.gm(&["repo", "info", "alice/demo", "--provider", "smolforge"]).ok()["data"]["repository"]["visibility"],
+        "unlisted"
+    );
+    assert_eq!(
+        s.gm(&["repo", "list", "--provider", "smolforge"]).ok()["data"]["repositories"][0]["name"],
+        "alice/demo"
+    );
+}
+
+#[test]
+fn rebasely_refuses_public_creation() {
+    let (s, mock) = hosted("rebasely", |l, _| match l {
+        "GET /user" => (200, "", r#"{"username":"alice"}"#.into()),
+        "POST /orgs/team/repos" => (201, "", "{}".into()),
+        "GET /repos/team/demo" => (200, "", r#"{"full_name":"team/demo","visibility":"private"}"#.into()),
+        _ => (404, "", "{}".into()),
+    });
+    s.gm(&["repo", "create", "team/demo", "--provider", "rebasely", "--public"])
+        .fails(9, "unsupported");
+    assert!(mock.requests.lock().unwrap().iter().all(|r| !r.starts_with("POST")));
+    let v = s.gm(&["repo", "create", "team/demo", "--provider", "rebasely"]).ok();
+    assert_eq!(
+        v["data"]["repository"]["clone_url"],
+        "https://rebasely.com/team/demo.git"
+    );
+    s.gm(&["repo", "list", "--provider", "rebasely"])
+        .fails(9, "unsupported");
+}
+
+#[test]
+fn gitly_only_reads_public_information() {
+    let (s, _) = hosted("gitly", |l, _| {
+        match l {
+        "GET /repos/alice/demo" => (
+            200,
+            "",
+            r#"{"name":"demo","full_name":"alice/demo","user_name":"alice","is_public":true,"http_url":"https://gitly.org/alice/demo"}"#.into(),
+        ),
+        _ => (404, "", "{}".into()),
+    }
+    });
+    let v = s.gm(&["repo", "info", "alice/demo", "--provider", "gitly"]).ok();
+    assert_eq!(v["data"]["repository"]["visibility"], "public");
+    s.gm(&["repo", "create", "alice/x", "--provider", "gitly"])
+        .fails(9, "unsupported");
+    s.gm(&["auth", "login", "gitly", "--token-stdin"])
+        .fails(9, "unsupported");
+}

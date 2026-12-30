@@ -11,6 +11,9 @@ use serde_json::Value;
 
 pub struct GitHub;
 
+const SUBSTITUTE: Support = Support::Partial("uses gh; tested with a substitute gh, not on GitHub");
+const TRANSPORT: Support = Support::Partial("standard Git transport; not tested with an account");
+
 static D: Descriptor = Descriptor {
     id: "github",
     name: "GitHub",
@@ -35,30 +38,30 @@ static D: Descriptor = Descriptor {
     },
     capabilities: &[
         (Capability::AuthStatus, Support::Yes),
-        (Capability::Login, Support::Yes),
+        (
+            Capability::Login,
+            Support::Partial("starts `gh auth login`; the interactive part was not tested"),
+        ),
         (
             Capability::Logout,
             Support::Partial("run `gh auth logout`; gm does not remove credentials that gh owns"),
         ),
-        (Capability::Identities, Support::Yes),
+        (Capability::Identities, SUBSTITUTE),
         (
             Capability::IdentityExport,
             Support::No("accounts are managed by GitHub; there is no key to export"),
         ),
-        (
-            Capability::RepoCreate,
-            Support::Partial("uses `gh repo create`; tested with a substitute gh, not on GitHub"),
-        ),
-        (Capability::RepoList, Support::Yes),
-        (Capability::RepoInfo, Support::Yes),
+        (Capability::RepoCreate, SUBSTITUTE),
+        (Capability::RepoList, SUBSTITUTE),
+        (Capability::RepoInfo, SUBSTITUTE),
         (Capability::Clone, Support::Yes),
         (Capability::Fetch, Support::Yes),
-        (Capability::Push, Support::Yes),
-        (Capability::ForcePush, Support::Yes),
-        (Capability::BranchCreate, Support::Yes),
-        (Capability::BranchDelete, Support::Yes),
-        (Capability::Tags, Support::Yes),
-        (Capability::PrivateRepos, Support::Yes),
+        (Capability::Push, TRANSPORT),
+        (Capability::ForcePush, TRANSPORT),
+        (Capability::BranchCreate, TRANSPORT),
+        (Capability::BranchDelete, TRANSPORT),
+        (Capability::Tags, TRANSPORT),
+        (Capability::PrivateRepos, SUBSTITUTE),
         (
             Capability::Lfs,
             Support::Partial("Git LFS uploads the files; gm does not scan or copy them"),

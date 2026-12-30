@@ -209,7 +209,10 @@ static RADICLE: Descriptor = Descriptor {
     },
     capabilities: &[
         (Capability::AuthStatus, Support::Yes),
-        (Capability::Login, Support::Yes),
+        (
+            Capability::Login,
+            Support::Partial("starts `rad auth`; the interactive part was not tested"),
+        ),
         (Capability::Logout, OWN_LOGOUT),
         (Capability::Identities, Support::Yes),
         (
