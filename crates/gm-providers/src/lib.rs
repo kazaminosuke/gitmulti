@@ -52,9 +52,6 @@ pub const NOT_INCLUDED: &[NotIncluded] = &[
 
 const UNTESTED: Support =
     Support::Partial("written from the service's documentation and not tested against the service");
-const NO_API: &str = "the service offers no documented interface for this";
-const WEB_LOGIN: Support =
-    Support::No("gm has no credential for this service; sign in with SSH keys or a Git credential helper");
 
 /// Runs an official tool. The caller decides what an unsuccessful exit means.
 async fn tool(ctx: &Ctx, d: &'static Descriptor, args: &[&str]) -> Result<Output> {
@@ -63,7 +60,13 @@ async fn tool(ctx: &Ctx, d: &'static Descriptor, args: &[&str]) -> Result<Output
 
 fn tool_cmd(ctx: &Ctx, d: &'static Descriptor) -> Result<Cmd> {
     let t = d.tools.first().expect("tool providers name their tool");
-    Ok(Cmd::new(require(t.name, t.install)?).timeout(ctx.timeout()))
+    let cmd = Cmd::new(require(t.name, t.install)?).timeout(ctx.timeout());
+    Ok(if t.name == "gh" {
+        // The user's variables could send the request to another server or repository.
+        cmd.env("GH_HOST", "github.com").env_remove("GH_REPO")
+    } else {
+        cmd
+    })
 }
 
 fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {

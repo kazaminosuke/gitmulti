@@ -68,6 +68,7 @@ static D: Descriptor = Descriptor {
         ),
     ],
     notes: &[
+        "A backup repository on GitHub runs the workflows that it receives. Turn Actions off in its settings.",
         "Git over HTTPS needs a credential helper; `gh auth setup-git` configures one.",
         "Commits removed by a force push stay reachable by their ID and through pull requests until GitHub support removes them.",
     ],
@@ -207,13 +208,20 @@ impl Provider for GitHub {
             return Err(failure("create the repository", &out));
         }
         let created = out.text();
+        // A warning may stand next to the address.
         let slug = created
-            .trim()
-            .rsplit("github.com/")
-            .next()
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("https://github.com/"))
             .unwrap_or(&r.name)
-            .trim()
             .to_owned();
+        if !slug.contains('/') {
+            return Err(GmError::new(
+                ErrorCode::ExternalToolFailed,
+                "gh reported success, but did not name the new repository",
+            )
+            .target(&r.name)
+            .hint("look at `gh repo list` before you try again"));
+        }
         self.repo_info(ctx, &slug).await
     }
 

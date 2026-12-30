@@ -19,18 +19,18 @@ No provider was tested by writing to a real account. The table says `partial` wh
 | --- | --- | --- | --- | --- | --- | --- |
 | `github` | [GitHub](https://github.com) | hosted | yes | stable | no | tool run |
 | `gitgud` | [GitGud](https://gitgud.io) | hosted | yes | stable | no | tool run |
-| `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | docs only |
+| `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | tool run |
 | `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | docs only |
 | `rebasely` | [Rebasely](https://rebasely.com) | hosted | no | experimental | no | docs only |
 | `gerrithub` | [GerritHub](https://www.gerrithub.io) | hosted | no | experimental | no | tool run |
 | `gitly` | [Gitly](https://gitly.org) | hosted | no | experimental | no | source read |
-| `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | docs only |
+| `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | tool run |
 | `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | yes | tool run |
 | `radicle` | [Radicle](https://radicle.dev) | decentralised | no | experimental | no | round trip |
-| `twigpine` | [Twigpine (formerly Gitlawb)](https://twigpine.com) | decentralised | no | experimental | no | source read |
+| `twigpine` | [Twigpine (formerly Gitlawb)](https://twigpine.com) | decentralised | no | experimental | no | tool run |
 | `iris` | [Iris Git / Hashtree](https://git.iris.to) | decentralised | no | experimental | yes | source read |
 | `freenet` | [Freenet Git](https://freenet.org) | decentralised | no | experimental | yes | source read |
-| `keybase` | [Keybase Git](https://keybase.io) | remote helper | yes | stable | no | source read |
+| `keybase` | [Keybase Git](https://keybase.io) | hosted | no | experimental | no | source read |
 | `rclone` | [rclone storage (crypt)](https://rclone.org/crypt/) | storage | yes | stable | no | round trip |
 | `filebase` | [Filebase and other hosted IPFS storage](https://filebase.com) | storage | no | experimental | no | docs only |
 | `gitflow` | [GitFlow Cloud](https://gitflow.cloud) | hosted | no | experimental | no | docs only |
@@ -53,11 +53,11 @@ Reasons for `partial` and `no` are listed below for each provider.
 | `smolforge` | partial | partial | partial | partial | no | partial | partial | partial | partial |
 | `rebasely` | partial | partial | partial | partial | no | partial | no | partial | partial |
 | `gerrithub` | partial | yes | yes | yes | no | no | partial | partial | yes |
-| `gitly` | no | no | no | no | no | no | no | partial | partial |
+| `gitly` | partial | partial | partial | partial | no | no | partial | partial | partial |
 | `tangled` | partial | partial | partial | no | no | partial | no | partial | partial |
 | `nostr` | yes | partial | partial | yes | partial | partial | no | no | partial |
 | `radicle` | yes | partial | no | yes | no | yes | no | partial | partial |
-| `twigpine` | partial | no | no | partial | partial | partial | no | no | partial |
+| `twigpine` | yes | no | no | yes | yes | partial | no | no | partial |
 | `iris` | partial | no | no | partial | no | no | no | no | partial |
 | `freenet` | partial | no | no | partial | partial | no | no | no | partial |
 | `keybase` | partial | partial | no | partial | no | partial | no | partial | partial |
@@ -82,7 +82,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 | `gitly` | partial | partial | partial | partial | partial | partial | partial | partial |
 | `tangled` | partial | partial | partial | partial | partial | partial | partial | no |
 | `nostr` | partial | partial | partial | partial | partial | partial | no | no |
-| `radicle` | yes | yes | yes | yes | yes | yes | partial | no |
+| `radicle` | yes | yes | yes | yes | yes | yes | no | no |
 | `twigpine` | partial | partial | partial | partial | partial | partial | partial | no |
 | `iris` | partial | partial | partial | partial | partial | partial | no | no |
 | `freenet` | partial | partial | partial | partial | partial | partial | no | no |
@@ -106,6 +106,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Largest push that gm accepts: 2048 MiB
 - Largest object that gm accepts: 100 MiB
 - Limits: GitHub blocks files above 100 MiB and pushes above 2 GiB; larger files need Git LFS
+- A backup repository on GitHub runs the workflows that it receives. Turn Actions off in its settings.
 - Git over HTTPS needs a credential helper; `gh auth setup-git` configures one.
 - Commits removed by a force push stay reachable by their ID and through pull requests until GitHub support removes them.
 - `login` partial: starts `gh auth login`; the interactive part was not tested
@@ -121,6 +122,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Token: GitGud > Preferences > Access tokens; scopes: api, write_repository (or the variable `GM_GITGUD_TOKEN`)
 - Limits: no limit is published in the API; check the project settings
 - SSH uses the host ssh.gitgud.io.
+- GitGud's terms forbid spam and automated posting. gm sends `ci.skip` with each synchronisation, never repeats an unchanged one and waits when the server asks for it.
 - `auth_status`, `repo_create`, `repo_list` partial: GitLab API v4; tested against a mock server, not with an account
 - `identity_export` no: accounts are managed by the service; there is no key to export
 - `push`, `branch_create`, `branch_delete`, `tags` partial: standard Git transport; not tested with an account
@@ -135,9 +137,11 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Limits: the Free plan includes 5 GiB in total and 60 pushes per minute, according to the documentation
 - Repository names must include the group: GROUP/NAME.
 - No SSH access.
-- `auth_status`, `login`, `identities`, `repo_create`, `repo_list`, `repo_info`, `clone`, `fetch`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags`, `private_repos` partial: written from the service's documentation and not tested against the service
+- Reading public repositories was checked against the service on 2026-12-30; everything that needs an account was not.
+- `auth_status`, `login`, `identities`, `repo_create`, `repo_list`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags`, `private_repos` partial: written from the service's documentation and not tested against the service
 - `logout` partial: removes the token from this computer; revoke it on the website too
 - `identity_export` no: accounts are managed by the service; there is no key to export
+- `repo_info`, `clone`, `fetch` partial: checked with public repositories; private ones were not tested
 - `lfs` no: Gitmoap's documentation says that Git LFS is not supported
 
 ### SmolForge (`smolforge`)
@@ -159,7 +163,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Largest push that gm accepts: 95 MiB
 - Largest object that gm accepts: 100 MiB
 - Largest repository that gm accepts: 4768 MiB
-- Limits: the documentation states 100 MB per push, 100 MiB per object and 5 GB per repository
+- Limits: the documentation states 100 MB per push, 100 MiB per object, 5 GB per repository, 300 pushes per hour and 100 new repositories per day
 - Beta: the service warns that data may be erased.
 - New repositories are always private; publishing needs an owner's approval on the website.
 - No SSH access.
@@ -175,6 +179,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Token: GerritHub > Settings > HTTP Credentials; also pass --account <user name> (or the variable `GM_GERRITHUB_TOKEN`)
 - Limits: no limit is published
 - A code review front end for GitHub repositories, not an independent mirror.
+- GerritHub replicates to GitHub and overwrites branches there. Do not use it as a backup of the same GitHub repository.
 - `auth_status` partial: standard Gerrit API; tested against a mock server, not with an account
 - `identity_export` no: accounts are managed by the service; there is no key to export
 - `repo_create` no: repositories are imported from GitHub on the GerritHub website, which asks for access to your GitHub account
@@ -191,13 +196,13 @@ Reasons for `partial` and `no` are listed below for each provider.
 ### Gitly (`gitly`)
 
 - Hosts: gitly.org
+- Token: Gitly > Settings > API tokens; scopes: read_api, read_repository, write_repository. Also pass --account <user name> (or the variable `GM_GITLY_TOKEN`)
 - Limits: no limit is published
 - gitly.org returned HTTP 502 or did not answer on 2026-12-30. For your own server, set providers.gitly.endpoint.
-- `auth_status`, `identities`, `repo_list` no: the service offers no documented interface for this
-- `login`, `logout` no: gm has no credential for this service; sign in with SSH keys or a Git credential helper
+- `auth_status`, `login`, `identities`, `repo_list`, `repo_info` partial: written from the source code; the public server did not answer
+- `logout` partial: removes the token from this computer; revoke it on the website too
 - `identity_export` no: accounts are managed by the service; there is no key to export
 - `repo_create` no: the source code has no API route that creates a repository; use the website
-- `repo_info` partial: written from the source code; the public server did not answer
 - `clone`, `fetch`, `push`, `branch_create`, `branch_delete`, `tags` partial: standard Git transport; the public server did not answer
 - `force_push` partial: protected branches refuse it
 - `private_repos`, `lfs` partial: present in the source code; not tested
@@ -205,14 +210,20 @@ Reasons for `partial` and `no` are listed below for each provider.
 ### Tangled (`tangled`)
 
 - Hosts: tangled.org, tangled.sh
-- Needs `tangled`: see the CLI section of https://docs.tangled.org
+- Needs `tangled`: https://cli.tangled.org/install
 - Limits: depends on the knot that hosts the repository
+- Tested with tangled 0.1.0 without an account: only public data was read.
 - Repository metadata is published on the AT Protocol network.
-- `auth_status`, `login`, `repo_create`, `repo_info`, `clone`, `fetch`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags` partial: written from the service's documentation and not tested against the service
+- Run `tangled auth setup-git` in each checkout to push over HTTPS.
+- `auth_status` partial: only the answer without a login was seen
+- `login` partial: starts `tangled auth login`; the login itself was not tested
 - `logout` partial: run `tangled auth logout`; gm does not remove credentials of other tools
 - `identities` no: the CLI has no machine-readable account list
 - `identity_export` no: the identity is an AT Protocol account; back up its recovery key with your PDS
+- `repo_create`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags` partial: written from the service's documentation and not tested against the service
 - `repo_list` no: the CLI has no command that lists repositories
+- `repo_info` partial: tangled 0.1.0 does not print the visibility of a repository; declare it yourself
+- `clone`, `fetch` partial: checked with a public repository; private ones were not tested
 - `private_repos` partial: the CLI documents a private option; the guarantee depends on the knot
 - `lfs` no: not documented
 
@@ -243,7 +254,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Limits: depends on the nodes that seed the repository
 - Tested with rad 1.11.0 on local storage, without contacting other nodes.
 - A push URL needs your node ID: rad://<repository>/<node>. `gm repo create` prints it.
-- rad 1.11.0 itself warns of a severe vulnerability in its network protocol. Do not rely on private repositories there.
+- Private repositories are refused: every release up to 1.11.0 lets an attacker pose as an allowed node and fetch them. See https://radicle.dev/2026/09/23/disclosure-of-vulnerability-in-network-protocol
 - Data reaches other computers only while a node runs and the repository is seeded.
 - `login` partial: starts `rad auth`; the interactive part was not tested
 - `logout` no: the official tool owns the identity; gm never removes it
@@ -251,19 +262,21 @@ Reasons for `partial` and `no` are listed below for each provider.
 - `repo_list` no: `rad ls` has no machine-readable output
 - `repo_info` partial: reports visibility only
 - `clone` partial: needs a running node
-- `private_repos` partial: rad 1.11.0 itself warns of a severe vulnerability in its network protocol and advises against private repositories
+- `private_repos` no: Radicle's developers advise against private repositories until a vulnerability in the network protocol is fixed; no fixed release exists yet
 - `lfs` no: not supported by git-remote-rad
 
 ### Twigpine (formerly Gitlawb) (`twigpine`)
 
 - URL schemes: `twigpine`, `gitlawb`
-- Needs `twigpine`: build it from the official Twigpine repository
+- Needs `twigpine`: npm install -g @twigpine/cli
 - Needs `git-remote-gitlawb`: installed together with twigpine
 - Limits: depends on the node
+- Tested with twigpine 0.10.1 without contacting a node.
+- TWIGPINE_NODE selects the node. Run `twigpine register` before the first repository.
 - The identity is one unencrypted key file (~/.twigpine/identity.pem). Back it up; it cannot be recovered.
-- `auth_status`, `identities`, `identity_export`, `repo_create` partial: written from the tool's source code and not run against the network
 - `login` no: run `twigpine identity new` yourself; it creates the key that is your identity
 - `logout` no: the official tool owns the identity; gm never removes it
+- `repo_create` partial: the command and its options exist in 0.10.1; it was not run against a node
 - `repo_list` no: `twigpine repo list` has no machine-readable output
 - `repo_info` no: `twigpine repo info` has no machine-readable output
 - `clone`, `fetch`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags` partial: done by the official Git remote helper; not run against the network

@@ -51,12 +51,14 @@ const SOURCE: Support = Support::Partial("written from the tool's source code an
 const HELPER: Support = Support::Partial("done by the official Git remote helper; not run against the network");
 const OWN_LOGOUT: Support = Support::No("the official tool owns the identity; gm never removes it");
 
+const TANGLED_READ: Support = Support::Partial("checked with a public repository; private ones were not tested");
+
 static TANGLED: Descriptor = Descriptor {
     id: "tangled",
     name: "Tangled",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::DocsOnly,
+    evidence: Evidence::ToolRun,
     default_enabled: false,
     public_only: false,
     hosts: &["tangled.org", "tangled.sh"],
@@ -64,7 +66,7 @@ static TANGLED: Descriptor = Descriptor {
     homepage: "https://tangled.org",
     tools: &[Tool {
         name: "tangled",
-        install: "see the CLI section of https://docs.tangled.org",
+        install: "https://cli.tangled.org/install",
     }],
     token: None,
     limits: Limits {
@@ -72,8 +74,14 @@ static TANGLED: Descriptor = Descriptor {
         ..NONE
     },
     capabilities: &[
-        (Capability::AuthStatus, crate::UNTESTED),
-        (Capability::Login, crate::UNTESTED),
+        (
+            Capability::AuthStatus,
+            Support::Partial("only the answer without a login was seen"),
+        ),
+        (
+            Capability::Login,
+            Support::Partial("starts `tangled auth login`; the login itself was not tested"),
+        ),
         (
             Capability::Logout,
             Support::Partial("run `tangled auth logout`; gm does not remove credentials of other tools"),
@@ -91,9 +99,12 @@ static TANGLED: Descriptor = Descriptor {
             Capability::RepoList,
             Support::No("the CLI has no command that lists repositories"),
         ),
-        (Capability::RepoInfo, crate::UNTESTED),
-        (Capability::Clone, crate::UNTESTED),
-        (Capability::Fetch, crate::UNTESTED),
+        (
+            Capability::RepoInfo,
+            Support::Partial("tangled 0.1.0 does not print the visibility of a repository; declare it yourself"),
+        ),
+        (Capability::Clone, TANGLED_READ),
+        (Capability::Fetch, TANGLED_READ),
         (Capability::Push, crate::UNTESTED),
         (Capability::ForcePush, crate::UNTESTED),
         (Capability::BranchCreate, crate::UNTESTED),
@@ -105,7 +116,11 @@ static TANGLED: Descriptor = Descriptor {
         ),
         (Capability::Lfs, Support::No("not documented")),
     ],
-    notes: &["Repository metadata is published on the AT Protocol network."],
+    notes: &[
+        "Tested with tangled 0.1.0 without an account: only public data was read.",
+        "Repository metadata is published on the AT Protocol network.",
+        "Run `tangled auth setup-git` in each checkout to push over HTTPS.",
+    ],
 };
 
 static NOSTR: Descriptor = Descriptor {
@@ -181,6 +196,8 @@ static NOSTR: Descriptor = Descriptor {
     ],
 };
 
+const RADICLE_PRIVATE: &str = "Radicle's developers advise against private repositories until a vulnerability in the network protocol is fixed; no fixed release exists yet";
+
 static RADICLE: Descriptor = Descriptor {
     id: "radicle",
     name: "Radicle",
@@ -234,18 +251,13 @@ static RADICLE: Descriptor = Descriptor {
         (Capability::BranchCreate, Support::Yes),
         (Capability::BranchDelete, Support::Yes),
         (Capability::Tags, Support::Yes),
-        (
-            Capability::PrivateRepos,
-            Support::Partial(
-                "rad 1.11.0 itself warns of a severe vulnerability in its network protocol and advises against private repositories",
-            ),
-        ),
+        (Capability::PrivateRepos, Support::No(RADICLE_PRIVATE)),
         (Capability::Lfs, Support::No("not supported by git-remote-rad")),
     ],
     notes: &[
         "Tested with rad 1.11.0 on local storage, without contacting other nodes.",
         "A push URL needs your node ID: rad://<repository>/<node>. `gm repo create` prints it.",
-        "rad 1.11.0 itself warns of a severe vulnerability in its network protocol. Do not rely on private repositories there.",
+        "Private repositories are refused: every release up to 1.11.0 lets an attacker pose as an allowed node and fetch them. See https://radicle.dev/2026/09/23/disclosure-of-vulnerability-in-network-protocol",
         "Data reaches other computers only while a node runs and the repository is seeded.",
     ],
 };
@@ -255,7 +267,7 @@ static TWIGPINE: Descriptor = Descriptor {
     name: "Twigpine (formerly Gitlawb)",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::SourceRead,
+    evidence: Evidence::ToolRun,
     default_enabled: false,
     public_only: false,
     hosts: &[],
@@ -264,7 +276,7 @@ static TWIGPINE: Descriptor = Descriptor {
     tools: &[
         Tool {
             name: "twigpine",
-            install: "build it from the official Twigpine repository",
+            install: "npm install -g @twigpine/cli",
         },
         Tool {
             name: "git-remote-gitlawb",
@@ -277,15 +289,18 @@ static TWIGPINE: Descriptor = Descriptor {
         ..NONE
     },
     capabilities: &[
-        (Capability::AuthStatus, SOURCE),
+        (Capability::AuthStatus, Support::Yes),
         (
             Capability::Login,
             Support::No("run `twigpine identity new` yourself; it creates the key that is your identity"),
         ),
         (Capability::Logout, OWN_LOGOUT),
-        (Capability::Identities, SOURCE),
-        (Capability::IdentityExport, SOURCE),
-        (Capability::RepoCreate, SOURCE),
+        (Capability::Identities, Support::Yes),
+        (Capability::IdentityExport, Support::Yes),
+        (
+            Capability::RepoCreate,
+            Support::Partial("the command and its options exist in 0.10.1; it was not run against a node"),
+        ),
         (
             Capability::RepoList,
             Support::No("`twigpine repo list` has no machine-readable output"),
@@ -308,6 +323,8 @@ static TWIGPINE: Descriptor = Descriptor {
         (Capability::Lfs, Support::No("not supported by the remote helper")),
     ],
     notes: &[
+        "Tested with twigpine 0.10.1 without contacting a node.",
+        "TWIGPINE_NODE selects the node. Run `twigpine register` before the first repository.",
         "The identity is one unencrypted key file (~/.twigpine/identity.pem). Back it up; it cannot be recovered.",
     ],
 };
@@ -446,10 +463,10 @@ static FREENET: Descriptor = Descriptor {
 static KEYBASE: Descriptor = Descriptor {
     id: "keybase",
     name: "Keybase Git",
-    kind: Kind::Helper,
-    maturity: Maturity::Stable,
+    kind: Kind::Hosted,
+    maturity: Maturity::Experimental,
     evidence: Evidence::SourceRead,
-    default_enabled: true,
+    default_enabled: false,
     public_only: false,
     hosts: &[],
     schemes: &["keybase"],
@@ -526,7 +543,8 @@ impl Tooled {
             Which::Tangled => return Err(self.d.unsupported(Capability::Identities)),
             Which::Nostr => &["account", "whoami", "--json", "--offline"],
             Which::Radicle => &["self", "--did"],
-            Which::Twigpine => &["whoami", "--json"],
+            // `whoami` asks the node when TWIGPINE_NODE is set, and fails when it is offline.
+            Which::Twigpine => &["identity", "show"],
             Which::Iris => &["user", "list", "--json"],
             Which::Freenet => &["whoami"],
             Which::Keybase => &["whoami"],
@@ -553,8 +571,10 @@ impl Tooled {
                     })
                 })
                 .collect(),
-            Which::Twigpine => tool_json(self.d, &out)?["did"]
-                .as_str()
+            Which::Twigpine => out
+                .text()
+                .split_whitespace()
+                .find(|w| w.starts_with("did:"))
                 .map(|d| one(d.into()))
                 .unwrap_or_default(),
             Which::Iris => tool_json(self.d, &out)?
@@ -597,9 +617,17 @@ impl Provider for Tooled {
     async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {
         if self.which == Which::Tangled {
             let out = self.run(ctx, &["auth", "status"]).await?;
+            if !out.ok() {
+                let e = tool_error(self.d, "read the login state", &out);
+                return if e.code == ErrorCode::AuthRequired {
+                    Ok(self.signed_out("run `tangled auth login`"))
+                } else {
+                    Err(e)
+                };
+            }
             let detail = out.text().lines().next().unwrap_or("").to_owned();
             return Ok(AuthStatus {
-                authenticated: out.ok(),
+                authenticated: true,
                 account: None,
                 managed_by: "tangled".into(),
                 detail: Some(detail),
@@ -667,6 +695,14 @@ impl Provider for Tooled {
             )
             .hint("pass --public if everything in the repository may be published permanently"));
         }
+        if self.which == Which::Radicle && r.visibility != Visibility::Public {
+            return Err(GmError::new(
+                ErrorCode::VisibilityPolicy,
+                "gm does not create private Radicle repositories",
+            )
+            .cause(RADICLE_PRIVATE)
+            .hint("pass --public if everything in the repository may be published permanently"));
+        }
         let mut info = RepoInfo {
             name: r.name.clone(),
             clone_url: None,
@@ -697,7 +733,7 @@ impl Provider for Tooled {
         let fail = |out: &Output| tool_error(self.d, "create the repository", out);
         match self.which {
             Which::Tangled => {
-                let mut args = vec!["repo", "create", "--visibility", vis, "-T", "json"];
+                let mut args = vec!["repo", "create", "--visibility", vis, "--template", "json"];
                 if !description.is_empty() {
                     args.extend(["-d", description]);
                 }
@@ -707,10 +743,8 @@ impl Provider for Tooled {
                     return Err(fail(&out));
                 }
                 let v = tool_json(self.d, &out)?;
-                info.clone_url = ["clone_url", "cloneUrl", "ssh_url", "url"]
-                    .iter()
-                    .find_map(|k| v[*k].as_str())
-                    .map(Into::into);
+                info.clone_url = v["url"].as_str().map(Into::into);
+                info.default_branch = v["defaultBranch"].as_str().map(Into::into);
             }
             Which::Nostr => {
                 let mut args = vec!["init", "--name", name, "--defaults", "--json"];
@@ -768,6 +802,10 @@ impl Provider for Tooled {
                     .split_whitespace()
                     .find(|w| w.starts_with("gitlawb://") || w.starts_with("twigpine://"))
                     .map(Into::into);
+                if info.clone_url.is_none() {
+                    let me = self.ids(ctx).await?;
+                    info.clone_url = me.first().map(|i| format!("gitlawb://{}/{name}", i.id));
+                }
             }
             Which::Keybase => {
                 if r.visibility != Visibility::Private {
@@ -804,11 +842,17 @@ impl Provider for Tooled {
                 if owner.is_none() {
                     return Err(GmError::new(ErrorCode::Usage, "use OWNER/NAME").target(name));
                 }
-                let out = self.run(ctx, &["repo", "view", "-T", "json", "-R", name]).await?;
+                let out = self
+                    .run(ctx, &["repo", "view", "--template", "json", "--repo", name])
+                    .await?;
                 if !out.ok() {
                     return Err(tool_error(self.d, "read the repository", &out));
                 }
-                info.visibility = match tool_json(self.d, &out)?["visibility"].as_str() {
+                let v = tool_json(self.d, &out)?;
+                info.clone_url = v["url"].as_str().map(Into::into);
+                info.web_url.clone_from(&info.clone_url);
+                info.default_branch = v["defaultBranch"].as_str().map(Into::into);
+                info.visibility = match v["visibility"].as_str() {
                     Some("public") => Visibility::Public,
                     Some("private") => Visibility::Private,
                     _ => Visibility::Unknown,

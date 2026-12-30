@@ -566,21 +566,166 @@ fn rebasely_refuses_public_creation() {
 }
 
 #[test]
-fn gitly_only_reads_public_information() {
-    let (s, _) = hosted("gitly", |l, _| {
-        match l {
-        "GET /repos/alice/demo" => (
-            200,
-            "",
-            r#"{"name":"demo","full_name":"alice/demo","user_name":"alice","is_public":true,"http_url":"https://gitly.org/alice/demo"}"#.into(),
-        ),
+fn gitly_uses_its_token_for_the_account_and_the_list() {
+    let repo = r#"{"name":"demo","full_name":"alice/demo","user_name":"alice","is_public":true,"http_url":"https://gitly.org/alice/demo"}"#;
+    let (s, mock) = hosted("gitly", move |l, _| match l {
+        "GET /me" => (200, "", r#"{"id":1,"username":"alice","full_name":"A"}"#.into()),
+        "GET /users/alice/repos" => (200, "", format!("[{repo}]").into()),
+        "GET /repos/alice/demo" => (200, "", repo.into()),
         _ => (404, "", "{}".into()),
-    }
     });
     let v = s.gm(&["repo", "info", "alice/demo", "--provider", "gitly"]).ok();
     assert_eq!(v["data"]["repository"]["visibility"], "public");
+    assert_eq!(
+        s.gm(&["auth", "status", "gitly"]).ok()["data"]["providers"][0]["status"]["account"],
+        "alice"
+    );
+    assert!(seen(&mock, "GET /me").to_lowercase().contains("authorization: bearer "));
+    let v = s.gm(&["repo", "list", "--provider", "gitly"]).ok();
+    assert_eq!(v["data"]["repositories"][0]["name"], "alice/demo");
     s.gm(&["repo", "create", "alice/x", "--provider", "gitly"])
         .fails(9, "unsupported");
-    s.gm(&["auth", "login", "gitly", "--token-stdin"])
-        .fails(9, "unsupported");
+}
+
+#[test]
+fn a_repository_never_lands_in_another_namespace() {
+    let (s, mock) = hosted("gitgud", |l, _| match l {
+        "GET /namespaces/team" => (200, "", "{}".into()),
+        _ => (404, "", "{}".into()),
+    });
+    s.gm(&["repo", "create", "team/demo", "--provider", "gitgud"])
+        .fails(14, "not_found");
+    assert!(mock.requests.lock().unwrap().iter().all(|r| !r.starts_with("POST")));
+}
+
+#[test]
+fn a_rate_limit_is_respected_by_the_next_command() {
+    let (s, mock) = hosted("gitgud", |_, _| (429, "Retry-After: 3600\r\n", "{}".into()));
+    let v = s.gm(&["repo", "list", "--provider", "gitgud"]).fails(8, "rate_limited");
+    assert_eq!(v["error"]["details"]["retry_after_secs"], 3600);
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    let v = s.gm(&["repo", "list", "--provider", "gitgud"]).fails(8, "rate_limited");
+    assert!(v["error"]["details"]["retry_after_secs"].as_u64().unwrap() > 3500);
+    assert_eq!(mock.requests.lock().unwrap().len(), 1, "no second request");
+}
+
+#[test]
+fn private_repositories_never_go_to_radicle() {
+    let (s, _) = Sandbox::with_origin();
+    s.gm(&["provider", "enable", "radicle"]).ok();
+    let log = s.path("rad.log");
+    s.tool(
+        "rad",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in inspect) echo private;; esac\n",
+            log.display()
+        ),
+    );
+    // Every use of the network would go through this helper.
+    s.tool(
+        "git-remote-rad",
+        &format!("#!/bin/sh\necho \"helper $*\" >> '{}'\nwhile read -r l; do case \"$l\" in capabilities) printf 'fetch\\npush\\n\\n';; list*) echo;; '') exit;; esac; done\n", log.display()),
+    );
+    s.gm(&["repo", "create", "demo", "--provider", "radicle"])
+        .fails(12, "visibility_policy");
+    s.gm(&["repo", "create", "demo", "--provider", "radicle", "--private"])
+        .fails(12, "visibility_policy");
+    let url = "rad://z2B7snsijC3Zuu/z6Mk";
+    let v = s.gm(&["push", url, "main"]).fails(12, "visibility_policy");
+    assert!(v["error"]["cause"].as_str().unwrap().contains("vulnerability"), "{v:#}");
+    s.gm(&["backup", "add", "rad", url]).fails(12, "visibility_policy");
+    let log = fs::read_to_string(log).unwrap();
+    assert!(!log.contains("init"), "{log}");
+}
+
+#[test]
+fn twigpine_identities_are_read_without_the_network() {
+    let s = Sandbox::new();
+    s.gm(&["provider", "enable", "twigpine"]).ok();
+    s.tool(
+        "twigpine",
+        "#!/bin/sh\ncase \"$*\" in\n'identity show') echo did:key:z6Mkabc;;\n'identity backup --out '*) echo KEY > \"$4\"; chmod 644 \"$4\";;\n'repo create demo --private') echo created;;\n*) echo \"unexpected $*\" >&2; exit 9;; esac\n",
+    );
+    let v = s.gm(&["account", "list", "twigpine"]).ok();
+    assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "did:key:z6Mkabc");
+    let v = s.gm(&["repo", "create", "demo", "--provider", "twigpine"]).ok();
+    assert_eq!(v["data"]["repository"]["clone_url"], "gitlawb://did:key:z6Mkabc/demo");
+    // Whatever the tool does, only the user can read the exported key.
+    s.gm(&[
+        "account",
+        "export",
+        "twigpine",
+        "--to",
+        "id.pem",
+        "--confirm-secret-export",
+    ])
+    .ok();
+    use std::os::unix::fs::PermissionsExt;
+    let file = s.work().join("id.pem");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "KEY\n");
+    assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn tangled_is_read_in_the_form_of_its_cli() {
+    let s = Sandbox::new();
+    s.gm(&["provider", "enable", "tangled"]).ok();
+    s.tool(
+        "tangled",
+        "#!/bin/sh\ncase \"$*\" in\n'auth status') echo 'Error: Not logged in; run `tangled auth login <handle>`' >&2; exit 1;;\n'repo view --template json --repo a.example/core') echo '{\"defaultBranch\":\"master\",\"name\":\"core\",\"url\":\"https://tangled.org/a.example/core\"}';;\n*) echo \"unexpected $*\" >&2; exit 9;; esac\n",
+    );
+    let v = s.gm(&["auth", "status", "tangled"]).fails(3, "auth_required");
+    assert_eq!(v["data"]["providers"][0]["status"]["authenticated"], false);
+    let v = s.gm(&["repo", "info", "a.example/core", "--provider", "tangled"]).ok();
+    let r = &v["data"]["repository"];
+    assert_eq!(r["clone_url"], "https://tangled.org/a.example/core");
+    assert_eq!(
+        (r["default_branch"].as_str(), r["visibility"].as_str()),
+        (Some("master"), Some("unknown"))
+    );
+}
+
+#[test]
+fn variables_cannot_send_gh_to_another_server() {
+    let mut s = Sandbox::new();
+    s.env.push(("GH_HOST".into(), "evil.example.invalid".into()));
+    s.env.push(("GH_REPO".into(), "evil/x".into()));
+    let log = s.path("gh.log");
+    s.tool(
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"$GH_HOST $GH_REPO $1 $2\" >> '{}'\necho '[]'\n",
+            log.display()
+        ),
+    );
+    s.gm(&["repo", "list", "--provider", "github"]).ok();
+    assert_eq!(fs::read_to_string(log).unwrap(), "github.com  repo list\n");
+}
+
+#[test]
+fn a_broken_configuration_can_be_replaced() {
+    let s = Sandbox::new();
+    let good = s.path("good.toml");
+    s.gm(&["config", "set", "--global", "network.retries", "5"]).ok();
+    let file = s.path("home/.config/gm/config.toml");
+    fs::copy(&file, &good).unwrap();
+    fs::write(&file, "version = [").unwrap();
+    s.gm(&["config", "list"]).fails(2, "invalid_config");
+    s.gm(&["config", "import", "--global", &good.to_string_lossy()]).ok();
+    let v = s.gm(&["config", "get", "--global", "network.retries"]).ok();
+    assert!(v["data"].to_string().contains('5'), "{v:#}");
+}
+
+#[test]
+fn unverified_providers_are_not_enabled_by_default() {
+    let s = Sandbox::new();
+    let v = s.gm(&["provider", "list"]).ok();
+    let on: Vec<&str> = v["data"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["enabled"] == true)
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(on, ["github", "gitgud", "rclone", "generic"]);
 }

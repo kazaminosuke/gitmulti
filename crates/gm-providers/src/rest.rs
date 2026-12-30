@@ -1,6 +1,6 @@
 //! Services with an HTTP API and a token that gm keeps in the system credential store.
 
-use crate::{NO_API, UNTESTED, check_repo_name};
+use crate::{UNTESTED, check_repo_name};
 use async_trait::async_trait;
 use gm_core::config::Visibility;
 use gm_core::http::{Api, Auth, segment};
@@ -133,7 +133,10 @@ static GITGUD: Descriptor = Descriptor {
             Support::Partial("Git LFS uploads the files; gm does not scan or copy them"),
         ),
     ],
-    notes: &["SSH uses the host ssh.gitgud.io."],
+    notes: &[
+        "SSH uses the host ssh.gitgud.io.",
+        "GitGud's terms forbid spam and automated posting. gm sends `ci.skip` with each synchronisation, never repeats an unchanged one and waits when the server asks for it.",
+    ],
 };
 
 static GITMOAP: Descriptor = Descriptor {
@@ -141,7 +144,7 @@ static GITMOAP: Descriptor = Descriptor {
     name: "Gitmoap",
     kind: Kind::Hosted,
     maturity: Maturity::Experimental,
-    evidence: Evidence::DocsOnly,
+    evidence: Evidence::ToolRun,
     default_enabled: false,
     public_only: false,
     hosts: &["git.gitmoap.com"],
@@ -162,9 +165,14 @@ static GITMOAP: Descriptor = Descriptor {
     },
     capabilities: &caps(
         UNTESTED,
+        READ_PUBLICLY,
         Support::No("Gitmoap's documentation says that Git LFS is not supported"),
     ),
-    notes: &["Repository names must include the group: GROUP/NAME.", "No SSH access."],
+    notes: &[
+        "Repository names must include the group: GROUP/NAME.",
+        "No SSH access.",
+        "Reading public repositories was checked against the service on 2026-12-30; everything that needs an account was not.",
+    ],
 };
 
 static SMOLFORGE: Descriptor = Descriptor {
@@ -191,7 +199,7 @@ static SMOLFORGE: Descriptor = Descriptor {
         max_repo_bytes: None,
         note: "the documentation states 500 MiB per push",
     },
-    capabilities: &caps(UNTESTED, UNTESTED),
+    capabilities: &caps(UNTESTED, UNTESTED, UNTESTED),
     notes: &[
         "The service calls itself a preview; do not keep the only copy there.",
         "Unlisted repositories can be read by anyone who has the URL.",
@@ -220,10 +228,11 @@ static REBASELY: Descriptor = Descriptor {
         max_push_bytes: Some(100_000_000),
         max_object_bytes: Some(100 << 20),
         max_repo_bytes: Some(5_000_000_000),
-        note: "the documentation states 100 MB per push, 100 MiB per object and 5 GB per repository",
+        note: "the documentation states 100 MB per push, 100 MiB per object, 5 GB per repository, 300 pushes per hour and 100 new repositories per day",
     },
     capabilities: &caps(
         Support::No("the API has no endpoint that lists repositories"),
+        UNTESTED,
         Support::No("Rebasely's documentation says that Git LFS is not supported"),
     ),
     notes: &[
@@ -233,8 +242,10 @@ static REBASELY: Descriptor = Descriptor {
     ],
 };
 
+const READ_PUBLICLY: Support = Support::Partial("checked with public repositories; private ones were not tested");
+
 /// Hosted services that were only read about share this shape.
-const fn caps(list: Support, lfs: Support) -> [(Capability, Support); 17] {
+const fn caps(list: Support, read: Support, lfs: Support) -> [(Capability, Support); 17] {
     [
         (Capability::AuthStatus, UNTESTED),
         (Capability::Login, UNTESTED),
@@ -246,9 +257,9 @@ const fn caps(list: Support, lfs: Support) -> [(Capability, Support); 17] {
         (Capability::IdentityExport, SERVER_ACCOUNT),
         (Capability::RepoCreate, UNTESTED),
         (Capability::RepoList, list),
-        (Capability::RepoInfo, UNTESTED),
-        (Capability::Clone, UNTESTED),
-        (Capability::Fetch, UNTESTED),
+        (Capability::RepoInfo, read),
+        (Capability::Clone, read),
+        (Capability::Fetch, read),
         (Capability::Push, UNTESTED),
         (Capability::ForcePush, UNTESTED),
         (Capability::BranchCreate, UNTESTED),
@@ -334,8 +345,13 @@ static GERRITHUB: Descriptor = Descriptor {
         ),
         (Capability::Lfs, UNTESTED),
     ],
-    notes: &["A code review front end for GitHub repositories, not an independent mirror."],
+    notes: &[
+        "A code review front end for GitHub repositories, not an independent mirror.",
+        "GerritHub replicates to GitHub and overwrites branches there. Do not use it as a backup of the same GitHub repository.",
+    ],
 };
+
+const GITLY_SOURCE: Support = Support::Partial("written from the source code; the public server did not answer");
 
 static GITLY: Descriptor = Descriptor {
     id: "gitly",
@@ -349,7 +365,12 @@ static GITLY: Descriptor = Descriptor {
     schemes: &[],
     homepage: "https://gitly.org",
     tools: &[],
-    token: None,
+    token: Some(TokenAuth {
+        env: "GM_GITLY_TOKEN",
+        git_host: "gitly.org",
+        git_user: None,
+        help: "Gitly > Settings > API tokens; scopes: read_api, read_repository, write_repository. Also pass --account <user name>",
+    }),
     limits: Limits {
         max_push_bytes: None,
         max_object_bytes: None,
@@ -357,20 +378,20 @@ static GITLY: Descriptor = Descriptor {
         note: "no limit is published",
     },
     capabilities: &[
-        (Capability::AuthStatus, Support::No(NO_API)),
-        (Capability::Login, crate::WEB_LOGIN),
-        (Capability::Logout, crate::WEB_LOGIN),
-        (Capability::Identities, Support::No(NO_API)),
+        (Capability::AuthStatus, GITLY_SOURCE),
+        (Capability::Login, GITLY_SOURCE),
+        (
+            Capability::Logout,
+            Support::Partial("removes the token from this computer; revoke it on the website too"),
+        ),
+        (Capability::Identities, GITLY_SOURCE),
         (Capability::IdentityExport, SERVER_ACCOUNT),
         (
             Capability::RepoCreate,
             Support::No("the source code has no API route that creates a repository; use the website"),
         ),
-        (Capability::RepoList, Support::No(NO_API)),
-        (
-            Capability::RepoInfo,
-            Support::Partial("written from the source code; the public server did not answer"),
-        ),
+        (Capability::RepoList, GITLY_SOURCE),
+        (Capability::RepoInfo, GITLY_SOURCE),
         (
             Capability::Clone,
             Support::Partial("standard Git transport; the public server did not answer"),
@@ -434,6 +455,7 @@ impl Rest {
             (Some(t), _) => Auth::Bearer(t),
         };
         let mut api = Api::new(&ctx.endpoint(self.d.id, self.api), auth)?;
+        api.cooldown = Some(gm_core::cooldown::Cooldown::new(ctx, self.d));
         api.strip_xssi = self.flavor == Flavor::Gerrit;
         Ok(api)
     }
@@ -458,7 +480,7 @@ impl Rest {
             Flavor::GitLab | Flavor::Rebasely | Flavor::Gitmoap => "/user",
             Flavor::SmolForge => "/api/auth/whoami",
             Flavor::Gerrit => "/a/accounts/self",
-            Flavor::Gitly => return Err(self.d.unsupported(Capability::AuthStatus)),
+            Flavor::Gitly => "/me",
         };
         let body = api.get(path).await?.body;
         ["username", "login", "name", "handle", "email"]
@@ -481,7 +503,7 @@ impl Rest {
                 let path = text(v, "full_path");
                 (
                     path.clone(),
-                    path.map(|p| format!("{git}/{p}.git")),
+                    text(v, "clone_url").or_else(|| path.map(|p| format!("{git}/{p}.git"))),
                     None,
                     visibility(v),
                 )
@@ -545,6 +567,21 @@ impl Rest {
 impl Provider for Rest {
     fn descriptor(&self) -> &'static Descriptor {
         self.d
+    }
+
+    fn pacing(&self) -> Pacing {
+        let (min_interval_secs, push_options): (_, &'static [&'static str]) = match self.flavor {
+            Flavor::GitLab => (300, &["ci.skip"]),
+            // 300 pushes per hour and 5,000 per day, shared by all repositories of the account.
+            Flavor::Rebasely => (60, &[]),
+            _ => (60, &[]),
+        };
+        Pacing {
+            // GerritHub sends what it receives on to GitHub.
+            after_push: self.flavor != Flavor::Gerrit,
+            min_interval_secs,
+            push_options,
+        }
     }
 
     async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {
@@ -629,7 +666,11 @@ impl Provider for Rest {
                 body["path"] = json!(name);
                 if let Some(o) = owner {
                     let found = api.get(&format!("/namespaces/{}", segment(o))).await?.body;
-                    body["namespace_id"] = found["id"].clone();
+                    // Without a number GitLab would create the repository in the user's own namespace.
+                    let id = found["id"].as_u64().ok_or_else(|| {
+                        GmError::new(ErrorCode::NotFound, format!("no such group or user: {o}")).target(self.d.id)
+                    })?;
+                    body["namespace_id"] = json!(id);
                 }
                 api.post("/projects", body).await?.body
             }
@@ -729,7 +770,12 @@ impl Provider for Rest {
                     out.push(self.info(&json!({ "name": name }), &git));
                 }
             }
-            Flavor::Rebasely | Flavor::Gitly => return Err(self.d.unsupported(Capability::RepoList)),
+            Flavor::Gitly => {
+                let me = self.whoami(&api).await?;
+                let body = api.get(&format!("/users/{}/repos", segment(&me))).await?.body;
+                out.extend(body.as_array().into_iter().flatten().map(|v| self.info(v, &git)));
+            }
+            Flavor::Rebasely => return Err(self.d.unsupported(Capability::RepoList)),
         }
         out.truncate(limit);
         Ok(out)
