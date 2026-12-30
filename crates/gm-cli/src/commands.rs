@@ -952,10 +952,16 @@ async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
             let work = gm_core::fsutil::WorkDir::new(&app.ctx.paths.cache)?;
             let draft = work.path().join("identity");
             p.export_identity(&app.ctx, &draft).await?;
-            let secret = std::fs::read(&draft)?;
-            let mut file = gm_core::fsutil::create_private(&to)?;
-            std::io::Write::write_all(&mut file, &secret)?;
-            file.sync_all()?;
+            // Some tools put more files next to the first one, with a longer name.
+            for entry in std::fs::read_dir(work.path())? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let mut target = to.clone().into_os_string();
+                target.push(name.strip_prefix("identity").unwrap_or(&name));
+                let mut file = gm_core::fsutil::create_private(target.as_ref())?;
+                std::io::Write::write_all(&mut file, &std::fs::read(entry.path())?)?;
+                file.sync_all()?;
+            }
             Ok(Reply::new(
                 json!({ "file": to, "secret": true }),
                 format!(

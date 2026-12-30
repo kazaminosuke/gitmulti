@@ -76,7 +76,7 @@ fn purged_content_cannot_return_in_another_commit() {
     s.gm(&["history", "release", "0000000", "--reason", "it was a sample file"])
         .fails(14, "not_found");
     s.gm(&["push"]).fails(5, "tainted_history");
-    s.gm(&["history", "release", &blob, "--reason", "it was a sample file"])
+    s.gm(&["history", "release", &blob[..12], "--reason", "it was a sample file"])
         .ok();
     s.gm(&["push"]).ok();
     // The old commit itself is still blocked.
@@ -352,4 +352,93 @@ fn a_target_can_wait_for_an_explicit_sync() {
     // A deferred target counts as unfinished work.
     s.gm(&["sync", "--retry-failed"]).ok();
     assert_eq!(s.refs(&mirror)["refs/heads/main"], c);
+}
+
+#[test]
+fn a_force_push_killed_at_any_moment_loses_nothing() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let mut replaced = 0;
+    let mut whole = Duration::from_millis(400);
+    for step in 0..=10u32 {
+        let (s, origin) = Sandbox::with_origin();
+        let old = s.commit("b.txt", "two\n");
+        s.gm(&["push"]).ok();
+        s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        let new = s.commit("c.txt", "three\n");
+        let args = ["push", "--force-with-lease"];
+        let id = plan(&s.gm(&args).fails(4, "confirmation_required"));
+        let start = Instant::now();
+        let mut child = s
+            .command(env!("CARGO_BIN_EXE_gm"), &s.work())
+            .args(args)
+            .args(["--confirm", &id])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        if step == 0 {
+            // The first run shows how long it takes here.
+            assert!(child.wait().unwrap().success());
+            whole = start.elapsed();
+        } else {
+            std::thread::sleep(whole * step / 10);
+            // The whole group, like a closed terminal or a power failure.
+            let _ = std::process::Command::new("kill")
+                .args(["-9", "--", &format!("-{}", child.id())])
+                .stderr(std::process::Stdio::null())
+                .status();
+            child.wait().unwrap();
+        }
+        let refs = s.refs(&origin);
+        if refs["refs/heads/main"] == new {
+            replaced += 1;
+            assert!(
+                refs.iter().any(|(n, o)| n.contains("gm-rescue/") && *o == old),
+                "step {step}: {refs:?}"
+            );
+            assert!(
+                s.git(&["for-each-ref", "refs/gm/rescue/"]).contains(&old),
+                "step {step}"
+            );
+        } else {
+            assert_eq!(refs["refs/heads/main"], old);
+        }
+        // The next command works and the interrupted one is known.
+        s.gm(&["history"]).ok();
+        s.git(&["fsck", "--connectivity-only"]);
+    }
+    assert!(replaced > 0);
+}
+
+#[test]
+fn two_clones_can_use_the_same_storage_at_once() {
+    let (s, origin) = Sandbox::with_origin();
+    s.git(&["clone", "-q", &origin, &s.path("second").to_string_lossy()]);
+    let second = s.path("second");
+    for dir in [s.work(), second.clone()] {
+        s.gm_at(&dir, &["backup", "add", "cloud", "rclone-bundle://enc/demo"])
+            .ok();
+    }
+    let store = s.path("home/rclone/enc/demo");
+    for round in 0..4 {
+        let c = s.commit("n.txt", &format!("{round}\n"));
+        s.git(&["push", "-q", "origin", "main"]);
+        let (a, b) = (s.work(), second.clone());
+        std::thread::scope(|t| {
+            let runs = [t.spawn(|| s.gm_at(&a, &["sync"])), t.spawn(|| s.gm_at(&b, &["sync"]))];
+            for r in runs {
+                r.join().unwrap().ok();
+            }
+        });
+        // Whoever wrote the manifest last, every stored bundle is usable.
+        let copy = format!("copy{round}");
+        s.gm(&["restore", "--from-remote", "cloud", "--to", &copy]).ok();
+        assert_eq!(s.git_at(&s.work().join(&copy), &["rev-parse", "HEAD"]), c);
+        fs::remove_dir_all(s.work().join(copy)).unwrap();
+        s.gm(&["sync"]).ok();
+        let m: serde_json::Value = serde_json::from_slice(&fs::read(store.join("gm-manifest.json")).unwrap()).unwrap();
+        assert!(!m["bundles"].as_array().unwrap().is_empty());
+    }
 }

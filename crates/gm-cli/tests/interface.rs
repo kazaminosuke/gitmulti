@@ -644,7 +644,7 @@ fn twigpine_identities_are_read_without_the_network() {
     s.gm(&["provider", "enable", "twigpine"]).ok();
     s.tool(
         "twigpine",
-        "#!/bin/sh\ncase \"$*\" in\n'identity show') echo did:key:z6Mkabc;;\n'identity backup --out '*) echo KEY > \"$4\"; chmod 644 \"$4\";;\n'repo create demo --private') echo created;;\n*) echo \"unexpected $*\" >&2; exit 9;; esac\n",
+        "#!/bin/sh\ncase \"$*\" in\n'identity show') echo did:key:z6Mkabc;;\n'identity backup --out '*) echo KEY > \"$4\"; echo MORE > \"$4.keygraft\"; chmod 644 \"$4\"*;;\n'repo create demo --private') echo created;;\n*) echo \"unexpected $*\" >&2; exit 9;; esac\n",
     );
     let v = s.gm(&["account", "list", "twigpine"]).ok();
     assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "did:key:z6Mkabc");
@@ -664,6 +664,18 @@ fn twigpine_identities_are_read_without_the_network() {
     let file = s.work().join("id.pem");
     assert_eq!(fs::read_to_string(&file).unwrap(), "KEY\n");
     assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+    let more = s.work().join("id.pem.keygraft");
+    assert_eq!(fs::metadata(more).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_long_temporary_path_does_not_stop_token_users() {
+    let mut s = Sandbox::new();
+    let long = s.path(&"t".repeat(120));
+    fs::create_dir(&long).unwrap();
+    s.env.push(("TMPDIR".into(), long.to_string_lossy().into_owned()));
+    s.env.push(("GM_GITGUD_TOKEN".into(), "abcdefgh12345678".into()));
+    s.gm(&["provider", "list"]).ok();
 }
 
 #[test]

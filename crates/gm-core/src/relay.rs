@@ -48,14 +48,23 @@ impl Relay {
             return Ok(None);
         }
         // A socket path has a small limit, so it does not go below the state directory.
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
+        let places = std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
-            .filter(|d| d.is_absolute() && d.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        // Only the user can enter a directory that tempfile creates.
-        let dir = tempfile::Builder::new().prefix("gm-").tempdir_in(base)?;
-        let path = dir.path().join("s");
-        let listener = tokio::net::UnixListener::bind(&path)?;
+            .into_iter()
+            .chain([std::env::temp_dir(), "/tmp".into()])
+            .filter(|d| d.is_absolute());
+        let mut bound = Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        for base in places {
+            // Only the user can enter a directory that tempfile creates.
+            bound = tempfile::Builder::new().prefix("gm-").tempdir_in(base).and_then(|dir| {
+                let path = dir.path().join("s");
+                Ok((tokio::net::UnixListener::bind(&path)?, path, dir))
+            });
+            if bound.is_ok() {
+                break;
+            }
+        }
+        let (listener, path, dir) = bound?;
         let ids: Vec<&str> = tokens.iter().map(|(id, _)| id.as_str()).collect();
         let address = format!("{}|{}", path.display(), ids.join(","));
         tokio::spawn(async move {

@@ -185,9 +185,35 @@ impl Taint {
         t.save(ctx, repo)
     }
 
+    /// Lists show shortened IDs, so a unique beginning is enough.
+    fn full_id(&self, id: &str) -> Result<String> {
+        let ids: BTreeSet<&String> = self
+            .operations
+            .iter()
+            .flat_map(|(op, c)| std::iter::once(op).chain(c))
+            .chain(
+                self.objects
+                    .iter()
+                    .flat_map(|(op, o)| std::iter::once(op).chain(o.keys())),
+            )
+            .collect();
+        if ids.iter().any(|i| *i == id) || id.len() < 7 {
+            return Ok(id.into());
+        }
+        let mut matching = ids.into_iter().filter(|i| i.starts_with(id));
+        match (matching.next(), matching.next()) {
+            (Some(_), Some(_)) => {
+                Err(GmError::new(ErrorCode::Usage, format!("{id} is not unique")).hint("write more characters"))
+            }
+            (Some(one), None) => Ok(one.clone()),
+            _ => Ok(id.into()),
+        }
+    }
+
     /// Allows an operation's commits and files, or one object, again. The caller holds the lock.
     pub fn release(ctx: &Ctx, repo: &Repo, id: &str, reason: &str) -> Result<usize> {
         let mut t = Self::load(ctx, repo)?;
+        let id = &t.full_id(id)?;
         let mut count = t.operations.remove(id).map_or(0, |c| c.len());
         count += t.objects.remove(id).map_or(0, |o| o.len());
         for commits in t.operations.values_mut() {
