@@ -106,6 +106,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Largest push that gm accepts: 2048 MiB
 - Largest object that gm accepts: 100 MiB
 - Limits: GitHub blocks files above 100 MiB and pushes above 2 GiB; larger files need Git LFS
+- Synchronised after a push, at most once in 60 seconds
 - A backup repository on GitHub runs the workflows that it receives. Turn Actions off in its settings.
 - Git over HTTPS needs a credential helper; `gh auth setup-git` configures one.
 - Commits removed by a force push stay reachable by their ID and through pull requests until GitHub support removes them.
@@ -121,6 +122,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Hosts: gitgud.io, ssh.gitgud.io
 - Token: GitGud > Preferences > Access tokens; scopes: api, write_repository (or the variable `GM_GITGUD_TOKEN`)
 - Limits: no limit is published in the API; check the project settings
+- Synchronised after a push, at most once in 300 seconds
 - SSH uses the host ssh.gitgud.io.
 - GitGud's terms forbid spam and automated posting. gm sends `ci.skip` with each synchronisation, never repeats an unchanged one and waits when the server asks for it.
 - `auth_status`, `repo_create`, `repo_list` partial: GitLab API v4; tested against a mock server, not with an account
@@ -135,6 +137,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Token: Gitmoap > Settings > Access tokens; scopes: git:read, git:write and repository access (or the variable `GM_GITMOAP_TOKEN`)
 - Largest repository that gm accepts: 5120 MiB
 - Limits: the Free plan includes 5 GiB in total and 60 pushes per minute, according to the documentation
+- Synchronised after a push, at most once in 60 seconds
 - Repository names must include the group: GROUP/NAME.
 - No SSH access.
 - Reading public repositories was checked against the service on 2026-12-30; everything that needs an account was not.
@@ -150,6 +153,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Token: a personal access token (forge_pat_...) from the SmolForge settings (or the variable `GM_SMOLFORGE_TOKEN`)
 - Largest push that gm accepts: 500 MiB
 - Limits: the documentation states 500 MiB per push
+- Synchronised after a push, at most once in 60 seconds
 - The service calls itself a preview; do not keep the only copy there.
 - Unlisted repositories can be read by anyone who has the URL.
 - `auth_status`, `login`, `identities`, `repo_create`, `repo_list`, `repo_info`, `clone`, `fetch`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags`, `private_repos`, `lfs` partial: written from the service's documentation and not tested against the service
@@ -164,6 +168,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Largest object that gm accepts: 100 MiB
 - Largest repository that gm accepts: 4768 MiB
 - Limits: the documentation states 100 MB per push, 100 MiB per object, 5 GB per repository, 300 pushes per hour and 100 new repositories per day
+- Synchronised after a push, at most once in 60 seconds
 - Beta: the service warns that data may be erased.
 - New repositories are always private; publishing needs an owner's approval on the website.
 - No SSH access.
@@ -178,6 +183,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Hosts: review.gerrithub.io
 - Token: GerritHub > Settings > HTTP Credentials; also pass --account <user name> (or the variable `GM_GERRITHUB_TOKEN`)
 - Limits: no limit is published
+- Synchronised only by `gmulti sync`, not after each push
 - A code review front end for GitHub repositories, not an independent mirror.
 - GerritHub replicates to GitHub and overwrites branches there. Do not use it as a backup of the same GitHub repository.
 - `auth_status` partial: standard Gerrit API; tested against a mock server, not with an account
@@ -198,6 +204,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Hosts: gitly.org
 - Token: Gitly > Settings > API tokens; scopes: read_api, read_repository, write_repository. Also pass --account <user name> (or the variable `GM_GITLY_TOKEN`)
 - Limits: no limit is published
+- Synchronised after a push, at most once in 60 seconds
 - gitly.org returned HTTP 502 or did not answer on 2026-12-30. For your own server, set providers.gitly.endpoint.
 - `auth_status`, `login`, `identities`, `repo_list`, `repo_info` partial: written from the source code; the public server did not answer
 - `logout` partial: removes the token from this computer; revoke it on the website too
@@ -212,6 +219,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Hosts: tangled.org, tangled.sh
 - Needs `tangled`: https://cli.tangled.org/install
 - Limits: depends on the knot that hosts the repository
+- Synchronised only by `gmulti sync`, not after each push
 - Tested with tangled 0.1.0 without an account: only public data was read.
 - Repository metadata is published on the AT Protocol network.
 - Run `tangled auth setup-git` in each checkout to push over HTTPS.
@@ -233,6 +241,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `ngit`: cargo install ngit, or https://ngit.dev/install
 - Needs `git-remote-nostr`: installed together with ngit
 - Limits: depends on the GRASP servers that store the repository
+- Synchronised only by `gmulti sync`, not after each push
 - Events cannot be withdrawn: relays may keep and forward them.
 - Your npub is public. The nsec is the identity itself; whoever has it is you, and nobody can reset it.
 - gittr and other NIP-34 clients use the same repositories.
@@ -252,8 +261,9 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `rad`: https://radicle.dev/download
 - Needs `git-remote-rad`: installed together with rad
 - Limits: depends on the nodes that seed the repository
+- Synchronised only by `gmulti sync`, not after each push
 - Tested with rad 1.11.0 on local storage, without contacting other nodes.
-- A push URL needs your node ID: rad://<repository>/<node>. `gm repo create` prints it.
+- A push URL needs your node ID: rad://<repository>/<node>. `gmulti repo create` prints it.
 - Private repositories are refused: every release up to 1.11.0 lets an attacker pose as an allowed node and fetch them. See https://radicle.dev/2026/09/23/disclosure-of-vulnerability-in-network-protocol
 - Data reaches other computers only while a node runs and the repository is seeded.
 - `login` partial: starts `rad auth`; the interactive part was not tested
@@ -271,6 +281,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `twigpine`: npm install -g @twigpine/cli
 - Needs `git-remote-gitlawb`: installed together with twigpine
 - Limits: depends on the node
+- Synchronised only by `gmulti sync`, not after each push
 - Tested with twigpine 0.10.1 without contacting a node.
 - TWIGPINE_NODE selects the node. Run `twigpine register` before the first repository.
 - The identity is one unencrypted key file (~/.twigpine/identity.pem). Back it up; it cannot be recovered.
@@ -289,6 +300,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `htree`: cargo install hashtree-cli
 - Needs `git-remote-htree`: cargo install git-remote-htree
 - Limits: depends on the Blossom servers that store the data
+- Synchronised only by `gmulti sync`, not after each push
 - Identities are Nostr keys: the npub is public, the nsec is secret.
 - `auth_status`, `identities` partial: written from the tool's source code and not run against the network
 - `login` no: run `htree user <nsec|npub>` yourself; gm does not handle the key
@@ -307,6 +319,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `freenet-git`: cargo install freenet-git
 - Needs `git-remote-freenet`: installed together with freenet-git
 - Limits: nodes drop data that nobody requests, so a repository can disappear
+- Synchronised only by `gmulti sync`, not after each push
 - Needs a local Freenet node.
 - Not a safe only backup: unused data is evicted from the network.
 - `auth_status`, `identities`, `identity_export` partial: written from the tool's source code and not run against the network
@@ -325,6 +338,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `keybase`: https://keybase.io/download
 - Needs `git-remote-keybase`: installed together with keybase
 - Limits: the announcement from 2017 names 100 GB in total; the current value was not confirmed
+- Synchronised after a push, at most once in 60 seconds
 - Losing every device and paper key makes the repositories unreadable.
 - `auth_status`, `login`, `identities`, `repo_create` partial: written from the service's documentation and not tested against the service
 - `logout` no: the official tool owns the identity; gm never removes it
@@ -339,16 +353,17 @@ Reasons for `partial` and `no` are listed below for each provider.
 - URL schemes: `rclone-bundle`
 - Needs `rclone`: pacman -S rclone, or https://rclone.org/downloads/
 - Limits: depends on the storage behind the rclone remote
+- Synchronised after a push, at most once in 600 seconds
 - Tested with rclone 1.76.1 and a crypt remote on a local directory.
 - URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.
 - Back up rclone.conf separately: its passwords are the only way to read the data.
 - `auth_status`, `login`, `logout` no: rclone owns the credentials; run `rclone config`
 - `identities` no: storage has no identities
 - `identity_export` no: back up rclone.conf yourself; without the crypt passwords the data is lost
-- `repo_create` no: the first `gm sync` creates the directory
-- `repo_list`, `repo_info` no: this is a backup target, not a Git remote; use `gm sync` and `gm restore`
-- `clone` partial: use `gm restore --from-remote <url> --to <directory>`
-- `fetch` partial: use `gm restore --from-remote <url> --ref <ref>`
+- `repo_create` no: the first `gmulti sync` creates the directory
+- `repo_list`, `repo_info` no: this is a backup target, not a Git remote; use `gmulti sync` and `gmulti restore`
+- `clone` partial: use `gmulti restore --from-remote <url> --to <directory>`
+- `fetch` partial: use `gmulti restore --from-remote <url> --ref <ref>`
 - `branch_delete` partial: every bundle is a full copy; older ones keep deleted branches
 - `private_repos` partial: private only on an rclone crypt remote
 - `lfs` no: a bundle holds only Git objects
@@ -357,15 +372,16 @@ Reasons for `partial` and `no` are listed below for each provider.
 
 - Needs `rclone`: pacman -S rclone, or https://rclone.org/downloads/
 - Limits: the plan's storage limit applies; check it on the website
+- Synchronised after a push, at most once in 600 seconds
 - Configure an rclone S3 remote for the service and a crypt remote on top of it, then use the crypt remote.
 - Without crypt, content pinned to IPFS is public and cannot be withdrawn.
 - `auth_status`, `login`, `logout` no: rclone owns the credentials; run `rclone config`
 - `identities` no: storage has no identities
 - `identity_export` no: back up rclone.conf yourself; without the crypt passwords the data is lost
-- `repo_create` no: the first `gm sync` creates the directory
-- `repo_list`, `repo_info` no: this is a backup target, not a Git remote; use `gm sync` and `gm restore`
-- `clone` partial: use `gm restore --from-remote <url> --to <directory>`
-- `fetch` partial: use `gm restore --from-remote <url> --ref <ref>`
+- `repo_create` no: the first `gmulti sync` creates the directory
+- `repo_list`, `repo_info` no: this is a backup target, not a Git remote; use `gmulti sync` and `gmulti restore`
+- `clone` partial: use `gmulti restore --from-remote <url> --to <directory>`
+- `fetch` partial: use `gmulti restore --from-remote <url> --ref <ref>`
 - `push`, `force_push`, `branch_create`, `tags` partial: same code as `rclone`; not tested with Filebase
 - `branch_delete` partial: every bundle is a full copy; older ones keep deleted branches
 - `private_repos` partial: private only on an rclone crypt remote
@@ -375,6 +391,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 
 - Hosts: gitflow.cloud
 - Limits: the website names 3 private repositories and 10 GiB for the free plan
+- Synchronised after a push, at most once in 60 seconds
 - Only the landing page was available for checking.
 - `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
 - `repo_create` no: no API or CLI documentation was found (the usual addresses returned 404 on 2026-12-30); use the website
@@ -386,6 +403,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - URL schemes: `gosh`
 - Needs `git-remote-gosh`: https://github.com/gosh-sh/gosh
 - Limits: unknown
+- Synchronised only by `gmulti sync`, not after each push
 - The source repository had no push since August 2024; the project looks dormant.
 - Needs a GOSH account whose seed phrase is the identity.
 - `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
@@ -400,6 +418,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `git-remote-ipfs`: https://github.com/ElettraSciComp/Git-IPFS-Remote-Bridge
 - Needs `ipfs`: pacman -S kubo, or https://docs.ipfs.tech/install/
 - Limits: content disappears when nobody pins it
+- Synchronised after each push
 - `git ipfs install` replaces hooks and the origin remote; gm does not run it.
 - Needs a running Kubo node.
 - A push creates a new address and the helper edits the remote's URL. Only an address with an IPNS key can stay a fixed backup target.
@@ -415,6 +434,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - Needs `git-remote-rclone`: https://github.com/redstreet/git-remote-rclone
 - Needs `rclone`: pacman -S rclone, or https://rclone.org/downloads/
 - Limits: unknown
+- Synchronised after each push
 - Prefer the `rclone` provider: this helper re-creates commits, so signed commits can change their ID, and it has no lock.
 - `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
 - `repo_create` no: the first push creates the repository
@@ -429,6 +449,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - URL schemes: `gitopia`
 - Needs `git-remote-gitopia`: https://docs.gitopia.com/git-remote-gitopia
 - Limits: unknown
+- Synchronised only by `gmulti sync`, not after each push
 - Every push is a blockchain transaction that costs LORE tokens.
 - `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
 - `repo_create` no: create the repository on the Gitopia website
@@ -441,6 +462,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 - URL schemes: `rns`
 - Needs `git-remote-rns`: pip install rns
 - Limits: depends on the node; radio links can be very slow
+- Synchronised only by `gmulti sync`, not after each push
 - Needs a node that stays online, so it is not a backup by itself.
 - `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
 - `repo_create` no: run `rngit create rns://...` yourself
@@ -451,6 +473,7 @@ Reasons for `partial` and `no` are listed below for each provider.
 ### Generic Git remote (`generic`)
 
 - Limits: unknown; the server decides
+- Synchronised after each push
 - Any https, ssh or local Git repository. Other helper schemes need security.allowed_schemes.
 - `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
 - `repo_create` no: create the repository on the server first

@@ -1,8 +1,8 @@
-# gmulti (gm)
+# gmulti
 
 [English](README.md)
 
-`gm` はシステムのGitを呼び出し、Gitにない次の機能を加えるCLIです。
+`gmulti` はシステムのGitを呼び出し、Gitにない次の機能を加えるCLIです。
 
 - **Pushする内容をすべて機密検査**します。過去のコミット、コミットメッセージ、タグも対象です。
 - **置き換え・削除されるコミットを先に保存**します。保存先はRemoteと手元のCloneです。
@@ -22,31 +22,34 @@ Rust製で、GUIはありません。Linuxを使う1人の利用者を想定し�
 ## インストール
 
 ```sh
-cargo install --path crates/gm-cli --bin gmulti --locked   # コマンド名 gmulti
-cargo install --path crates/gm-cli --bin gm --locked       # コマンド名 gm
+cargo install --path crates/gm-cli --bin gmulti --locked
 ```
 
-GraphicsMagickも `gm` コマンドを提供します。併用する場合は `gmulti` だけを入れてください。中身は同じです。
-ほかにGit 2.31以降(確認したのは2.98.0だけ)と [gitleaks](https://github.com/gitleaks/gitleaks) 8.19以降が必要です。詳細は
+`--bin gm` を指定すると、同じプログラムが短い名前で入ります。`gm` が空いている場合だけ使ってください。GraphicsMagickの
+コマンドや、シェルの設定にある別名と衝突することがあります。どちらも `gmulti doctor` が知らせます。
+ほかにGit 2.36以降(確認したのは2.98.0だけ)と [gitleaks](https://github.com/gitleaks/gitleaks) 8.19以降が必要です。詳細は
 [docs/INSTALL.md](docs/INSTALL.md) にあります。
 
 ## 使い始める
 
 ```sh
-gm doctor                                    # 導入済みのものと不足しているものを確認
-gm push -u origin main                       # 検査してPushし、結果を照合
-gm backup add mirror git@example.org:me/project.git
-gm backup add cloud rclone-bundle://my-crypt-remote/project
-gm sync --status                             # 実際のRemote Refと比較
+gmulti doctor                                    # 導入済みのものと不足しているものを確認
+gmulti push -u origin main                       # 検査してPushし、結果を照合
+gmulti backup add mirror git@example.org:me/project.git
+gmulti backup add cloud rclone-bundle://my-crypt-remote/project
+gmulti sync --status                             # 実際のRemote Refと比較
 ```
 
-以後は `gm push` のたびにバックアップ先も更新されます。
+以後は `gmulti push` のたびにバックアップ先も更新されます。ただし、消せないデータを公開するネットワークは例外で、
+`gmulti sync` を実行したときだけ更新します。直前に更新したばかりの複製先も見送ります。見送った分は、次のPushか
+`gmulti sync` で更新されます。
 
 ```sh
-gm push --force-with-lease                   # 計画と計画IDを表示するだけで、何も変更しない
-gm push --force-with-lease --confirm <ID>    # 古いコミットを保存してから置き換える
-gm history                                   # gmが行った操作
-gm restore --op <操作ID>                      # 古いコミットを新しいローカルブランチへ復元
+gmulti push --force-with-lease                   # 計画と計画IDを表示するだけで、何も変更しない
+gmulti push --force-with-lease --confirm <ID>    # 古いコミットを保存してから置き換える
+gmulti history                                   # gmultiが行った操作
+gmulti restore --op <操作ID>                      # 古いコミットを新しいローカルブランチへ復元
+gmulti primary rebuild --from <バックアップ名>     # 新しい空のプライマリへバックアップを複製
 ```
 
 ## 文書

@@ -4,23 +4,23 @@
 
 | 種類 | 保存する場所 | ログアウト |
 | --- | --- | --- |
-| GitGudなど、トークンを使うサービス | OSの資格情報ストア(gmが保存) | `gm auth logout <provider>` |
+| GitGudなど、トークンを使うサービス | OSの資格情報ストア(gmultiが保存) | `gmulti auth logout <provider>` |
 | GitHub | `gh` | `gh auth logout` |
 | ngit、Radicle、Tangled、Keybaseなど | それぞれの公式ツール | 公式ツールで行う |
-| SSH鍵、Gitのcredential helper | これまでどおり | gmは関与しない |
+| SSH鍵、Gitのcredential helper | これまでどおり | gmultiは関与しない |
 
-gmは、ほかのツールの認証情報を変更も削除もしません。
+gmultiは、ほかのツールの認証情報を変更も削除もしません。
 
 ## ログイン
 
 ```sh
-gm auth login github                      # gh の画面に進む
-gm auth login gitgud --token-stdin        # トークンを標準入力から読む
-gm auth status                            # 有効なプロバイダーの状態
+gmulti auth login github                      # gh の画面に進む
+gmulti auth login gitgud --token-stdin        # トークンを標準入力から読む
+gmulti auth status                            # 有効なプロバイダーの状態
 ```
 
 トークンはコマンドラインの引数では受け取りません。履歴やプロセス一覧に残るためです。パスワード管理ツールの出力を
-渡すか、端末で `gm auth login gitgud` を実行して入力します。保存する前にサービスへ問い合わせ、無効なトークンなら保存済みのものを
+渡すか、端末で `gmulti auth login gitgud` を実行して入力します。保存する前にサービスへ問い合わせ、無効なトークンなら保存済みのものを
 置き換えません。
 
 自動処理では、`GM_GITGUD_TOKEN` のような環境変数を使えます。変数名は [PROVIDERS.md](PROVIDERS.md) にあります。
@@ -35,14 +35,14 @@ Gitへは、対象のホストに限って応答するcredential helper経由で
 | `did:key:...`(Radicle) | `rad self --home` の下の `keys` |
 | `age1...`(バックアップの宛先) | `AGE-SECRET-KEY-...` |
 
-`gm account list` は公開IDだけを表示します。中央集権型サービスのパスワードと違い、秘密鍵をなくすと誰も再発行
+`gmulti account list` は公開IDだけを表示します。中央集権型サービスのパスワードと違い、秘密鍵をなくすと誰も再発行
 できません。
 
 ## 必ずバックアップするもの
 
 | 対象 | 方法 | なくした場合 |
 | --- | --- | --- |
-| gmのバックアップ鍵 | `gm backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
+| gmultiのバックアップ鍵 | `gmulti backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
 | rclone cryptのパスワード | `rclone config file` が示すファイルを保管 | クラウド上のBundleを読めない |
 | Nostr(ngit) | `ngit account export-keys` を自分で実行 | そのnpubでは二度と更新できない |
 | Radicle | `rad self --home` の `keys` とパスフレーズ | そのDIDのリポジトリを更新できない |
@@ -56,10 +56,43 @@ ngit、Radicle以外の行は、公式の文書かソースコードで確認し
 ください。復元できることも一度確かめてください。
 
 ```sh
-gm backup verify <バックアップID> --identity-file gm-backup-key.txt
+gmulti backup verify <バックアップID> --identity-file gm-backup-key.txt
 ```
+
+## Git設定にある平文のnsecを移す
+
+ngitは、以前のログインで `nostr.nsec` をグローバルのGit設定に平文で保存した場合があります。`gmulti doctor` は、項目が
+あることだけを知らせます。値は読み上げず、設定も変更しません。
+
+値を画面に出さずに移せます。`git config --list` や `git config nostr.nsec` は値を表示するので使わないでください。
+AIエージェントに任せず、自分の端末で行ってください。
+
+1. 項目の有無を、名前だけで確認します。
+
+   ```sh
+   git config --global --name-only --get-regexp '^nostr\.'
+   ```
+
+2. 秘密鍵の控えがなければ、先に `ngit account export-keys` で作り、オフラインで保管します。このコマンドは秘密鍵を
+   表示します。
+3. 公開鍵(`npub1...`)を確認し、それを指定してログインし直します。秘密鍵の入力は不要です。
+
+   ```sh
+   ngit account whoami --offline
+   ngit account login <npub>
+   ```
+
+4. 表示された保存先を確認します。OSの資格情報ストアが使えないと、ngitは
+   `~/.local/share/ngit/credentials.json` に保存します。その場合はキーリングを解錠し、手順3をやり直してください。
+5. 手順1をもう一度実行し、`nostr.nsec` が消えたことを確かめます。
+
+`~/.gitconfig` をdotfilesのリポジトリやバックアップに入れていた場合、鍵は漏れたと考えてください。nsecは作り直しが
+できないため、新しいIdentityへ移る必要があります。
+
+この手順は、ngit 3.3.1と使い捨ての鍵を使い、隔離した環境で確認しました。確認できたのは、`nostr.nsec` が設定から
+消えて `credentials.json` に移るところまでです。OSの資格情報ストアへの保存は試していません。
 
 ## ログアウトとIdentityの削除は別のもの
 
-`gm auth logout` は、この端末にあるgmのトークンを消すだけです。サービス側のトークンは有効なままなので、不要なら
-サービスの画面で失効させてください。gmにはIdentity(秘密鍵)を削除する機能がありません。
+`gmulti auth logout` は、この端末にあるgmultiのトークンを消すだけです。サービス側のトークンは有効なままなので、不要なら
+サービスの画面で失効させてください。gmultiにはIdentity(秘密鍵)を削除する機能がありません。

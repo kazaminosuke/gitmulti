@@ -36,12 +36,32 @@ impl App {
 
 /// The full command definition, for documentation and tests.
 pub fn command() -> clap::Command {
-    Cli::command()
+    renamed(Cli::command().name(output::program()))
+}
+
+/// Commands in help texts use the name that the user typed, like those in messages.
+fn renamed(mut c: clap::Command) -> clap::Command {
+    if let Some(t) = c.get_about().map(|t| output::named(&t.to_string())) {
+        c = c.about(t);
+    }
+    if let Some(t) = c.get_long_about().map(|t| output::named(&t.to_string())) {
+        c = c.long_about(t);
+    }
+    if let Some(t) = c.get_after_help().map(|t| output::named(&t.to_string())) {
+        c = c.after_help(t);
+    }
+    if let Some(t) = c.get_after_long_help().map(|t| output::named(&t.to_string())) {
+        c = c.after_long_help(t);
+    }
+    c.mut_args(|a| match a.get_help().map(|t| output::named(&t.to_string())) {
+        Some(t) => a.help(t),
+        None => a,
+    })
+    .mut_subcommands(renamed)
 }
 
 pub fn main() -> ExitCode {
-    let parsed = Cli::command()
-        .name(output::program())
+    let parsed = command()
         .try_get_matches()
         .and_then(|m| <Cli as clap::FromArgMatches>::from_arg_matches(&m));
     let mut cli = match parsed {

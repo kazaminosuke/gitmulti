@@ -1,6 +1,6 @@
 # 復旧ガイド
 
-gmの復元は、必ず新しいローカルブランチか新しいディレクトリに作られます。プライマリを書き換えることはありません。
+gmultiの復元は、必ず新しいローカルブランチか新しいディレクトリに作られます。プライマリを書き換えることはありません。
 
 ## どれに当てはまるか
 
@@ -15,9 +15,9 @@ gmの復元は、必ず新しいローカルブランチか新しいディレク
 ## 1. Force Pushやブランチ削除を取り消す
 
 ```sh
-gm history                                  # 操作IDを探す
-gm restore --op <操作ID>                     # 複数のRefがある操作では --ref <ブランチ> も指定
-gm log <作られたブランチ>                     # 内容を確認
+gmulti history                                  # 操作IDを探す
+gmulti restore --op <操作ID>                     # 複数のRefがある操作では --ref <ブランチ> も指定
+gmulti log <作られたブランチ>                     # 内容を確認
 ```
 
 手元に残っていない場合は、Remoteにある救済ブランチ `gm-rescue/<操作ID>/<元のブランチ>` から取り出せます。タグは
@@ -31,46 +31,51 @@ git fetch origin 'refs/heads/gm-rescue/*:refs/remotes/origin/gm-rescue/*'
 
 ## 2. 途中で止まった
 
-電源断や強制終了の後は、もう一度同じコマンドを実行してください。同期は `gm sync --retry-failed` で、失敗した送信先と
-終わらなかった送信先だけを再実行します。中断した操作は `gm history` に `interrupted` と表示されます。
+電源断や強制終了の後は、もう一度同じコマンドを実行してください。同期は `gmulti sync --retry-failed` で、失敗した送信先と
+終わらなかった送信先だけを再実行します。中断した操作は `gmulti history` に `interrupted` と表示されます。
 
 ```sh
-gm history show <操作ID>      # 何が成功し、何が失敗したか
-gm sync --status             # 記録ではなく、実際のRemote Refと比較
+gmulti history show <操作ID>      # 何が成功し、何が失敗したか
+gmulti sync --status             # 記録ではなく、実際のRemote Refと比較
 ```
 
-終了コード7(`locked`)は、別のgmが同じリポジトリを操作中という意味です。ロックはプロセスが終わると自動で外れる
+終了コード7(`locked`)は、別のgmultiが同じリポジトリを操作中という意味です。ロックはプロセスが終わると自動で外れる
 ため、ファイルを消す必要はありません。
 
 ## 3. プライマリを失った
 
-gmは、プライマリが見つからない場合や空になった場合、バックアップ先を一切変更しません。
+gmultiは、プライマリが見つからない場合や空になった場合、バックアップ先を一切変更しません。
+
+新しい空のリポジトリを作り、Remoteの向き先を変えてから、バックアップの全ブランチと全タグを複製します。
 
 ```sh
-gm backup list
-gm restore --from-remote <バックアップ名> --ref main
+gmulti backup list
+gmulti remote set-url origin <新しいURL>
+gmulti primary rebuild --from <バックアップ名> --dry-run    # 作られるRefを確認
+gmulti primary rebuild --from <バックアップ名>
+gmulti sync --status
 ```
 
-別のサービスをプライマリにする場合は、新しい空のリポジトリを作り、Remoteを変更してPushします。
+このコマンドはRefを追加するだけです。複製先に異なる内容の同名Refがあれば、何も送らずに停止します。機密検査と
+公開範囲の確認も、通常のPushと同じように行います。
 
-```sh
-gm remote add new-origin <URL>
-gm config set primary new-origin
-gm push new-origin --all
-gm push new-origin --tags
-```
+1つのブランチだけを手元に戻すなら `gmulti restore --from-remote <バックアップ名> --ref main` を使います。
 
 ## 4. 手元のCloneを失った
 
 ```sh
-gm clone <URL>                                              # Remoteが無事な場合
-gm restore --from-remote rclone-bundle://<remote>/<path> --to ./project
-gm restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファイル> --to ./project
+gmulti clone <URL>                                              # Remoteが無事な場合
+gmulti restore --from-remote <バックアップ先のURL> --to ./project                # 通常のGit Remote
+gmulti restore --from-remote rclone-bundle://<remote>/<path> --to ./project
+gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファイル> --to ./project
 ```
 
 暗号化バックアップには鍵が必要です。資格情報ストアも失った場合は、書き出しておいた鍵を `--identity-file` で
-指定します。gmがなくても、`age -d -i <鍵> <ファイル> > project.bundle` と `git clone project.bundle` で取り出せます
-(量子耐性のある鍵なので、対応する版のageが必要です。この手順は試していません)。
+指定します。gmultiがなくても、`age -d -i <鍵> <ファイル> > project.bundle` と `git clone project.bundle` で取り出せます
+(量子耐性のある鍵なので、対応する版のageが必要です。age 1.4.0で確認しました)。この方法で戻るのは、ブランチとタグ
+だけです。stashとnotesも必要なら `gmulti restore` を使ってください。古いstashは `refs/gm/stash/` に復元されます。
+
+`gmulti backup verify <ID>` は、暗号化バックアップを一時ディレクトリに実際に復元して確かめます。
 
 ## 5. 機密情報をPushした
 
@@ -79,37 +84,53 @@ gm restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファイ�
 1. バックアップ鍵を用意します。なければ手順3は中止されます。
 
    ```sh
-   gm backup key init
+   gmulti backup key init
    ```
 
-2. 履歴から値を取り除きます。`git rebase` や `git filter-repo` を使います。gmは履歴を書き換えません。
+2. 履歴から値を取り除きます。`git rebase` や `git filter-repo` を使います。gmultiは履歴を書き換えません。
 3. 書き換えたブランチを送ります。
 
    ```sh
-   gm push --purge-sensitive                  # 計画を確認
-   gm push --purge-sensitive --confirm <ID>
+   gmulti push --purge-sensitive                  # 計画を確認
+   gmulti push --purge-sensitive --confirm <ID>
    ```
 
-   gmは手元に暗号化バックアップを作ってから置き換えます。救済ブランチは作らず、バックアップ先への同期も
-   しません。取り除いたコミットを記録し、以後はそれを含むPushと同期を拒否します。
+   gmultiは手元に暗号化バックアップを作ってから置き換えます。救済ブランチは作らず、バックアップ先への同期も
+   しません。取り除いたコミットとファイルを記録し、以後はそれを含むPushと同期を拒否します。cherry-pickなどで別の
+   コミットに入ったファイルも対象です。
+
+   秘密鍵がこの端末にないと、作ったバックアップを復号して確かめられません。その場合は計画に警告が出て、計画IDも
+   変わります。完了後に `gmulti backup verify <ID> --identity-file <鍵>` を必ず実行してください。
 
 4. 結果に表示される残りの作業を行います。
 
-   - バックアップ先ごとに `gm push <名前> --purge-sensitive <ブランチ>` を実行する。
-   - rcloneの古いBundleは、次の同期が成功した後に `rclone` で削除する。
+   - バックアップ先ごとに `gmulti push <名前> --purge-sensitive <ブランチ>` を実行する。
+   - rcloneの古いBundleを消す。次の `gmulti sync` が成功した後、`rclone lsf <remote>:<path>` で名前を確かめ、古い
+     `.bundle` と同名の `.bundle.json` を `rclone deletefile` で消す。次の同期が一覧を直す。
    - 同じコミットを含む別のブランチ、タグ、`gm-rescue/` のブランチを消す。
    - サービスのサポートに、キャッシュとPull Requestに残るコミットの削除を依頼する。
 
 5. 手元の暗号化バックアップが不要になったら、自分で削除します。
 
+記録した内容は `gmulti history purged` で確認できます。機密ではないファイルまで止まる場合は、内容を確かめてから
+`gmulti history release <ID> --reason <理由>` で許可します。操作ID、コミット、ファイルのどれでも指定できます。
+
 次の場所からは、完全に消せるとは限りません。第三者のCloneとFork、Nostr・Radicle・IPFS・Freenetなどの分散型
 ネットワーク、Software Heritage、検索エンジンやアーカイブの写し。
+
+## rcloneのBundleが減る条件
+
+同期のたびに新しいBundleを追加します。`backup.keep_bundles`(標準は10)を超えたときだけ、古いBundleを消します。消すのは、
+新しいBundleにすべての内容が含まれるものだけです。Force Push前のコミットなど、ほかにない内容を持つBundleは、数を
+超えても残り、警告が出ます。
+
+`gm-manifest.json` が壊れたり消えたりしても、各Bundleの隣にある記録とBundle自体から作り直します。
 
 ## Software Heritageから戻す
 
 ```sh
-gm archive status --url <URL>                 # SWHIDを確認
-gm archive restore <swh:1:snp:...> --to ./restored --wait 600
+gmulti archive status --url <URL>                 # SWHIDを確認
+gmulti archive restore <swh:1:snp:...> --to ./restored --wait 600
 ```
 
 準備に時間がかかると `pending` を返します。後で同じコマンドを実行してください。この復元は模擬サーバーでだけ確認

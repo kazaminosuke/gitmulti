@@ -277,10 +277,10 @@ Replacing or deleting remote commits needs confirmation. gm prints a plan ID; re
 with --confirm <plan id>. The ID is valid only while the remote and local refs stay the same.
 
 Examples:
-  gm push
-  gm push -u origin main
-  gm push --force-with-lease origin topic --json
-  gm push origin --delete old-branch --confirm 1f2e3d4c5b6a7988
+  gmulti push
+  gmulti push -u origin main
+  gmulti push --force-with-lease origin topic --json
+  gmulti push origin --delete old-branch --confirm 1f2e3d4c5b6a7988
 ```
 
 ### `gmulti pull`
@@ -516,12 +516,12 @@ Options:
 gm restores into a new local branch or a new directory and never changes the primary remote.
 
 Examples:
-  gm restore --op op-20260101T000000Z-1a2b3c4d
-  gm restore --from-backup bk-... --ref main --branch rescued
-  gm restore --from-remote my-backup --ref main
-  gm restore --from-remote rclone-bundle://enc/project --to ./project
-  gm restore --from-remote https://example.com/me/project.git --to ./project
-  gm restore --staged file.txt        (git restore)
+  gmulti restore --op op-20260101T000000Z-1a2b3c4d
+  gmulti restore --from-backup bk-... --ref main --branch rescued
+  gmulti restore --from-remote my-backup --ref main
+  gmulti restore --from-remote rclone-bundle://enc/project --to ./project
+  gmulti restore --from-remote https://example.com/me/project.git --to ./project
+  gmulti restore --staged file.txt        (git restore)
 ```
 
 ### `gmulti history`
@@ -1479,8 +1479,8 @@ Options:
           Show what would happen without changing anything
 
       --after-push <BOOL>
-          Whether `gm push` also synchronises this target. Default: yes, except for networks where
-          every synchronisation publishes permanent data
+          Whether `gmulti push` also synchronises this target. Default: yes, except for networks
+          where every synchronisation publishes permanent data
 
           [possible values: true, false]
 
@@ -1831,9 +1831,9 @@ Options:
           Print help
 
 First create an empty repository and point the primary remote to it:
-  gm remote set-url origin <new URL>
-  gm primary rebuild --from <backup> --dry-run
-  gm primary rebuild --from <backup>
+  gmulti remote set-url origin <new URL>
+  gmulti primary rebuild --from <backup> --dry-run
+  gmulti primary rebuild --from <backup>
 
 The command only adds refs. It never replaces or deletes any.
 ```

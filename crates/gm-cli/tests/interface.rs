@@ -741,3 +741,19 @@ fn unverified_providers_are_not_enabled_by_default() {
         .collect();
     assert_eq!(on, ["github", "gitgud", "rclone", "generic"]);
 }
+
+#[test]
+fn help_examples_use_the_name_of_the_program() {
+    let s = Sandbox::new();
+    for (exe, name, other) in [
+        (env!("CARGO_BIN_EXE_gmulti"), "gmulti", "gm"),
+        (env!("CARGO_BIN_EXE_gm"), "gm", "gmulti"),
+    ] {
+        for args in [["restore", "--help"], ["push", "--help"]] {
+            let out = s.command(exe, &s.work()).args(args).output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains(&format!("\n  {name} {} ", args[0])), "{text}");
+            assert!(!text.contains(&format!("\n  {other} ")), "{text}");
+        }
+    }
+}

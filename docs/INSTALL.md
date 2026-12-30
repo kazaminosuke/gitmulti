@@ -5,7 +5,7 @@
 | 必要なもの | 用途 | CachyOS / Arch Linux |
 | --- | --- | --- |
 | Rust 1.100以降 | ビルド | `rustup` |
-| Git 2.31以降(確認したのは2.98.0だけ) | すべて | `pacman -S git` |
+| Git 2.36以降(確認したのは2.98.0だけ) | すべて | `pacman -S git` |
 | gitleaks 8.19以降、または betterleaks 2.0以降 | 機密検査 | `pacman -S gitleaks` |
 | Secret Service(gnome-keyring、KWalletなど) | トークンとバックアップ鍵の保存 | デスクトップ環境に付属 |
 
@@ -17,25 +17,37 @@
 | `rclone` | `rclone-bundle://` のバックアップ先 |
 | `ngit`、`rad` など | 各プロバイダー([PROVIDERS.md](PROVIDERS.md) を参照) |
 
-gitleaksがなくても動きますが、検査はgmの組み込み規則だけになります。その場合、Privateと確認できない送信先への
+gitleaksがなくても動きますが、検査はgmultiの組み込み規則だけになります。その場合、Privateと確認できない送信先への
 Pushは拒否されます。
 
 ## インストール
 
 ```sh
 cargo install --path crates/gm-cli --bin gmulti --locked
-cargo install --path crates/gm-cli --bin gm --locked     # GraphicsMagickを使わない場合だけ
 gmulti doctor
 ```
 
 実行ファイルは `~/.cargo/bin` に入ります。
 
-GraphicsMagickの `gm`(`/usr/bin/gm`)が入っている環境では、`PATH` で先に見つかったほうが動きます。両方を使うなら
-`gmulti` だけを入れてください。`gmulti doctor` は `gm` が別のプログラムを指していると警告します。
+### 短い名前 `gm`(任意)
+
+正式なコマンド名は `gmulti` です。同じプログラムを `gm` という名前でも入れられます。
+
+```sh
+cargo install --path crates/gm-cli --bin gm --locked
+```
+
+先に、`gm` がほかで使われていないことを `type -a gm` で確かめてください。
+
+- GraphicsMagickは `/usr/bin/gm` を入れます。`PATH` で先に見つかったほうが動きます。
+- シェルの別名は `PATH` より優先されます。たとえばOh My Zshのgitプラグインは `gm` を `git merge` の別名にします。
+  この状態で `gm push` と打つと、`git merge push` が動きます。
+
+`gmulti doctor` は、`gm` が別のプログラムや別名を指していると警告します。
 
 ## 更新
 
-ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いgmは自分より新しい
+ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いgmultiは自分より新しい
 形式のファイルを読まずに停止します。上書きはしません。
 
 ## ファイルの場所
@@ -56,14 +68,14 @@ GraphicsMagickの `gm`(`/usr/bin/gm`)が入っている環境では、`PATH` で
 1. 暗号化バックアップを残す場合は、先に鍵を書き出してオフラインに保管します。
 
    ```sh
-   gm backup key export --to gm-backup-key.txt --confirm-secret-export
+   gmulti backup key export --to gm-backup-key.txt --confirm-secret-export
    ```
 
-2. gmが保存したトークンを消します。サービス側でも失効させてください。
+2. gmultiが保存したトークンを消します。サービス側でも失効させてください。
 
    ```sh
-   gm auth status
-   gm auth logout gitgud
+   gmulti auth status
+   gmulti auth logout gitgud
    ```
 
 3. 実行ファイルを消します。

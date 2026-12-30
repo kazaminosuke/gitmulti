@@ -1,8 +1,8 @@
-# gmulti (gm)
+# gmulti
 
 [日本語](README_JA.md)
 
-`gm` runs the system's Git and adds what Git does not do:
+`gmulti` runs the system's Git and adds what Git does not do:
 
 - **Scans every push for secrets**, including older commits, commit messages and tags that the push would send.
 - **Saves commits before they are replaced or deleted**, on the remote and in your clone.
@@ -22,31 +22,34 @@ was checked.
 ## Install
 
 ```sh
-cargo install --path crates/gm-cli --bin gmulti --locked   # command: gmulti
-cargo install --path crates/gm-cli --bin gm --locked       # command: gm
+cargo install --path crates/gm-cli --bin gmulti --locked
 ```
 
-GraphicsMagick also installs a `gm` command. If you use it, install only `gmulti`; both are the same program.
-You also need Git 2.31 or later (tested only with 2.98.0) and [gitleaks](https://github.com/gitleaks/gitleaks) 8.19 or later. See
+`--bin gm` installs the same program under a short name. Do that only if `gm` is free: GraphicsMagick has a command
+and some shell configurations have an alias with that name. `gmulti doctor` reports both.
+You also need Git 2.36 or later (tested only with 2.98.0) and [gitleaks](https://github.com/gitleaks/gitleaks) 8.19 or later. See
 [docs/INSTALL.md](docs/INSTALL.md).
 
 ## First steps
 
 ```sh
-gm doctor                                    # what is installed, what is missing
-gm push -u origin main                       # scan, push, verify
-gm backup add mirror git@example.org:me/project.git
-gm backup add cloud rclone-bundle://my-crypt-remote/project
-gm sync --status                             # compares the real remote refs
+gmulti doctor                                    # what is installed, what is missing
+gmulti push -u origin main                       # scan, push, verify
+gmulti backup add mirror git@example.org:me/project.git
+gmulti backup add cloud rclone-bundle://my-crypt-remote/project
+gmulti sync --status                             # compares the real remote refs
 ```
 
-After that, `gm push` also updates the backup targets.
+After that, `gmulti push` also updates the backup targets. Targets on networks that publish permanent data are the
+exception: they are updated only by `gmulti sync`. A push also skips a target that was updated a short time ago; the
+next push or `gmulti sync` brings it up to date.
 
 ```sh
-gm push --force-with-lease                   # prints the plan and a plan ID, changes nothing
-gm push --force-with-lease --confirm <ID>    # saves the old commits, then replaces them
-gm history                                   # what gm did
-gm restore --op <OPERATION>                  # the old commits, in a new local branch
+gmulti push --force-with-lease                   # prints the plan and a plan ID, changes nothing
+gmulti push --force-with-lease --confirm <ID>    # saves the old commits, then replaces them
+gmulti history                                   # what gmulti did
+gmulti restore --op <OPERATION>                  # the old commits, in a new local branch
+gmulti primary rebuild --from <BACKUP>           # copies a backup to a new, empty primary repository
 ```
 
 ## Documents

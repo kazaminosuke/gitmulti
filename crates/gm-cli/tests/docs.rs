@@ -58,6 +58,7 @@ fn mark(s: Support) -> &'static str {
 fn provider_tables_are_current() {
     let registry = gm_providers::registry();
     let all: Vec<_> = registry.0.iter().map(|p| p.descriptor()).collect();
+    let pacing: Vec<_> = registry.0.iter().map(|p| p.pacing()).collect();
     let mut o = format!("# Providers and capabilities\n\n{HEAD}");
     o.push_str("How far each provider was checked:\n\n| Level | Meaning |\n| --- | --- |\n");
     let level = |e: Evidence| match e {
@@ -130,7 +131,7 @@ fn provider_tables_are_current() {
         }
     }
     o.push_str("\n## Details\n");
-    for d in &all {
+    for (d, pace) in all.iter().zip(pacing) {
         let _ = write!(o, "\n### {} (`{}`)\n\n", d.name, d.id);
         if !d.hosts.is_empty() {
             let _ = writeln!(o, "- Hosts: {}", d.hosts.join(", "));
@@ -165,6 +166,11 @@ fn provider_tables_are_current() {
         if !l.note.is_empty() {
             let _ = writeln!(o, "- Limits: {}", l.note);
         }
+        let _ = match (pace.after_push, pace.min_interval_secs) {
+            (false, _) => writeln!(o, "- Synchronised only by `gmulti sync`, not after each push"),
+            (true, 0) => writeln!(o, "- Synchronised after each push"),
+            (true, s) => writeln!(o, "- Synchronised after a push, at most once in {s} seconds"),
+        };
         for n in d.notes {
             let _ = writeln!(o, "- {n}");
         }
@@ -186,5 +192,64 @@ fn provider_tables_are_current() {
     for n in gm_providers::NOT_INCLUDED {
         let _ = writeln!(o, "| {} | {} |", n.name, n.reason);
     }
-    check("PROVIDERS.md", &o);
+    check("PROVIDERS.md", &o.replace("`gm ", "`gmulti "));
+}
+
+/// The commands in a document: code blocks line by line, and text between backticks.
+fn commands(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut block = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            block = !block;
+        } else if block && line.trim_start().starts_with("gmulti ") {
+            out.push(line.split(" # ").next().unwrap().trim().to_owned());
+        }
+        for code in line.split('`').skip(1).step_by(2) {
+            if code.starts_with("gmulti ") {
+                out.push(code.to_owned());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn documented_commands_exist() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut top = gm_cli::command();
+    top.build();
+    let mut seen = 0;
+    for file in [
+        "README.md",
+        "README_JA.md",
+        "docs/AGENT_TEMPLATE.md",
+        "docs/AUTH.md",
+        "docs/INSTALL.md",
+        "docs/PLAN.md",
+        "docs/PROVIDERS.md",
+        "docs/RECOVERY.md",
+        "docs/SECURITY.md",
+    ] {
+        for line in commands(&std::fs::read_to_string(root.join(file)).unwrap()) {
+            let mut command = &top;
+            let mut words = line.split_whitespace().skip(1).peekable();
+            while let Some(sub) = words.peek().and_then(|w| command.find_subcommand(w)) {
+                command = sub;
+                words.next();
+            }
+            assert!(
+                command.get_name() != "gmulti" || line.starts_with("gmulti <"),
+                "{file}: {line}"
+            );
+            // These hand unknown options to Git.
+            let open = command.get_arguments().any(|a| a.is_allow_hyphen_values_set());
+            for flag in words.filter_map(|w| w.strip_prefix("--")).filter(|f| !f.is_empty()) {
+                let known = command.get_arguments().any(|a| a.get_long() == Some(flag)) || flag == "help";
+                assert!(known || open, "{file}: {line}: --{flag}");
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen > 50, "{seen}");
 }

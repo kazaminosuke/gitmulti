@@ -44,7 +44,7 @@ pub fn program() -> &'static str {
 }
 
 /// Commands in messages must work when they are copied.
-fn named(text: &str) -> String {
+pub fn named(text: &str) -> String {
     if program() == "gm" {
         return text.to_owned();
     }
