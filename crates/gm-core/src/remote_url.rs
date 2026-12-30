@@ -1,0 +1,243 @@
+//! Validation of remote URLs. Everything that reaches `git` as a URL passes through here.
+
+use crate::error::{ErrorCode, GmError, Result};
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUrl {
+    raw: String,
+    pub scheme: String,
+    pub host: Option<String>,
+    /// Path without the leading slash and without `.git`.
+    pub path: String,
+}
+
+/// Transports that Git itself implements.
+const NATIVE: &[&str] = &["https", "ssh", "file", "git+ssh", "ssh+git"];
+/// Remote helper schemes that belong to a provider in the registry.
+pub const HELPERS: &[&str] = &[
+    "nostr",
+    "grasp",
+    "rad",
+    "gitlawb",
+    "twigpine",
+    "freenet",
+    "htree",
+    "gosh",
+    "keybase",
+    "rclone",
+    "ipfs",
+    "rns",
+    "rclone-bundle",
+];
+
+impl RemoteUrl {
+    /// `extra_schemes` are helper schemes that the user allowed in the global configuration.
+    pub fn parse(raw: &str, extra_schemes: &[String]) -> Result<Self> {
+        let bad = |message: &str| GmError::new(ErrorCode::InvalidUrl, message).target(raw);
+        if raw.is_empty() || raw.starts_with('-') {
+            return Err(bad("a remote URL cannot be empty or start with '-'"));
+        }
+        if raw.chars().any(|c| c.is_control()) || raw != raw.trim() {
+            return Err(bad("a remote URL cannot contain control characters or outer spaces"));
+        }
+
+        // `transport::address` selects a remote helper. `ext::` would run a command.
+        if let Some((scheme, rest)) = raw.split_once("::")
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !scheme.is_empty()
+        {
+            let scheme = scheme.to_ascii_lowercase();
+            Self::check_scheme(&scheme, extra_schemes, raw)?;
+            return Ok(Self {
+                raw: raw.into(),
+                scheme,
+                host: None,
+                path: rest.trim_start_matches('/').into(),
+            });
+        }
+
+        // rad:z... has no slashes
+        if let Some(id) = raw.strip_prefix("rad:")
+            && !id.starts_with('/')
+        {
+            return Ok(Self {
+                raw: raw.into(),
+                scheme: "rad".into(),
+                host: None,
+                path: id.into(),
+            });
+        }
+
+        if let Some((scheme, rest)) = raw.split_once("://") {
+            let scheme = scheme.to_ascii_lowercase();
+            Self::check_scheme(&scheme, extra_schemes, raw)?;
+            let (authority, path) = match rest.find('/') {
+                Some(i) if scheme != "file" => (&rest[..i], &rest[i..]),
+                _ if scheme == "file" => ("", rest),
+                _ => (rest, ""),
+            };
+            let host = if NATIVE.contains(&scheme.as_str()) && scheme != "file" {
+                let (user, host) = match authority.rsplit_once('@') {
+                    Some((u, h)) => (Some(u), h),
+                    None => (None, authority),
+                };
+                if user.is_some_and(|u| u.contains(':') || (scheme == "https" && !u.is_empty())) {
+                    return Err(bad("the URL contains credentials")
+                        .hint("remove them from the URL and use `gm auth login <provider>`; if the URL was shared or committed, revoke that credential"));
+                }
+                if user.is_some_and(|u| u.starts_with('-')) || host.starts_with('-') || host.is_empty() {
+                    return Err(bad("the URL has an invalid host or user name"));
+                }
+                Some(host.to_ascii_lowercase())
+            } else if authority.is_empty() {
+                None
+            } else {
+                Some(authority.to_owned())
+            };
+            return Ok(Self {
+                raw: raw.into(),
+                scheme,
+                host,
+                path: clean_path(path),
+            });
+        }
+
+        // scp-like: [user@]host:path. A drive letter is a local path on Windows.
+        if let Some((authority, path)) = raw.split_once(':')
+            && !authority.contains('/')
+            && !(cfg!(windows) && authority.len() == 1)
+        {
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            if host.is_empty() || host.starts_with('-') || authority.starts_with('-') || path.starts_with('-') {
+                return Err(bad("the URL has an invalid host or path"));
+            }
+            return Ok(Self {
+                raw: raw.into(),
+                scheme: "ssh".into(),
+                host: Some(host.to_ascii_lowercase()),
+                path: clean_path(path),
+            });
+        }
+
+        if Path::new(raw).is_absolute() || raw.starts_with("./") || raw.starts_with("../") || raw == "." || raw == ".."
+        {
+            return Ok(Self {
+                raw: raw.into(),
+                scheme: "file".into(),
+                host: None,
+                path: raw.into(),
+            });
+        }
+        Err(bad("not a recognised remote URL")
+            .hint("use https://, ssh://, host:path, an absolute path, or a supported remote-helper URL"))
+    }
+
+    fn check_scheme(scheme: &str, extra: &[String], raw: &str) -> Result<()> {
+        if NATIVE.contains(&scheme) || HELPERS.contains(&scheme) {
+            return Ok(());
+        }
+        // Never configurable: these run commands or send data without encryption.
+        let hint = match scheme {
+            "ext" | "fd" => "this transport can run arbitrary commands and is always refused".to_owned(),
+            "http" | "git" => "this transport is not encrypted; use https:// or ssh://".to_owned(),
+            _ if extra.iter().any(|e| e == scheme) => return Ok(()),
+            _ => format!(
+                "if you trust the installed git-remote-{scheme} helper, allow it with `gm config set --global security.allowed_schemes {scheme}`"
+            ),
+        };
+        Err(
+            GmError::new(ErrorCode::InvalidUrl, format!("transport `{scheme}` is not allowed"))
+                .target(raw)
+                .hint(hint),
+        )
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+    pub fn display(&self) -> String {
+        crate::redact::redact(&self.raw)
+    }
+    /// True when Git handles the transport itself, so `push --dry-run` is available.
+    pub fn is_native(&self) -> bool {
+        NATIVE.contains(&self.scheme.as_str())
+    }
+    pub fn is_local(&self) -> bool {
+        self.scheme == "file"
+    }
+    /// The last two path components, which most hosts use as `owner/name`.
+    pub fn slug(&self) -> &str {
+        &self.path
+    }
+}
+
+fn clean_path(p: &str) -> String {
+    let p = p.split(['?', '#']).next().unwrap_or("").trim_matches('/');
+    p.strip_suffix(".git").unwrap_or(p).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<RemoteUrl> {
+        RemoteUrl::parse(s, &[])
+    }
+
+    #[test]
+    fn accepts_common_forms() {
+        for (raw, scheme, host, path) in [
+            ("https://github.com/a/b.git", "https", Some("github.com"), "a/b"),
+            ("git@GitHub.com:a/b.git", "ssh", Some("github.com"), "a/b"),
+            ("ssh://git@host:22/a/b", "ssh", Some("host:22"), "a/b"),
+            ("/srv/x.git", "file", None, "/srv/x.git"),
+            ("rad:z3gqc", "rad", None, "z3gqc"),
+            ("freenet::abc/name", "freenet", None, "abc/name"),
+            ("nostr://npub1x/relay/id", "nostr", Some("npub1x"), "relay/id"),
+        ] {
+            let u = parse(raw).unwrap();
+            assert_eq!(
+                (u.scheme.as_str(), u.host.as_deref(), u.path.as_str()),
+                (scheme, host, path),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_command_execution_and_option_injection() {
+        for bad in [
+            "ext::sh -c 'touch x'",
+            "EXT::sh",
+            "fd::3",
+            "--upload-pack=touch x",
+            "-oProxyCommand=x",
+            "ssh://-oProxyCommand=x/y",
+            "-oProxyCommand=x:y",
+            "ssh://-o@host/x",
+            "http://example.com/a",
+            "git://example.com/a",
+            "https://user:pw@example.com/a",
+            "https://token@example.com/a",
+            "gcrypt::x",
+            "https://a/b\n",
+            "",
+        ] {
+            assert_eq!(parse(bad).unwrap_err().code, ErrorCode::InvalidUrl, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn extra_schemes_are_opt_in_but_never_ext() {
+        let extra = vec!["gcrypt".to_owned(), "ext".to_owned()];
+        RemoteUrl::parse("gcrypt::x", &extra).unwrap();
+        assert!(RemoteUrl::parse("ext::sh", &extra).is_err());
+    }
+
+    #[test]
+    fn errors_do_not_repeat_credentials() {
+        let e = parse("https://bob:hunter2secret@example.com/a").unwrap_err();
+        assert!(!serde_json::to_string(&e).unwrap().contains("hunter2secret"));
+    }
+}

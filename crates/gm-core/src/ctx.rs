@@ -1,0 +1,70 @@
+//! Everything an operation needs besides its arguments.
+
+use crate::config::{self, GlobalConfig};
+use crate::error::Result;
+use crate::paths::Paths;
+use crate::provider::Descriptor;
+use crate::secretstore::{Secret, SecretStore, token_key};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub paths: Paths,
+    pub config: GlobalConfig,
+    pub secrets: Arc<dyn SecretStore>,
+    /// The gm executable, which Git calls as a credential helper.
+    pub helper_exe: Option<PathBuf>,
+    pub non_interactive: bool,
+    /// `(host, provider id)` pairs whose Git credentials come from GM.
+    pub token_hosts: Vec<(String, String)>,
+}
+
+impl Ctx {
+    pub fn new(paths: Paths, secrets: Arc<dyn SecretStore>) -> Result<Self> {
+        let config = config::load(&paths.global_config())?;
+        Ok(Self {
+            paths,
+            config,
+            secrets,
+            helper_exe: None,
+            non_interactive: true,
+            token_hosts: vec![],
+        })
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.config.network.timeout_secs)
+    }
+
+    pub fn account(&self, provider: &str) -> String {
+        self.config
+            .providers
+            .get(provider)
+            .and_then(|p| p.account.clone())
+            .unwrap_or_else(|| "default".into())
+    }
+
+    pub fn endpoint(&self, provider: &str, default: &str) -> String {
+        self.config
+            .providers
+            .get(provider)
+            .and_then(|p| p.endpoint.clone())
+            .unwrap_or_else(|| default.to_owned())
+    }
+
+    /// The token GM holds for a provider, and where it came from.
+    pub fn token(&self, d: &Descriptor) -> Result<Option<(Secret, &'static str)>> {
+        let Some(auth) = d.token else { return Ok(None) };
+        if let Ok(v) = std::env::var(auth.env)
+            && !v.trim().is_empty()
+        {
+            return Ok(Some((Secret::new(v), "environment")));
+        }
+        Ok(self
+            .secrets
+            .get(&token_key(d.id, &self.account(d.id)))?
+            .map(|s| (s, "gm")))
+    }
+}
