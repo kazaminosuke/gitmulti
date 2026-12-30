@@ -20,8 +20,6 @@ pub fn register_secret(value: &str) {
 
 static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     [
-        // user:password@ or token@ in URLs
-        (r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@'\x22]+@", "${1}[REDACTED]@"),
         // Hashtree share key in a URL fragment
         (r"#k=[0-9A-Za-z]+", "#k=[REDACTED]"),
         (r"(?i)(authorization:\s*(?:bearer|basic|token)\s+)\S+", "${1}[REDACTED]"),
@@ -34,7 +32,8 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"\b(?:forge_pat|dgp|dga|gmp|gms)_[0-9A-Za-z_-]{12,}", MASK),
         (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", MASK),
         (r"\bxox[abeoprs]-[0-9A-Za-z-]{10,}", MASK),
-        (r"\bsk-[0-9A-Za-z_-]{20,}", MASK),
+        // A long unbroken run, so that a branch such as `sk-some-long-feature` keeps its name.
+        (r"\bsk-(?:[0-9A-Za-z_]+-){0,6}[0-9A-Za-z_]{20,}[0-9A-Za-z_-]*", MASK),
         (
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
             MASK,
@@ -45,8 +44,28 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// `user:password@` or `token@` in URLs.
+static URL_USER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*)://([^/\s@'\x22]+)@").expect("static pattern"));
+
+/// In these URLs the part before `@` is a login name, which is not a secret.
+fn is_login_name(scheme: &str, user: &str) -> bool {
+    !user.contains(':')
+        && ["ssh", "git+ssh", "ssh+git", "sftp", "nostr"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
 pub fn redact(text: &str) -> String {
-    let mut out = text.to_owned();
+    let mut out = URL_USER
+        .replace_all(text, |c: &regex::Captures| {
+            if is_login_name(&c[1], &c[2]) {
+                c[0].to_owned()
+            } else {
+                format!("{}://{MASK}@", &c[1])
+            }
+        })
+        .into_owned();
     if let Ok(known) = KNOWN.read() {
         for secret in known.iter() {
             if out.contains(secret.as_str()) {
@@ -89,7 +108,15 @@ mod tests {
     fn keeps_public_identifiers_and_scp_urls() {
         let npub = format!("npub1{}", "q".repeat(58));
         assert_eq!(redact(&npub), npub);
-        assert_eq!(redact("git@github.com:a/b.git"), "git@github.com:a/b.git");
+        for public in [
+            "git@github.com:a/b.git",
+            "ssh://git@github.com/a/b.git",
+            "refs/heads/sk-rewrite-the-whole-parser",
+        ] {
+            assert_eq!(redact(public), public);
+        }
+        assert!(!redact("ssh://git:hunter2@example.com/a").contains("hunter2"));
+        assert!(!redact("https://hunter2@example.com/a").contains("hunter2"));
     }
 
     #[test]

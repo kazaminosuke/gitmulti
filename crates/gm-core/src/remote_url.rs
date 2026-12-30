@@ -45,8 +45,11 @@ impl RemoteUrl {
 
         // `transport::address` selects a remote helper. `ext::` would run a command.
         if let Some((scheme, rest)) = raw.split_once("::")
-            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !scheme.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphanumeric())
+            // The same characters as in Git's own check, or gm would call a helper an SSH host.
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
         {
             let scheme = scheme.to_ascii_lowercase();
             Self::check_scheme(&scheme, extra_schemes, raw)?;
