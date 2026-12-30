@@ -412,16 +412,16 @@ fn plan_id(url: &str, mode: &str, changes: &[RefChange]) -> String {
 
 fn exposure(
     primary: Visibility,
-    target: Visibility,
+    target: policy::Seen,
     allowed: bool,
     name: &str,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
-    if primary == Visibility::Unknown && target == Visibility::Unknown {
+    if primary == Visibility::Unknown && target.visibility == Visibility::Unknown {
         warnings.push(format!("gm does not know whether {name} is private; set it with `gm config set primary_visibility` or `gm backup add --visibility`"));
         return Ok(());
     }
-    policy::check_exposure(primary, target, allowed, name)
+    policy::check_exposure(primary, target, allowed, name).map(drop)
 }
 
 pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -> Result<PushOutcome> {
@@ -464,12 +464,13 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         );
     }
 
-    let visibility = policy::visibility(ctx, dest.provider.as_ref(), &dest.url, declared, &mut warnings).await;
+    let seen = policy::visibility(ctx, dest.provider.as_ref(), &dest.url, declared, &mut warnings).await;
+    let visibility = seen.visibility;
     if !is_primary && changes.iter().any(|c| c.new.is_some()) {
         let config = repo.config()?;
         if repo.remote_url(&config.primary).await.is_ok() {
             let primary = policy::primary_visibility(ctx, registry, repo, &config, &mut warnings).await?;
-            exposure(primary, visibility, r.allow_public, &dest.name, &mut warnings)?;
+            exposure(primary, seen, r.allow_public, &dest.name, &mut warnings)?;
         }
     }
 

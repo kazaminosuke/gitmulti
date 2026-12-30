@@ -161,7 +161,7 @@ pub async fn apply(
 ) -> Result<Applied> {
     let mut applied = Applied::default();
     let known = repo.git.existing(remote.values()).await?;
-    let plan = plan_parts(repo, dest, changes, &known, &mut applied.warnings).await?;
+    let plan = plan_parts(ctx, repo, dest, changes, &known, &mut applied.warnings).await?;
 
     if !options.no_rescue {
         rescue(ctx, repo, dest, changes, options, journal).await?;
@@ -413,13 +413,14 @@ async fn pack_size(repo: &Repo, include: &[String], exclude: &[String], stop: u6
 /// Splits the changes so that each push stays under the provider's limit. Commits are never
 /// rewritten: a part ends at an existing commit of the branch.
 async fn plan_parts(
+    ctx: &Ctx,
     repo: &Repo,
     dest: &Dest,
     changes: &[RefChange],
     known: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Vec<RefChange>>> {
-    let limits = dest.provider.descriptor().limits;
+    let limits = ctx.limits(dest.provider.descriptor());
     let new: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
     let too_big = |message: String| {
         GmError::new(ErrorCode::LimitExceeded, message)

@@ -168,6 +168,33 @@ pub fn load_allowed(repo: &Repo) -> Result<BTreeMap<String, Allowed>> {
     Ok(fsutil::read_json(&allow_path(repo))?.unwrap_or_default())
 }
 
+/// Adds or removes an accepted finding. Every change is appended to an audit log.
+pub fn set_allowed(repo: &Repo, fingerprint: &str, entry: Option<Allowed>) -> Result<bool> {
+    let path = allow_path(repo);
+    let _lock = fsutil::Lock::acquire(&path.with_extension("lock"), "the accepted findings")?;
+    let mut all = load_allowed(repo)?;
+    let line = serde_json::json!({
+        "at": crate::journal::now(),
+        "action": if entry.is_some() { "allow" } else { "disallow" },
+        "fingerprint": fingerprint,
+        "entry": entry,
+    });
+    let existed = match entry {
+        Some(e) => all.insert(fingerprint.into(), e).is_some(),
+        None => all.remove(fingerprint).is_some(),
+    };
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path.with_file_name("allowed-findings.log"))?;
+    std::io::Write::write_all(
+        &mut log,
+        format!("{}\n", crate::redact::redact(&line.to_string())).as_bytes(),
+    )?;
+    fsutil::write_json(&path, &all)?;
+    Ok(existed)
+}
+
 #[derive(Debug, Clone)]
 enum Engine {
     Gitleaks(PathBuf, String),

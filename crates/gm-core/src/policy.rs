@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
+/// What is known about who can read a repository.
+pub struct Seen {
+    pub visibility: Visibility,
+    /// Why the service could not be asked. The declared value is used in that case.
+    pub lookup_error: Option<GmError>,
+}
+
 /// Visibility from the service when it can tell, otherwise the declared value.
 pub async fn visibility(
     ctx: &Ctx,
@@ -18,16 +25,20 @@ pub async fn visibility(
     url: &RemoteUrl,
     declared: Visibility,
     warnings: &mut Vec<String>,
-) -> Visibility {
+) -> Seen {
+    let known = |visibility| Seen {
+        visibility,
+        lookup_error: None,
+    };
     if url.is_local() {
-        return if declared == Visibility::Unknown {
+        return known(if declared == Visibility::Unknown {
             Visibility::Private
         } else {
             declared
-        };
+        });
     }
     match provider.visibility(ctx, url).await {
-        Ok(Visibility::Unknown) => declared,
+        Ok(Visibility::Unknown) => known(declared),
         Ok(v) => {
             if declared == Visibility::Private && v.exposes() {
                 warnings.push(format!(
@@ -36,7 +47,7 @@ pub async fn visibility(
                     v.as_str()
                 ));
             }
-            v
+            known(v)
         }
         Err(e) => {
             warnings.push(format!(
@@ -45,7 +56,10 @@ pub async fn visibility(
                 e.code.as_str(),
                 declared.as_str()
             ));
-            declared
+            Seen {
+                visibility: declared,
+                lookup_error: Some(e),
+            }
         }
     }
 }
@@ -62,21 +76,26 @@ pub async fn primary_visibility(
     };
     let url = RemoteUrl::parse(&raw, &ctx.config.security.allowed_schemes)?;
     let provider = registry.for_url(&url)?;
-    Ok(visibility(ctx, provider.as_ref(), &url, config.primary_visibility, warnings).await)
+    Ok(
+        visibility(ctx, provider.as_ref(), &url, config.primary_visibility, warnings)
+            .await
+            .visibility,
+    )
 }
 
 /// Refuses to copy a repository that is not known to be public to a target that is not private.
-pub fn check_exposure(primary: Visibility, target: Visibility, allowed: bool, name: &str) -> Result<()> {
-    if !target.exposes() || primary == Visibility::Public || allowed {
-        return Ok(());
+pub fn check_exposure(primary: Visibility, target: Seen, allowed: bool, name: &str) -> Result<Visibility> {
+    let seen = target.visibility;
+    if !seen.exposes() || primary == Visibility::Public || allowed {
+        return Ok(seen);
+    }
+    // The real problem is that the service could not be asked.
+    if let Some(e) = target.lookup_error {
+        return Err(e.target(name));
     }
     Err(GmError::new(
         ErrorCode::VisibilityPolicy,
-        format!(
-            "the primary repository is {}, but {name} is {}; nothing was sent",
-            primary.as_str(),
-            target.as_str()
-        ),
+        format!("the primary repository is {}, but {name} is {}; nothing was sent", primary.as_str(), seen.as_str()),
     )
     .target(name)
     .hint("make the target private, declare visibility with `gm config set primary_visibility public`, or accept publication with --allow-public"))

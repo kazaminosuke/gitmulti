@@ -156,11 +156,7 @@ pub async fn create(ctx: &Ctx, repo: &Repo, extra: &Refs, reason: &str, sensitiv
         .iter()
         .map(|r| parse_recipient(r))
         .collect::<Result<Vec<_>>>()?;
-    let id = format!(
-        "bk-{}-{}",
-        jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
-        random_hex(4)?
-    );
+    let id = format!("bk-{}-{}", crate::journal::stamp(), random_hex(4)?);
     let refs = repo.git.local_refs("refs/").await?;
     let mut temporary = vec![];
     for (i, oid) in extra.values().enumerate() {

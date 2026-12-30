@@ -3,7 +3,7 @@
 use crate::config::{self, GlobalConfig};
 use crate::error::Result;
 use crate::paths::Paths;
-use crate::provider::Descriptor;
+use crate::provider::{Descriptor, Limits};
 use crate::secretstore::{Secret, SecretStore, token_key};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,6 +52,17 @@ impl Ctx {
             .get(provider)
             .and_then(|p| p.endpoint.clone())
             .unwrap_or_else(|| default.to_owned())
+    }
+
+    /// Limits of a provider, with the user's own values first.
+    pub fn limits(&self, d: &Descriptor) -> Limits {
+        let own = self.config.providers.get(d.id);
+        Limits {
+            max_push_bytes: own.and_then(|p| p.max_push_bytes).or(d.limits.max_push_bytes),
+            max_object_bytes: own.and_then(|p| p.max_object_bytes).or(d.limits.max_object_bytes),
+            max_repo_bytes: own.and_then(|p| p.max_repo_bytes).or(d.limits.max_repo_bytes),
+            note: d.limits.note,
+        }
     }
 
     /// The token GM holds for a provider, and where it came from.

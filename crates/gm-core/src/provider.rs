@@ -100,6 +100,8 @@ pub struct TokenAuth {
     pub env: &'static str,
     /// Host that receives the token over Git's HTTPS transport.
     pub git_host: &'static str,
+    /// User name for Git. `None` means the configured account name.
+    pub git_user: Option<&'static str>,
     /// Where the user creates the token, and which scopes it needs.
     pub help: &'static str,
 }

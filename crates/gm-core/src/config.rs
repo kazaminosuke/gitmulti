@@ -170,6 +170,13 @@ pub struct ProviderConfig {
     /// Account name used for credentials that GM stores. Not a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Limits of your server or plan, when they differ from what gm knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_push_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_object_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_repo_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -311,6 +318,11 @@ pub fn load<T: Versioned>(path: &Path) -> Result<T> {
 }
 
 pub fn save<T: Versioned>(path: &Path, config: &T) -> Result<()> {
+    write_atomic(path, to_text(config)?.as_bytes())
+}
+
+/// Serialises a valid configuration and refuses to include anything that looks like a credential.
+pub fn to_text<T: Versioned>(config: &T) -> Result<String> {
     config.validate()?;
     let text = toml::to_string_pretty(config)
         .map_err(|e| GmError::new(ErrorCode::Internal, "cannot serialise configuration").cause(e))?;
@@ -321,7 +333,7 @@ pub fn save<T: Versioned>(path: &Path, config: &T) -> Result<()> {
         )
         .hint("store credentials with `gm auth login <provider>`"));
     }
-    write_atomic(path, text.as_bytes())
+    Ok(text)
 }
 
 /// Reads, changes and writes a file while holding its lock.
@@ -373,11 +385,13 @@ pub fn set_key<T: Versioned>(config: &T, key: &str, raw: Option<&[String]>) -> R
             let new = match current {
                 Some(serde_json::Value::Array(_)) => serde_json::json!(values),
                 Some(serde_json::Value::Bool(_)) => serde_json::json!(parse_bool(one()?)?),
-                Some(serde_json::Value::Number(_)) => serde_json::json!(
-                    one()?
-                        .parse::<u64>()
-                        .map_err(|_| GmError::new(ErrorCode::Usage, format!("{key} needs a number")))?
-                ),
+                _ if last.starts_with("max_") || matches!(current, Some(serde_json::Value::Number(_))) => {
+                    serde_json::json!(
+                        one()?
+                            .parse::<u64>()
+                            .map_err(|_| GmError::new(ErrorCode::Usage, format!("{key} needs a number")))?
+                    )
+                }
                 _ if *last == "enabled" => serde_json::json!(parse_bool(one()?)?),
                 _ => serde_json::json!(one()?),
             };

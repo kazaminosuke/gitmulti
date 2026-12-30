@@ -82,9 +82,18 @@ pub fn create_private(path: &Path) -> Result<File> {
         options.mode(0o600);
     }
     options.open(path).map_err(|e| {
-        GmError::new(ErrorCode::Internal, format!("cannot create {}", path.display()))
-            .cause(e)
-            .hint("GM never overwrites this kind of file; choose another path")
+        let exists = e.kind() == std::io::ErrorKind::AlreadyExists;
+        let code = if exists {
+            ErrorCode::Rejected
+        } else {
+            ErrorCode::Internal
+        };
+        let error = GmError::new(code, format!("cannot create {}", path.display())).cause(e);
+        if exists {
+            error.hint("gm never overwrites this kind of file; choose another path")
+        } else {
+            error
+        }
     })
 }
 

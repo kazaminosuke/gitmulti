@@ -66,10 +66,14 @@ pub struct Operation {
 }
 
 pub fn now() -> String {
-    jiff::Timestamp::now()
-        .round(jiff::Unit::Second)
-        .unwrap_or_else(|_| jiff::Timestamp::now())
-        .to_string()
+    // Cut, not rounded, so that the time is never in the future.
+    let t = jiff::Timestamp::now();
+    jiff::Timestamp::from_second(t.as_second()).unwrap_or(t).to_string()
+}
+
+/// Time part of generated names. Sorts by time.
+pub fn stamp() -> String {
+    jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%3fZ").to_string()
 }
 
 pub struct Journal {
@@ -84,7 +88,7 @@ fn dir(ctx: &Ctx, repo: &Repo) -> PathBuf {
 impl Journal {
     /// The caller must hold the repository lock.
     pub fn begin(ctx: &Ctx, repo: &Repo, kind: &str, target: &str, url: &str, changes: Vec<RefChange>) -> Result<Self> {
-        let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
+        let stamp = stamp();
         let journal = Self {
             dir: dir(ctx, repo),
             op: Operation {

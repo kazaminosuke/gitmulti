@@ -28,6 +28,7 @@ pub const HELPERS: &[&str] = &[
     "rclone",
     "ipfs",
     "rns",
+    "gitopia",
     "rclone-bundle",
 ];
 

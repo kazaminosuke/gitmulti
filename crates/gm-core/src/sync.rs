@@ -317,7 +317,7 @@ impl Job {
         let d = provider.descriptor();
         require_enabled(ctx, d)?;
         d.require(Capability::Push)?;
-        let visibility = policy::visibility(
+        let seen = policy::visibility(
             ctx,
             provider.as_ref(),
             &url,
@@ -325,9 +325,9 @@ impl Job {
             &mut report.warnings,
         )
         .await;
-        policy::check_exposure(
+        let visibility = policy::check_exposure(
             self.primary_visibility,
-            visibility,
+            seen,
             self.target.allow_public,
             &self.target.name,
         )?;

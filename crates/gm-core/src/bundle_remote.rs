@@ -154,11 +154,7 @@ impl Remote {
         let work = tempfile::Builder::new()
             .prefix("bundle-")
             .tempdir_in(&ctx.paths.cache)?;
-        let file = format!(
-            "gm-{}-{}.bundle",
-            jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
-            random_hex(4)?
-        );
+        let file = format!("gm-{}-{}.bundle", crate::journal::stamp(), random_hex(4)?);
         let local = work.path().join(&file);
         make_bundle(repo, refs, work.path(), &local).await?;
         let (size, sha256) = crate::backup::sha256_file(&local)?;

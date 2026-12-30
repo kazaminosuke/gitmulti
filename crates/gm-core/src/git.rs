@@ -400,7 +400,7 @@ pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
             ErrorCode::AuthFailed,
             Some("verify the server's SSH host key and add it to known_hosts yourself"),
         )
-    } else if has(&["unable to find remote helper"]) {
+    } else if has(&["unable to find remote helper", "'remote-"]) {
         (
             ErrorCode::DependencyMissing,
             Some("the remote helper for this URL is not installed; see `gm doctor`"),
@@ -498,6 +498,10 @@ mod tests {
             ),
             (
                 "fatal: unable to find remote helper for 'htree'",
+                ErrorCode::DependencyMissing,
+            ),
+            (
+                "git: 'remote-nostr' is not a git command. See 'git --help'.",
                 ErrorCode::DependencyMissing,
             ),
             ("remote: Repository not found.", ErrorCode::NotFound),
