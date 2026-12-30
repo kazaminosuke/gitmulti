@@ -5,6 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "gm_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gm"
+path = "src/bin/gm.rs"
+
+[[bin]]
+name = "gmulti"
+path = "src/bin/gmulti.rs"
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 gm-core = { version = "0.1.0", path = "../gm-core" }
@@ -21,4 +33,5 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 workspace = true
 
 [dev-dependencies]
+age = "0.13.0"
 tempfile = "3.27.0"
