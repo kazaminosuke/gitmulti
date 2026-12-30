@@ -1,0 +1,86 @@
+# インストール・更新・アンインストール
+
+## 必要なもの
+
+| 必要なもの | 用途 | CachyOS / Arch Linux |
+| --- | --- | --- |
+| Rust 1.100以降 | ビルド | `rustup` |
+| Git 2.31以降(確認したのは2.98.0だけ) | すべて | `pacman -S git` |
+| gitleaks 8.19以降、または betterleaks 2.0以降 | 機密検査 | `pacman -S gitleaks` |
+| Secret Service(gnome-keyring、KWalletなど) | トークンとバックアップ鍵の保存 | デスクトップ環境に付属 |
+
+次のものは、使う機能に応じて入れてください。
+
+| ツール | 必要になる場面 |
+| --- | --- |
+| `gh` | GitHubでのリポジトリ作成・一覧・Public/Private判定 |
+| `rclone` | `rclone-bundle://` のバックアップ先 |
+| `ngit`、`rad` など | 各プロバイダー([PROVIDERS.md](PROVIDERS.md) を参照) |
+
+gitleaksがなくても動きますが、検査はgmの組み込み規則だけになります。その場合、Privateと確認できない送信先への
+Pushは拒否されます。
+
+## インストール
+
+```sh
+cargo install --path crates/gm-cli --bin gmulti --locked
+cargo install --path crates/gm-cli --bin gm --locked     # GraphicsMagickを使わない場合だけ
+gmulti doctor
+```
+
+実行ファイルは `~/.cargo/bin` に入ります。
+
+GraphicsMagickの `gm`(`/usr/bin/gm`)が入っている環境では、`PATH` で先に見つかったほうが動きます。両方を使うなら
+`gmulti` だけを入れてください。`gmulti doctor` は `gm` が別のプログラムを指していると警告します。
+
+## 更新
+
+ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いgmは自分より新しい
+形式のファイルを読まずに停止します。上書きはしません。
+
+## ファイルの場所
+
+| 場所 | 内容 | 消すとどうなるか |
+| --- | --- | --- |
+| `~/.config/gm/` | グローバル設定 | 初期設定に戻る |
+| `~/.cache/gm/` | 検査済みの記録、一時ファイル | 次回の検査が遅くなるだけ |
+| `~/.local/state/gm/` | 操作履歴、同期状態、除去したコミットの記録、ログ | **除去した機密履歴の再送信を防げなくなる** |
+| `~/.local/share/gm/backups/` | 暗号化ローカルバックアップ | **復元できなくなる** |
+| リポジトリの `.git/gm/` | バックアップ先、許可した検出 | そのリポジトリの設定が消える |
+| リポジトリの `refs/gm/` | 保存したコミット、プライマリの写し | **手元にある救済コミットが消える** |
+
+`XDG_CONFIG_HOME` などを設定している場合は、その場所の `gm/` になります。
+
+## アンインストール
+
+1. 暗号化バックアップを残す場合は、先に鍵を書き出してオフラインに保管します。
+
+   ```sh
+   gm backup key export --to gm-backup-key.txt --confirm-secret-export
+   ```
+
+2. gmが保存したトークンを消します。サービス側でも失効させてください。
+
+   ```sh
+   gm auth status
+   gm auth logout gitgud
+   ```
+
+3. 実行ファイルを消します。
+
+   ```sh
+   cargo uninstall gm-cli
+   ```
+
+4. 不要なら、上の表の場所を削除します。`~/.local/share/gm/backups/` は中身を確かめてから消してください。
+5. リポジトリに残った設定は、リポジトリごとに次のコマンドで消せます。**2行目は救済コミットを捨てる操作です。**
+
+   ```sh
+   git config --local --unset gm.repositoryid && rm -r .git/gm
+   git for-each-ref --format='delete %(refname)' refs/gm/ | git update-ref --stdin
+   ```
+
+6. 資格情報ストアに残った項目は、キーリング管理アプリ(Seahorseなど)でサービス名 `gmulti` を探して消します。
+   バックアップ鍵 `backup-identity` を消すと、書き出した鍵なしでは復元できません。
+
+Remoteに作られた `gm-rescue/` で始まるブランチとタグは自動では消えません。
