@@ -188,15 +188,11 @@ fn push_text(o: &PushOutcome) -> String {
     if let Some(op) = &o.operation
         && o.plan.destructive
     {
-        s.push_str(&format!("Recorded as {}. ", op.id));
-        s.push_str(if o.plan.purge_sensitive {
-            "\n"
-        } else {
-            "Undo locally with `gm restore --op "
-        });
+        s.push_str(&format!("Recorded as {}.", op.id));
         if !o.plan.purge_sensitive {
-            s.push_str(&format!("{}`.\n", op.id));
+            s.push_str(&format!(" Undo locally with `gm restore --op {}`.", op.id));
         }
+        s.push('\n');
     }
     if let Some(p) = &o.purge_report {
         s.push_str(&format!(
