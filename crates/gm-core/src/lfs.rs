@@ -132,13 +132,36 @@ pub enum Server<'a> {
     /// Any other address. The settings of the repository are left out, because `.lfsconfig`
     /// names the primary's server.
     Url(&'a RemoteUrl),
+    /// An address that only a Git helper understands, with the settings that it needs.
+    Helper(&'a RemoteUrl, &'a [(String, String)]),
+}
+
+/// The settings with which git-lfs reaches a Keybase repository: its Git helper moves the files.
+pub(crate) fn keybase(url: &RemoteUrl) -> Vec<(String, String)> {
+    if url.scheme != "keybase" {
+        return vec![];
+    }
+    let agent = "lfs.customtransfer.keybase-lfs";
+    vec![
+        ("lfs.standalonetransferagent".into(), "keybase-lfs".into()),
+        (format!("{agent}.path"), "git-remote-keybase".into()),
+        (format!("{agent}.args"), format!("lfs origin {}", url.as_str())),
+    ]
 }
 
 impl Server<'_> {
     /// Options for Git and the name that git-lfs gets.
-    fn args(self) -> Result<(Vec<String>, String)> {
+    pub(crate) fn args(self) -> Result<(Vec<String>, String)> {
         match self {
             Self::Remote(r) => Ok((vec!["-c".into(), format!("remote.lfsdefault={r}")], r.to_owned())),
+            Self::Helper(url, settings) => {
+                let options = settings
+                    .iter()
+                    .flat_map(|(k, v)| ["-c".to_owned(), format!("{k}={v}")])
+                    .chain(["-c".into(), format!("remote.lfsdefault={}", url.as_str())])
+                    .collect();
+                Ok((options, url.as_str().to_owned()))
+            }
             Self::Url(url) => {
                 let e = endpoint(url)
                     .ok_or_else(|| GmError::new(ErrorCode::NotFound, "no such directory").target(url.display()))?;

@@ -352,11 +352,11 @@ pub enum AuthCommand {
         /// Read the token from standard input
         #[arg(long)]
         token_stdin: bool,
-        /// Account name for the stored token. Some services use it as the user name
+        /// Account name for the login. Some services use it as the user name
         #[arg(long)]
         account: Option<String>,
     },
-    /// Remove a token that gm stored. Credentials of other tools and identities stay
+    /// Remove gm's token, or end the session of the official tool. Private identity keys stay
     Logout { provider: String },
 }
 
@@ -366,6 +366,31 @@ pub enum AccountCommand {
     List { provider: Option<String> },
     /// Select which stored account gm uses for a provider
     Use { provider: String, account: String },
+    /// Create a new identity on networks where a key is the account. Never replaces one
+    Create {
+        provider: String,
+        /// Name for the identity. Many networks publish it
+        #[arg(long)]
+        name: Option<String>,
+        /// Email address, for networks that write one into the identity. It is public
+        #[arg(long)]
+        email: Option<String>,
+        /// Read a passphrase that protects the key from standard input
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Take over an identity from a file that `gm account export` or the official tool wrote. Never replaces one
+    Import {
+        provider: String,
+        #[arg(long, value_name = "FILE")]
+        from: PathBuf,
+        /// Name under which the tool stores the identity
+        #[arg(long)]
+        name: Option<String>,
+        /// Read the passphrase of the file from standard input
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
     /// Write a private identity to a new file. The file is a secret
     Export {
         provider: String,
@@ -374,6 +399,9 @@ pub enum AccountCommand {
         /// Confirm that the private key may be written to disk
         #[arg(long)]
         confirm_secret_export: bool,
+        /// Read a passphrase for the file from standard input. Some tools export only encrypted keys
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
 }
 
@@ -440,15 +468,49 @@ pub enum RepoCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
-    /// List providers and how well each one was tested
+    /// List providers, what gm can do with each one and how that was tested
     List,
-    /// Show capabilities, limits and warnings
+    /// Show every feature with its state, the tests, limits and warnings
     Info { provider: String },
     /// Allow gm to use a provider
     Enable { provider: String },
     /// Stop gm from using a provider. Nothing is deleted
     Disable { provider: String },
-    /// Check tools and credentials of a provider
+    /// Show what is missing before a provider works, and how to get it. Changes nothing
+    Setup {
+        /// Default: every enabled provider
+        provider: Option<String>,
+        /// Also ask the service whether the login works
+        #[arg(long)]
+        online: bool,
+    },
+    /// Test a provider with the real service, in a repository that exists only for this test
+    ///
+    /// gm pushes, clones, replaces and deletes in the repository that you name, and nowhere else. It refuses a
+    /// repository that has any other content. One repository is enough: every run uses it again.
+    #[command(
+        after_help = "Examples:\n  gm provider verify gitgud --create gmulti-verify\n  gm provider verify generic --repo ssh://me@example.org/~/gmulti-verify.git"
+    )]
+    Verify {
+        provider: String,
+        /// An empty repository, or the one of an earlier test
+        #[arg(
+            long,
+            value_name = "URL",
+            required_unless_present = "create",
+            conflicts_with = "create"
+        )]
+        repo: Option<String>,
+        /// Create the test repository, or use it again if it exists
+        #[arg(long, value_name = "NAME")]
+        create: Option<String>,
+        #[command(flatten)]
+        visibility: VisibilityFlags,
+        /// Sign the test commits with your own name and email, for services that refuse unknown ones
+        #[arg(long)]
+        own_identity: bool,
+    },
+    /// Like `setup --online` for one provider, but fails when something is missing
     Check { provider: String },
 }
 

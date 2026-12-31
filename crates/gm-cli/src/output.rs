@@ -78,7 +78,7 @@ pub fn finish(command: &str, json_mode: bool, result: Result<Reply, GmError>) ->
         e.message = named(&e.message);
         e.hint = e.hint.as_deref().map(named);
     }
-    for list in ["/checks", "/required_actions", "/push/required_actions"] {
+    for list in ["/checks", "/setup", "/required_actions", "/push/required_actions"] {
         if let Some(v) = reply.data.pointer_mut(list) {
             rename(v);
         }

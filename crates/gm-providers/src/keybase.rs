@@ -1,0 +1,149 @@
+use crate::*;
+use async_trait::async_trait;
+
+pub struct Keybase;
+
+static D: Descriptor = Descriptor {
+    id: "keybase",
+    name: "Keybase Git",
+    kind: Kind::Hosted,
+    maturity: Maturity::Experimental,
+    evidence: Evidence::SourceRead,
+    default_enabled: false,
+    public_only: false,
+    hosts: &[],
+    schemes: &["keybase"],
+    homepage: "https://keybase.io",
+    tools: &[
+        Tool::new("keybase", "https://keybase.io/download").version(&["--version"], "6.0.0", ""),
+        Tool::new("git-remote-keybase", "installed together with keybase"),
+    ],
+    token: None,
+    limits: limits("the announcement from 2017 names 100 GB in total; the current value was not confirmed"),
+    features: |c| match c {
+        Capability::IdentityCreate => Feature::MOCK.note("starts `keybase signup`, which asks its own questions"),
+        Capability::Login => Feature::MOCK.note(
+            "starts `keybase login`; there you can also use a paper key to recover the account on a new computer",
+        ),
+        Capability::IdentityExport | Capability::IdentityImport => Feature::impossible(
+            "a device key never leaves its device; make a recovery key with `keybase paperkey` and enter it during `gm auth login keybase`",
+        ),
+        Capability::PrivateRepos => Feature::MOCK.note("every repository is end-to-end encrypted"),
+        _ => Feature::MOCK,
+    },
+    notes: &[
+        "Losing every device and paper key makes the repositories unreadable.",
+        "Keybase has only private and team repositories; its tools cannot create public ones.",
+    ],
+};
+
+/// `git list` prints "  <name>  <url>" lines under two headings.
+fn listed(text: &str) -> impl Iterator<Item = RepoInfo> + '_ {
+    text.lines().filter_map(|l| {
+        let url = l.split_whitespace().last().filter(|w| w.starts_with("keybase://"))?;
+        let name = url.trim_start_matches("keybase://");
+        Some(repo(name, Some(url.into()), of(name)))
+    })
+}
+
+fn of(path: &str) -> Visibility {
+    match path.split('/').next() {
+        Some("private" | "team") => Visibility::Private,
+        Some("public") => Visibility::Public,
+        _ => Visibility::Unknown,
+    }
+}
+
+#[async_trait]
+impl Provider for Keybase {
+    fn descriptor(&self) -> &'static Descriptor {
+        &D
+    }
+
+    async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {
+        let mut s = key_status(&D, &self.identities(ctx).await?);
+        if !s.authenticated {
+            s.detail = Some("not logged in; `gm auth login keybase`".into());
+        }
+        Ok(s)
+    }
+
+    async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
+        refuse_token(&D, token.as_ref())?;
+        Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.arg("login")))
+    }
+
+    async fn logout(&self, ctx: &Ctx) -> Result<String> {
+        // Without --force Keybase refuses when nobody could log in again.
+        done(&D, "log out", tool_cmd(ctx, &D)?.arg("logout")).await?;
+        Ok("Keybase ended the session on this computer.".into())
+    }
+
+    async fn identities(&self, ctx: &Ctx) -> Result<Vec<Identity>> {
+        let cmd = tool_cmd(ctx, &D)?.args(["status", "--json"]);
+        let status = tool_json(&D, &done(&D, "read the login state", cmd).await?)?;
+        Ok(status["Username"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(|u| {
+                identity(
+                    u,
+                    status["Device"]["name"].as_str().map(Into::into),
+                    status["LoggedIn"] == true,
+                )
+            })
+            .into_iter()
+            .collect())
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
+        refuse_second(&D, &self.identities(ctx).await?)?;
+        Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.arg("signup")))
+    }
+
+    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        let (team, name) = check_repo_name(&r.name)?;
+        if r.visibility != Visibility::Private {
+            return Err(GmError::new(
+                ErrorCode::Unsupported,
+                "Keybase creates only private and team repositories",
+            )
+            .hint("pass --private"));
+        }
+        let mut cmd = tool_cmd(ctx, &D)?.args(["git", "create"]);
+        if let Some(t) = team {
+            cmd = cmd.args(["--team", t]);
+        }
+        let out = done(&D, "create the repository", cmd.arg(name)).await?.text();
+        let url = out
+            .split_whitespace()
+            .find(|w| w.starts_with("keybase://"))
+            .map(|w| w.trim_matches(['`', '\'', '"', '.']).to_owned())
+            .ok_or_else(|| unknown_format(&D))?;
+        Ok(repo(&r.name, Some(url), Visibility::Private))
+    }
+
+    async fn list_repos(&self, ctx: &Ctx, limit: usize) -> Result<Vec<RepoInfo>> {
+        let cmd = tool_cmd(ctx, &D)?.args(["git", "list"]);
+        let out = done(&D, "list the repositories", cmd).await?.text();
+        Ok(listed(&out).take(limit).collect())
+    }
+
+    async fn repo_info(&self, ctx: &Ctx, name: &str) -> Result<RepoInfo> {
+        let path = name.trim_start_matches("keybase://").trim_end_matches('/');
+        self.list_repos(ctx, usize::MAX)
+            .await?
+            .into_iter()
+            .find(|r| r.name == path || (!path.contains('/') && r.name.rsplit('/').next() == Some(path)))
+            .ok_or_else(|| no_such_repo(&D, name))
+    }
+
+    async fn visibility(&self, _ctx: &Ctx, url: &RemoteUrl) -> Result<Visibility> {
+        Ok(of(url.as_str().trim_start_matches("keybase://")))
+    }
+
+    fn repo_name(&self, url: &RemoteUrl) -> String {
+        // The first part stands where a host name usually is.
+        url.as_str().to_owned()
+    }
+}

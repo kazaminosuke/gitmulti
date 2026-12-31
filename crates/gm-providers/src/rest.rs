@@ -1,6 +1,6 @@
 //! Services with an HTTP API and a token that gm keeps in the system credential store.
 
-use crate::{UNTESTED, check_repo_name};
+use crate::{SERVER_ACCOUNT, check_repo_name, limits as no_limit, no_such_repo};
 use async_trait::async_trait;
 use gm_core::config::Visibility;
 use gm_core::http::{Api, Auth, segment};
@@ -62,7 +62,16 @@ pub fn all() -> Vec<Arc<dyn Provider>> {
     ]
 }
 
-const SERVER_ACCOUNT: Support = Support::No("accounts are managed by the service; there is no key to export");
+/// What all services with a token have in common.
+const fn hosted(c: Capability) -> Feature {
+    match c {
+        Capability::IdentityCreate | Capability::IdentityExport | Capability::IdentityImport => SERVER_ACCOUNT,
+        Capability::Logout => Feature::MOCK.note("removes the token from this computer; revoke it on the website too"),
+        _ => Feature::MOCK,
+    }
+}
+const READ: Feature = Feature::SERVICE.note("checked with public repositories");
+const NO_LFS_THERE: Feature = Feature::impossible("the service's documentation says that Git LFS is not supported");
 
 static GITGUD: Descriptor = Descriptor {
     id: "gitgud",
@@ -82,58 +91,13 @@ static GITGUD: Descriptor = Descriptor {
         git_user: Some("oauth2"),
         help: "GitGud > Preferences > Access tokens; scopes: api, write_repository",
     }),
-    limits: Limits {
-        max_push_bytes: None,
-        max_object_bytes: None,
-        max_repo_bytes: None,
-        note: "no limit is published in the API; check the project settings",
+    limits: no_limit("no limit is published in the API; check the project settings"),
+    features: |c| match c {
+        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
+        Capability::ForcePush => Feature::MOCK
+            .note("GitLab protects the default branch by default; allow force pushes in the project's settings"),
+        _ => hosted(c),
     },
-    capabilities: &[
-        (
-            Capability::AuthStatus,
-            Support::Partial("GitLab API v4; tested against a mock server, not with an account"),
-        ),
-        (Capability::Login, Support::Yes),
-        (Capability::Logout, Support::Yes),
-        (Capability::Identities, Support::Yes),
-        (Capability::IdentityExport, SERVER_ACCOUNT),
-        (
-            Capability::RepoCreate,
-            Support::Partial("GitLab API v4; tested against a mock server, not with an account"),
-        ),
-        (
-            Capability::RepoList,
-            Support::Partial("GitLab API v4; tested against a mock server, not with an account"),
-        ),
-        (Capability::RepoInfo, Support::Yes),
-        (Capability::Clone, Support::Yes),
-        (Capability::Fetch, Support::Yes),
-        (
-            Capability::Push,
-            Support::Partial("standard Git transport; not tested with an account"),
-        ),
-        (
-            Capability::ForcePush,
-            Support::Partial("GitLab protects the default branch by default; allow force pushes in its settings"),
-        ),
-        (
-            Capability::BranchCreate,
-            Support::Partial("standard Git transport; not tested with an account"),
-        ),
-        (
-            Capability::BranchDelete,
-            Support::Partial("standard Git transport; not tested with an account"),
-        ),
-        (
-            Capability::Tags,
-            Support::Partial("standard Git transport; not tested with an account"),
-        ),
-        (Capability::PrivateRepos, Support::Yes),
-        (
-            Capability::Lfs,
-            Support::Partial("Git LFS uploads the files; gm does not scan or copy them"),
-        ),
-    ],
     notes: &[
         "SSH uses the host ssh.gitgud.io.",
         "GitGud's terms forbid spam and automated posting. gm sends `ci.skip` with each synchronisation, never repeats an unchanged one and waits when the server asks for it.",
@@ -164,15 +128,15 @@ static GITMOAP: Descriptor = Descriptor {
         max_repo_bytes: Some(5 << 30),
         note: "the Free plan includes 5 GiB in total and 60 pushes per minute, according to the documentation",
     },
-    capabilities: &caps(
-        UNTESTED,
-        READ_PUBLICLY,
-        Support::No("Gitmoap's documentation says that Git LFS is not supported"),
-    ),
+    features: |c| match c {
+        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
+        Capability::Lfs => NO_LFS_THERE,
+        _ => hosted(c),
+    },
     notes: &[
         "Repository names must include the group: GROUP/NAME.",
         "No SSH access.",
-        "Reading public repositories was checked against the service on 2026-12-30; everything that needs an account was not.",
+        "No operation that needs an account was tested with the service.",
     ],
 };
 
@@ -181,7 +145,7 @@ static SMOLFORGE: Descriptor = Descriptor {
     name: "SmolForge",
     kind: Kind::Hosted,
     maturity: Maturity::Experimental,
-    evidence: Evidence::DocsOnly,
+    evidence: Evidence::ToolRun,
     default_enabled: false,
     public_only: false,
     hosts: &["forge.smol.ai"],
@@ -200,7 +164,10 @@ static SMOLFORGE: Descriptor = Descriptor {
         max_repo_bytes: None,
         note: "the documentation states 500 MiB per push",
     },
-    capabilities: &caps(UNTESTED, UNTESTED, UNTESTED),
+    features: |c| match c {
+        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
+        _ => hosted(c),
+    },
     notes: &[
         "The service calls itself a preview; do not keep the only copy there.",
         "Unlisted repositories can be read by anyone who has the URL.",
@@ -231,45 +198,24 @@ static REBASELY: Descriptor = Descriptor {
         max_repo_bytes: Some(5_000_000_000),
         note: "the documentation states 100 MB per push, 100 MiB per object, 5 GB per repository, 300 pushes per hour and 100 new repositories per day",
     },
-    capabilities: &caps(
-        Support::No("the API has no endpoint that lists repositories"),
-        UNTESTED,
-        Support::No("Rebasely's documentation says that Git LFS is not supported"),
-    ),
+    features: |c| {
+        match c {
+        Capability::RepoCreate => {
+            Feature::MOCK.note("new repositories are private; for a public one gm asks for it, and an owner has to approve that on the website")
+        }
+        Capability::RepoList => Feature::impossible(
+            "neither the REST API nor the MCP server has a request that lists repositories; the website shows them",
+        ),
+        Capability::Lfs => NO_LFS_THERE,
+        _ => hosted(c),
+    }
+    },
     notes: &[
         "Beta: the service warns that data may be erased.",
         "New repositories are always private; publishing needs an owner's approval on the website.",
         "No SSH access.",
     ],
 };
-
-const READ_PUBLICLY: Support = Support::Partial("checked with public repositories; private ones were not tested");
-
-/// Hosted services that were only read about share this shape.
-const fn caps(list: Support, read: Support, lfs: Support) -> [(Capability, Support); 17] {
-    [
-        (Capability::AuthStatus, UNTESTED),
-        (Capability::Login, UNTESTED),
-        (
-            Capability::Logout,
-            Support::Partial("removes the token from this computer; revoke it on the website too"),
-        ),
-        (Capability::Identities, UNTESTED),
-        (Capability::IdentityExport, SERVER_ACCOUNT),
-        (Capability::RepoCreate, UNTESTED),
-        (Capability::RepoList, list),
-        (Capability::RepoInfo, read),
-        (Capability::Clone, read),
-        (Capability::Fetch, read),
-        (Capability::Push, UNTESTED),
-        (Capability::ForcePush, UNTESTED),
-        (Capability::BranchCreate, UNTESTED),
-        (Capability::BranchDelete, UNTESTED),
-        (Capability::Tags, UNTESTED),
-        (Capability::PrivateRepos, UNTESTED),
-        (Capability::Lfs, lfs),
-    ]
-}
 
 static GERRITHUB: Descriptor = Descriptor {
     id: "gerrithub",
@@ -289,70 +235,31 @@ static GERRITHUB: Descriptor = Descriptor {
         git_user: None,
         help: "GerritHub > Settings > HTTP Credentials; also pass --account <user name>",
     }),
-    limits: Limits {
-        max_push_bytes: None,
-        max_object_bytes: None,
-        max_repo_bytes: None,
-        note: "no limit is published",
+    limits: no_limit("no limit is published"),
+    features: |c| {
+        match c {
+        Capability::Clone | Capability::Fetch | Capability::RepoInfo => READ,
+        Capability::Visibility => READ.note("a project that answers without a login is public"),
+        Capability::RepoCreate => Feature::MOCK.note(
+            "needs the Create Project permission; projects of GitHub repositories are imported on the website, which asks for access to your GitHub account",
+        ),
+        Capability::RepoList => Feature::MOCK.note("lists every project that you can see, not only yours"),
+        Capability::Push => Feature::MOCK.note("reviews go to refs/for/<branch>; a direct push needs extra permissions"),
+        Capability::ForcePush => Feature::MOCK.note("needs the Force Push permission on the project"),
+        Capability::BranchCreate => Feature::MOCK.note("needs the Create Reference permission"),
+        Capability::BranchDelete => Feature::MOCK.note("needs the Delete Reference permission"),
+        Capability::Tags => Feature::MOCK.note("needs the Create Annotated Tag permission"),
+        Capability::PrivateRepos => {
+            Feature::MOCK.note("an imported project follows its GitHub repository; gm does not create private ones")
+        }
+        _ => hosted(c),
+    }
     },
-    capabilities: &[
-        (
-            Capability::AuthStatus,
-            Support::Partial("standard Gerrit API; tested against a mock server, not with an account"),
-        ),
-        (Capability::Login, Support::Yes),
-        (Capability::Logout, Support::Yes),
-        (Capability::Identities, Support::Yes),
-        (Capability::IdentityExport, SERVER_ACCOUNT),
-        (
-            Capability::RepoCreate,
-            Support::No(
-                "repositories are imported from GitHub on the GerritHub website, which asks for access to your GitHub account",
-            ),
-        ),
-        (
-            Capability::RepoList,
-            Support::Partial("lists every project that you can see, not only yours"),
-        ),
-        (
-            Capability::RepoInfo,
-            Support::Partial("Gerrit does not report whether a project is public"),
-        ),
-        (Capability::Clone, Support::Yes),
-        (Capability::Fetch, Support::Yes),
-        (
-            Capability::Push,
-            Support::Partial("reviews go to refs/for/<branch>; a direct push needs extra permissions"),
-        ),
-        (
-            Capability::ForcePush,
-            Support::Partial("needs the Force Push permission on the project"),
-        ),
-        (
-            Capability::BranchCreate,
-            Support::Partial("needs the Create Reference permission"),
-        ),
-        (
-            Capability::BranchDelete,
-            Support::Partial("needs the Delete Reference permission"),
-        ),
-        (
-            Capability::Tags,
-            Support::Partial("needs the Create Annotated Tag permission"),
-        ),
-        (
-            Capability::PrivateRepos,
-            Support::Partial("follows the GitHub repository; not tested"),
-        ),
-        (Capability::Lfs, UNTESTED),
-    ],
     notes: &[
         "A code review front end for GitHub repositories, not an independent mirror.",
         "GerritHub replicates to GitHub and overwrites branches there. Do not use it as a backup of the same GitHub repository.",
     ],
 };
-
-const GITLY_SOURCE: Support = Support::Partial("written from the source code; the public server did not answer");
 
 static GITLY: Descriptor = Descriptor {
     id: "gitly",
@@ -372,63 +279,16 @@ static GITLY: Descriptor = Descriptor {
         git_user: None,
         help: "Gitly > Settings > API tokens; scopes: read_api, read_repository, write_repository. Also pass --account <user name>",
     }),
-    limits: Limits {
-        max_push_bytes: None,
-        max_object_bytes: None,
-        max_repo_bytes: None,
-        note: "no limit is published",
+    limits: no_limit("no limit is published"),
+    features: |c| match c {
+        Capability::RepoCreate => Feature::impossible(
+            "the source code has only a web form that needs a browser session; the API that accepts tokens has no such route, and a push does not create a repository",
+        ),
+        Capability::ForcePush => Feature::MOCK.note("protected branches refuse it"),
+        _ => hosted(c),
     },
-    capabilities: &[
-        (Capability::AuthStatus, GITLY_SOURCE),
-        (Capability::Login, GITLY_SOURCE),
-        (
-            Capability::Logout,
-            Support::Partial("removes the token from this computer; revoke it on the website too"),
-        ),
-        (Capability::Identities, GITLY_SOURCE),
-        (Capability::IdentityExport, SERVER_ACCOUNT),
-        (
-            Capability::RepoCreate,
-            Support::No("the source code has no API route that creates a repository; use the website"),
-        ),
-        (Capability::RepoList, GITLY_SOURCE),
-        (Capability::RepoInfo, GITLY_SOURCE),
-        (
-            Capability::Clone,
-            Support::Partial("standard Git transport; the public server did not answer"),
-        ),
-        (
-            Capability::Fetch,
-            Support::Partial("standard Git transport; the public server did not answer"),
-        ),
-        (
-            Capability::Push,
-            Support::Partial("standard Git transport; the public server did not answer"),
-        ),
-        (Capability::ForcePush, Support::Partial("protected branches refuse it")),
-        (
-            Capability::BranchCreate,
-            Support::Partial("standard Git transport; the public server did not answer"),
-        ),
-        (
-            Capability::BranchDelete,
-            Support::Partial("standard Git transport; the public server did not answer"),
-        ),
-        (
-            Capability::Tags,
-            Support::Partial("standard Git transport; the public server did not answer"),
-        ),
-        (
-            Capability::PrivateRepos,
-            Support::Partial("present in the source code; not tested"),
-        ),
-        (
-            Capability::Lfs,
-            Support::Partial("present in the source code; not tested"),
-        ),
-    ],
     notes: &[
-        "gitly.org returned HTTP 502 or did not answer on 2026-12-30. For your own server, set providers.gitly.endpoint.",
+        "gitly.org did not answer on 2026-12-30 and 2026-12-31. For your own server, set providers.gitly.endpoint.",
     ],
 };
 
@@ -534,7 +394,7 @@ impl Rest {
                 text(v, "name"),
                 text(v, "name").map(|n| format!("{git}/{n}")),
                 None,
-                Visibility::Unknown,
+                visibility(v),
             ),
             Flavor::Gitly => (
                 text(v, "full_name"),
@@ -680,12 +540,16 @@ impl Provider for Rest {
                 api.post("/projects", body).await?.body
             }
             Flavor::Rebasely => {
-                if r.visibility != Visibility::Private {
-                    return refused("new repositories are always private; an owner publishes them on the website");
-                }
                 let org = owner.ok_or_else(need_owner)?;
                 body.as_object_mut().expect("object").remove("visibility");
                 api.post(&format!("/orgs/{}/repos", segment(org)), body).await?;
+                if r.visibility == Visibility::Public {
+                    let path = format!("/repos/{}/{}/visibility", segment(org), segment(name));
+                    api.post(&path, json!({ "visibility": "public" })).await.map_err(|e| {
+                        e.hint("the repository exists and is private; publish it on the website, or keep it private")
+                    })?;
+                }
+                // Shows `private` until an owner has approved.
                 return self.repo_info(ctx, &r.name).await;
             }
             Flavor::Gitmoap => {
@@ -698,19 +562,23 @@ impl Provider for Rest {
                 api.post("/repositories", request).await?.body
             }
             Flavor::SmolForge => {
-                if let Some(o) = owner {
-                    let me = self.whoami(&api).await?;
-                    if o != me {
-                        return Err(GmError::new(
-                            ErrorCode::Unsupported,
-                            "gm creates SmolForge repositories only in your own account",
-                        )
-                        .target(o));
-                    }
-                }
-                api.post("/api/repos", body).await?.body["repository"].clone()
+                let path = match owner {
+                    // Organisations have an address of their own.
+                    Some(o) if o != self.whoami(&api).await? => format!("/api/orgs/{}/repos", segment(o)),
+                    _ => "/api/repos".into(),
+                };
+                api.post(&path, body).await?.body["repository"].clone()
             }
-            Flavor::Gerrit | Flavor::Gitly => return Err(self.d.unsupported(Capability::RepoCreate)),
+            Flavor::Gerrit => {
+                if r.visibility != Visibility::Public {
+                    return refused("a new project inherits the public access rules of the server");
+                }
+                let request = json!({ "description": r.description, "create_empty_commit": false });
+                let path = format!("/a/projects/{}", segment(&r.name));
+                api.put(&path, request).await?;
+                return self.repo_info(ctx, &r.name).await;
+            }
+            Flavor::Gitly => return Err(self.d.unsupported(Capability::RepoCreate)),
         };
         let mut info = self.info(&created, &self.git_base());
         if info.name.is_empty() {
@@ -815,28 +683,36 @@ impl Provider for Rest {
                     .body
             }
             Flavor::Gerrit => {
-                let name = name.strip_prefix("a/").unwrap_or(name);
-                api.get(&format!(
-                    "{}/projects/{}",
-                    if signed { "/a" } else { "" },
-                    segment(name)
-                ))
-                .await?
-                .body
+                let path = format!("/projects/{}", segment(name.strip_prefix("a/").unwrap_or(name)));
+                // The answer does not name the visibility, but a stranger only sees public ones.
+                match self.client(ctx, None)?.get(&path).await {
+                    Ok(r) => {
+                        let mut body = r.body;
+                        body["visibility"] = json!("public");
+                        body
+                    }
+                    Err(e)
+                        if signed
+                            && matches!(
+                                e.code,
+                                ErrorCode::NotFound | ErrorCode::AuthFailed | ErrorCode::AuthRequired
+                            ) =>
+                    {
+                        let mut body = api.get(&format!("/a{path}")).await?.body;
+                        body["visibility"] = json!("private");
+                        body
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
+        if body.is_null() {
+            return Err(no_such_repo(self.d, name));
+        }
         let mut info = self.info(&body, &self.git_base());
         if info.name.is_empty() {
             info.name = name.into();
         }
         Ok(info)
-    }
-
-    async fn check(&self, ctx: &Ctx) -> Result<Vec<String>> {
-        let s = self.auth_status(ctx).await?;
-        Ok(vec![match s.account {
-            Some(a) => format!("signed in as {a}"),
-            None => s.detail.unwrap_or_else(|| "not signed in".into()),
-        }])
     }
 }

@@ -1,0 +1,225 @@
+use crate::*;
+use async_trait::async_trait;
+
+pub struct Iris;
+
+static D: Descriptor = Descriptor {
+    id: "iris",
+    name: "Iris Git / Hashtree",
+    kind: Kind::Decentralized,
+    maturity: Maturity::Experimental,
+    evidence: Evidence::LocalRoundTrip,
+    default_enabled: false,
+    public_only: true,
+    hosts: &[],
+    schemes: &["htree"],
+    homepage: "https://git.iris.to",
+    tools: &[
+        Tool::new("htree", "cargo install hashtree-cli").version(&["--version"], "0.5.0", "0.5.39"),
+        // It has no option that prints its version.
+        Tool::new("git-remote-htree", "cargo install git-remote-htree").version(&[], "", "0.4.27"),
+    ],
+    token: None,
+    limits: limits("depends on the Blossom servers that store the data"),
+    features: |c| match c {
+        Capability::AuthStatus
+        | Capability::Identities
+        | Capability::IdentityCreate
+        | Capability::IdentityExport
+        | Capability::IdentityImport
+        | Capability::RepoList
+        | Capability::RepoInfo
+        | Capability::Visibility
+        | Capability::Clone
+        | Capability::Fetch
+        | Capability::Push
+        | Capability::ForcePush
+        | Capability::BranchCreate
+        | Capability::BranchDelete
+        | Capability::Tags
+        | Capability::Restore => Feature::TOOL,
+        Capability::RepoCreate => Feature::TOOL.note("publishes a repository without branches"),
+        Capability::Login => Feature::impossible(
+            "there is no session: a key is the account; use `gm account create iris` or `gm account import iris`",
+        ),
+        Capability::Logout => KEY_IS_ACCOUNT,
+        Capability::PrivateRepos => Feature::impossible(
+            "the #private option only encrypts data on public servers, where the ciphertext can never be withdrawn, so gm treats it as public",
+        ),
+        Capability::Lfs => NO_LFS,
+    },
+    notes: &[
+        "Identities are Nostr keys: the npub is public, the nsec is secret.",
+        "The creation of a repository waits about 30 seconds, while the helper looks for an existing one.",
+    ],
+};
+
+fn keys_file() -> Result<PathBuf> {
+    Ok(home()?.join(".hashtree").join("keys"))
+}
+
+#[async_trait]
+impl Provider for Iris {
+    fn descriptor(&self) -> &'static Descriptor {
+        &D
+    }
+
+    async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {
+        Ok(key_status(&D, &self.identities(ctx).await?))
+    }
+
+    async fn identities(&self, ctx: &Ctx) -> Result<Vec<Identity>> {
+        // Other commands of htree create a key when there is none.
+        if !keys_file()?.exists() {
+            return Ok(vec![]);
+        }
+        let cmd = tool_cmd(ctx, &D)?.args(["user", "list", "--json"]);
+        let out = done(&D, "read the identities", cmd).await?;
+        Ok(tool_json(&D, &out)?
+            .as_array()
+            .ok_or_else(|| unknown_format(&D))?
+            .iter()
+            .filter(|u| u["can_sign"] == true)
+            .filter_map(|u| {
+                Some(identity(
+                    u["npub"].as_str()?,
+                    u["alias"].as_str().map(Into::into),
+                    u["default"] == true,
+                ))
+            })
+            .collect())
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
+        refuse_second(&D, &self.identities(ctx).await?)?;
+        done(&D, "create the identity", tool_cmd(ctx, &D)?.arg("user")).await?;
+        Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
+    }
+
+    async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
+        let name = need_name(new)?;
+        let before = self.identities(ctx).await?;
+        let text = Secret::new(std::fs::read_to_string(from)?);
+        // The file of the tool itself has "nsec name" lines.
+        let key = text
+            .expose()
+            .split_whitespace()
+            .find(|w| w.starts_with("nsec1"))
+            .ok_or_else(|| {
+                GmError::new(ErrorCode::Usage, "the file has no nsec key").target(from.display().to_string())
+            })?;
+        let cmd = tool_cmd(ctx, &D)?
+            .args(["user", "add", "--stdin", name])
+            .stdin(format!("{key}\n"));
+        done(&D, "import the identity", cmd).await?;
+        let after = self.identities(ctx).await?;
+        let mut status = key_status(&D, &after);
+        if let Some(i) = after.iter().find(|i| before.iter().all(|b| b.id != i.id))
+            && !i.active
+        {
+            status.detail = Some(format!(
+                "{} was added; `htree user {}` makes it the default",
+                i.id, name
+            ));
+        }
+        Ok(LoginOutcome::Done(status))
+    }
+
+    async fn export_identity(&self, _ctx: &Ctx, to: &Path, _phrase: Option<&Secret>) -> Result<()> {
+        let keys = std::fs::read(keys_file()?)
+            .map_err(|e| GmError::new(ErrorCode::AuthRequired, "no Hashtree key was found").cause(e))?;
+        write_secret(to, &keys)
+    }
+
+    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        let (_, name) = check_repo_name(&r.name)?;
+        need_public(&D, r)?;
+        let status = self.auth_status(ctx).await?;
+        let me = status.account.ok_or_else(|| {
+            GmError::new(ErrorCode::AuthRequired, "there is no Hashtree key").hint("run `gm account create iris`")
+        })?;
+        let url = format!("htree://{me}/{name}");
+        if self
+            .list_repos(ctx, usize::MAX)
+            .await?
+            .iter()
+            .any(|x| x.clone_url.as_deref() == Some(&url))
+        {
+            return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
+        }
+        // Git cannot read an address before something was published there. A branch that goes
+        // away again leaves an empty repository.
+        let work = gm_core::fsutil::WorkDir::new(&ctx.paths.cache)?;
+        let path = work.path().to_string_lossy().into_owned();
+        let mut git = gm_core::git::Git::new(ctx, work.path())?.with_env("GIT_DIR", &path);
+        for who in ["AUTHOR", "COMMITTER"] {
+            git = git
+                .with_env(&format!("GIT_{who}_NAME"), "gmulti")
+                .with_env(&format!("GIT_{who}_EMAIL"), "gmulti@example.invalid");
+        }
+        git.ok(["init", "--quiet", "--bare", "--template="]).await?;
+        if git.ls_remote(&url).await.is_ok() {
+            return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
+        }
+        let tree = git.ok(["hash-object", "-t", "tree", "-w", "--stdin"]).await?;
+        let commit = git.ok(["commit-tree", "-m", "Create the repository", &tree]).await?;
+        for spec in [
+            format!("{commit}:refs/heads/gmulti-create"),
+            ":refs/heads/gmulti-create".into(),
+        ] {
+            let out = git
+                .push()
+                .args(["--no-verify", "--", &url, &spec])
+                .timeout(ctx.timeout().max(std::time::Duration::from_secs(120)))
+                .output()
+                .await?;
+            if !out.ok() {
+                return Err(gm_core::git::git_error("git push", &out.stderr).target(url));
+            }
+        }
+        Ok(repo(&r.name, Some(url), Visibility::Public))
+    }
+
+    async fn list_repos(&self, ctx: &Ctx, limit: usize) -> Result<Vec<RepoInfo>> {
+        list(ctx, None, limit).await
+    }
+
+    async fn repo_info(&self, ctx: &Ctx, name: &str) -> Result<RepoInfo> {
+        let name = name.trim_start_matches("htree://").trim_start_matches("self/");
+        let (owner, short) = match name.split_once('/') {
+            Some((o, n)) => (Some(o), n),
+            None => (None, name),
+        };
+        check_repo_name(short)?;
+        if owner.is_some_and(|o| !o.starts_with("npub1") || !o.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            return Err(GmError::new(ErrorCode::Usage, "use NAME or NPUB/NAME").target(name));
+        }
+        list(ctx, owner, usize::MAX)
+            .await?
+            .into_iter()
+            .find(|r| r.name.rsplit_once('/').is_some_and(|(_, n)| n == short))
+            .ok_or_else(|| no_such_repo(&D, name))
+    }
+
+    fn repo_name(&self, url: &RemoteUrl) -> String {
+        url.as_str().to_owned()
+    }
+}
+
+async fn list(ctx: &Ctx, owner: Option<&str>, limit: usize) -> Result<Vec<RepoInfo>> {
+    // Looking at all relays takes about half a minute.
+    let mut cmd = tool_cmd(ctx, &D)?
+        .arg("repos")
+        .timeout(ctx.timeout().max(std::time::Duration::from_secs(90)));
+    if let Some(o) = owner {
+        cmd = cmd.arg(o);
+    }
+    let out = done(&D, "list the repositories", cmd).await?;
+    Ok(out
+        .text()
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("htree://"))
+        .take(limit)
+        .map(|path| repo(path, Some(format!("htree://{path}")), Visibility::Public))
+        .collect())
+}

@@ -1,7 +1,7 @@
 //! Keeps the generated reference documents equal to the code.
 //! Update them with `GM_UPDATE_DOCS=1 cargo test -p gm-cli --test docs`.
 
-use gm_core::provider::{Capability, Evidence, Kind, Maturity, Support};
+use gm_core::provider::{Capability, Evidence, Feature, Implementation, Kind, Maturity, Verification};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -46,11 +46,21 @@ fn cli_reference_is_current() {
     check("CLI.md", &(out.trim_end().to_owned() + "\n"));
 }
 
-fn mark(s: Support) -> &'static str {
-    match s {
-        Support::Yes => "yes",
-        Support::Partial(_) => "partial",
-        Support::No(_) => "no",
+fn done(i: Implementation) -> &'static str {
+    match i {
+        Implementation::Implemented => "implemented",
+        Implementation::Partial => "partial",
+        Implementation::Missing => "missing",
+        Implementation::Unsupported => "impossible",
+    }
+}
+
+fn checked(v: Verification) -> &'static str {
+    match v {
+        Verification::Service => "service",
+        Verification::Tool => "tool",
+        Verification::Mock => "mock",
+        Verification::None => "untested",
     }
 }
 
@@ -59,43 +69,55 @@ fn provider_tables_are_current() {
     let registry = gm_providers::registry();
     let all: Vec<_> = registry.0.iter().map(|p| p.descriptor()).collect();
     let pacing: Vec<_> = registry.0.iter().map(|p| p.pacing()).collect();
-    let mut o = format!("# Providers and capabilities\n\n{HEAD}");
-    o.push_str("How far each provider was checked:\n\n| Level | Meaning |\n| --- | --- |\n");
-    let level = |e: Evidence| match e {
-        Evidence::LocalRoundTrip => "round trip",
-        Evidence::ToolRun => "tool run",
-        Evidence::SourceRead => "source read",
-        Evidence::DocsOnly => "docs only",
+    let mut o = format!("# Providers and features\n\n{HEAD}");
+    o.push_str(
+        "Two questions are answered separately: what gm can do, and how that was tested.\n\n\
+         | Implementation | Meaning |\n| --- | --- |\n\
+         | implemented | gm does it. A note names conditions that the service sets. |\n\
+         | partial | gm does a part of it. |\n\
+         | missing | It is possible, but gm cannot do it yet. |\n\
+         | impossible | The service has no legitimate way to do it. The reason is given for each provider. |\n\n\
+         | Checked with | Meaning |\n| --- | --- |\n\
+         | service | Seen to work with the real service. |\n\
+         | tool | Seen to work with the real programs on an isolated computer. |\n\
+         | mock | Tested against a substitute that answers like the documentation or the source code says. |\n\
+         | untested | No test at all. |\n\n\
+         Nothing was written to a real service. `gmulti provider verify` does that with a test repository of yours, and \
+         `gmulti provider info` then shows the result.\n",
+    );
+    let count = |f: &dyn Fn(Feature) -> bool| -> usize {
+        all.iter()
+            .map(|d| Capability::ALL.iter().filter(|c| f(d.feature(**c))).count())
+            .sum()
     };
-    for (e, text) in [
-        (
-            Evidence::LocalRoundTrip,
-            "Pushed and restored with the real tool in an isolated environment.",
-        ),
-        (
-            Evidence::ToolRun,
-            "The real tool or public API was run, but nothing was written to the service.",
-        ),
-        (
-            Evidence::SourceRead,
-            "Written from the upstream source code. Not run against the service.",
-        ),
-        (
-            Evidence::DocsOnly,
-            "Written from the service's documentation. Not run against the service; expect surprises.",
-        ),
+    o.push_str("\n| Implementation | Features |\n| --- | --- |\n");
+    for i in [
+        Implementation::Implemented,
+        Implementation::Partial,
+        Implementation::Missing,
+        Implementation::Unsupported,
     ] {
-        let _ = writeln!(o, "| {} | {text} |", level(e));
+        let _ = writeln!(o, "| {} | {} |", done(i), count(&|f| f.implementation == i));
+    }
+    o.push_str("\n| Implemented and checked with | Features |\n| --- | --- |\n");
+    for v in [
+        Verification::Service,
+        Verification::Tool,
+        Verification::Mock,
+        Verification::None,
+    ] {
+        let n = count(&|f| f.implementation != Implementation::Unsupported && f.verification == v);
+        let _ = writeln!(o, "| {} | {n} |", checked(v));
     }
     o.push_str(
-        "\nNo provider was tested by writing to a real account. The table says `partial` where that matters.\n\n## Overview\n\n\
-         | ID | Name | Kind | On by default | Maturity | Public only | Checked |\n| --- | --- | --- | --- | --- | --- | --- |\n",
+        "\n## Overview\n\n\
+         | ID | Name | Kind | On by default | Maturity | Public only | Written from |\n| --- | --- | --- | --- | --- | --- | --- |\n",
     );
     for d in &all {
         let kind = match d.kind {
             Kind::Hosted => "hosted",
             Kind::Decentralized => "decentralised",
-            Kind::Helper => "remote helper",
+            Kind::Helper => "plain Git",
             Kind::Storage => "storage",
         };
         let maturity = if d.maturity == Maturity::Stable {
@@ -103,20 +125,28 @@ fn provider_tables_are_current() {
         } else {
             "experimental"
         };
+        let source = match d.evidence {
+            Evidence::LocalRoundTrip => "a round trip with the real programs",
+            Evidence::ToolRun => "the real program or public API",
+            Evidence::SourceRead => "the source code",
+            Evidence::DocsOnly => "the documentation",
+        };
         let yes = |b| if b { "yes" } else { "no" };
         let _ = writeln!(
             o,
-            "| `{}` | [{}]({}) | {kind} | {} | {maturity} | {} | {} |",
+            "| `{}` | [{}]({}) | {kind} | {} | {maturity} | {} | {source} |",
             d.id,
             d.name,
             d.homepage,
             yes(d.default_enabled),
             yes(d.public_only),
-            level(d.evidence)
         );
     }
-    o.push_str("\n## Capabilities\n\nReasons for `partial` and `no` are listed below for each provider.\n");
-    for group in Capability::ALL.chunks(9) {
+    o.push_str(
+        "\n## Features\n\nA cell says how an implemented feature was checked. `-` means impossible; `partial` and \
+         `missing` would be written out.\n",
+    );
+    for group in Capability::ALL.chunks(7) {
         let _ = write!(o, "\n| ID |");
         for c in group {
             let _ = write!(o, " {} |", c.as_str());
@@ -125,7 +155,13 @@ fn provider_tables_are_current() {
         for d in &all {
             let _ = write!(o, "| `{}` |", d.id);
             for c in group {
-                let _ = write!(o, " {} |", mark(d.support(*c)));
+                let f = d.feature(*c);
+                let cell = match f.implementation {
+                    Implementation::Implemented => checked(f.verification),
+                    Implementation::Unsupported => "-",
+                    other => done(other),
+                };
+                let _ = write!(o, " {cell} |");
             }
             o.push('\n');
         }
@@ -137,18 +173,18 @@ fn provider_tables_are_current() {
             let _ = writeln!(o, "- Hosts: {}", d.hosts.join(", "));
         }
         if !d.schemes.is_empty() {
-            let _ = writeln!(
-                o,
-                "- URL schemes: {}",
-                d.schemes
-                    .iter()
-                    .map(|s| format!("`{s}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            let list: Vec<String> = d.schemes.iter().map(|s| format!("`{s}`")).collect();
+            let _ = writeln!(o, "- URL schemes: {}", list.join(", "));
         }
         for t in d.tools {
-            let _ = writeln!(o, "- Needs `{}`: {}", t.name, t.install);
+            let _ = write!(o, "- Needs `{}`", t.name);
+            if !t.minimum.is_empty() {
+                let _ = write!(o, " {} or later", t.minimum);
+            }
+            if !t.tested.is_empty() {
+                let _ = write!(o, " (tested: {})", t.tested);
+            }
+            let _ = writeln!(o, ": {}", t.install);
         }
         if let Some(t) = d.token {
             let _ = writeln!(o, "- Token: {} (or the variable `{}`)", t.help, t.env);
@@ -174,18 +210,25 @@ fn provider_tables_are_current() {
         for n in d.notes {
             let _ = writeln!(o, "- {n}");
         }
-        let mut reasons: Vec<(&str, &str, Vec<&str>)> = vec![];
+        let mut notes: Vec<(Implementation, &str, Vec<&str>)> = vec![];
         for c in Capability::ALL {
-            let s = d.support(*c);
-            if let Support::Partial(why) | Support::No(why) = s {
-                match reasons.iter_mut().find(|r| r.0 == mark(s) && r.1 == why) {
-                    Some(r) => r.2.push(c.as_str()),
-                    None => reasons.push((mark(s), why, vec![c.as_str()])),
-                }
+            let f = d.feature(*c);
+            if f.note.is_empty() {
+                continue;
+            }
+            match notes.iter_mut().find(|r| r.0 == f.implementation && r.1 == f.note) {
+                Some(r) => r.2.push(c.as_str()),
+                None => notes.push((f.implementation, f.note, vec![c.as_str()])),
             }
         }
-        for (support, why, names) in reasons {
-            let _ = writeln!(o, "- `{}` {support}: {why}", names.join("`, `"));
+        // First what works, then what cannot.
+        notes.sort_by_key(|r| r.0);
+        for (i, why, names) in notes {
+            let mark = match i {
+                Implementation::Implemented => "",
+                other => &format!(" {}", done(other)),
+            };
+            let _ = writeln!(o, "- `{}`{mark}: {why}", names.join("`, `"));
         }
     }
     o.push_str("\n## Not separate providers\n\n| Name | Reason |\n| --- | --- |\n");

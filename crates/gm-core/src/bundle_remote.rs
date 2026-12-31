@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const SCHEME: &str = "rclone-bundle";
-const MANIFEST: &str = "gm-manifest.json";
+pub const MANIFEST: &str = "gm-manifest.json";
 /// Above this size the upload is checked by size only instead of being downloaded again.
 const READ_BACK: u64 = 256 << 20;
 
@@ -164,6 +164,29 @@ impl Remote {
             Some(3 | 4) => Ok(None),
             _ => Err(self.fail("read the backup manifest", &out.stderr)),
         }
+    }
+
+    /// Creates the directory. Storage without directories does nothing.
+    pub async fn make(&self) -> Result<()> {
+        let out = self
+            .cmd()
+            .arg("mkdir")
+            .arg(self.at("").trim_end_matches('/'))
+            .output()
+            .await?;
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(self.fail("create the directory", &out.stderr))
+        }
+    }
+
+    pub async fn is_empty(&self) -> Result<bool> {
+        Ok(self.files().await?.is_empty())
+    }
+
+    pub async fn size(&self) -> Result<u64> {
+        Ok(self.files().await?.values().sum())
     }
 
     /// Names and sizes of the stored files.

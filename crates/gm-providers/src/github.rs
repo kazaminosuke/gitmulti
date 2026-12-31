@@ -1,6 +1,6 @@
 //! GitHub through the official `gh` CLI, which keeps the credential.
 
-use crate::{check_repo_name, tool, tool_cmd, tool_error, tool_json};
+use crate::{SERVER_ACCOUNT, check_repo_name, done, tool, tool_cmd, tool_error, tool_json};
 use async_trait::async_trait;
 use gm_core::config::Visibility;
 use gm_core::exec::Output;
@@ -10,9 +10,6 @@ use gm_core::{Ctx, ErrorCode, GmError, Result};
 use serde_json::Value;
 
 pub struct GitHub;
-
-const SUBSTITUTE: Support = Support::Partial("uses gh; tested with a substitute gh, not on GitHub");
-const TRANSPORT: Support = Support::Partial("standard Git transport; not tested with an account");
 
 static D: Descriptor = Descriptor {
     id: "github",
@@ -25,10 +22,10 @@ static D: Descriptor = Descriptor {
     hosts: &["github.com", "ssh.github.com"],
     schemes: &[],
     homepage: "https://github.com",
-    tools: &[Tool {
-        name: "gh",
-        install: "pacman -S github-cli, or https://cli.github.com",
-    }],
+    // `gh auth status --json` exists since 2.81.
+    tools: &[
+        Tool::new("gh", "pacman -S github-cli, or https://cli.github.com").version(&["--version"], "2.81.0", "2.106.0"),
+    ],
     token: None,
     limits: Limits {
         max_push_bytes: Some(2 << 30),
@@ -36,37 +33,15 @@ static D: Descriptor = Descriptor {
         max_repo_bytes: None,
         note: "GitHub blocks files above 100 MiB and pushes above 2 GiB; larger files need Git LFS",
     },
-    capabilities: &[
-        (Capability::AuthStatus, Support::Yes),
-        (
-            Capability::Login,
-            Support::Partial("starts `gh auth login`; the interactive part was not tested"),
-        ),
-        (
-            Capability::Logout,
-            Support::Partial("run `gh auth logout`; gm does not remove credentials that gh owns"),
-        ),
-        (Capability::Identities, SUBSTITUTE),
-        (
-            Capability::IdentityExport,
-            Support::No("accounts are managed by GitHub; there is no key to export"),
-        ),
-        (Capability::RepoCreate, SUBSTITUTE),
-        (Capability::RepoList, SUBSTITUTE),
-        (Capability::RepoInfo, SUBSTITUTE),
-        (Capability::Clone, Support::Yes),
-        (Capability::Fetch, Support::Yes),
-        (Capability::Push, TRANSPORT),
-        (Capability::ForcePush, TRANSPORT),
-        (Capability::BranchCreate, TRANSPORT),
-        (Capability::BranchDelete, TRANSPORT),
-        (Capability::Tags, TRANSPORT),
-        (Capability::PrivateRepos, SUBSTITUTE),
-        (
-            Capability::Lfs,
-            Support::Partial("Git LFS uploads the files; gm does not scan or copy them"),
-        ),
-    ],
+    features: |c| match c {
+        Capability::AuthStatus => Feature::TOOL,
+        Capability::Clone | Capability::Fetch => Feature::SERVICE.note("checked with public repositories"),
+        Capability::Login => Feature::MOCK
+            .note("starts `gh auth login`, or gives a token from standard input to `gh`, which keeps the credential"),
+        Capability::Logout => Feature::MOCK.note("`gh auth logout` for the active account"),
+        Capability::IdentityCreate | Capability::IdentityExport | Capability::IdentityImport => SERVER_ACCOUNT,
+        _ => Feature::MOCK,
+    },
     notes: &[
         "A backup repository on GitHub runs the workflows that it receives. Turn Actions off in its settings.",
         "Git over HTTPS needs a credential helper; `gh auth setup-git` configures one.",
@@ -157,18 +132,26 @@ impl Provider for GitHub {
     }
 
     async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
-        if token.is_some() {
-            return Err(D
-                .unsupported(Capability::Login)
-                .cause("gh owns the GitHub credential")
-                .hint("pass the token to `gh auth login --with-token` yourself"));
+        let start = ["auth", "login", "--hostname", "github.com"];
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            let cmd = tool_cmd(ctx, &D)?
+                .args(start)
+                .arg("--with-token")
+                .stdin(format!("{}\n", token.expose()));
+            done(&D, "log in", cmd).await?;
+            return Ok(LoginOutcome::Done(self.auth_status(ctx).await?));
         }
-        Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.args([
-            "auth",
-            "login",
-            "--hostname",
-            "github.com",
-        ])))
+        Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.args(start)))
+    }
+
+    async fn logout(&self, ctx: &Ctx) -> Result<String> {
+        let status = self.auth_status(ctx).await?;
+        let Some(user) = status.account else {
+            return Err(GmError::new(ErrorCode::AuthRequired, "gh has no active account on github.com").target(D.id));
+        };
+        let cmd = tool_cmd(ctx, &D)?.args(["auth", "logout", "--hostname", "github.com", "--user", &user]);
+        done(&D, "log out", cmd).await?;
+        Ok(format!("gh removed the login of {user}."))
     }
 
     async fn identities(&self, ctx: &Ctx) -> Result<Vec<Identity>> {
@@ -254,14 +237,5 @@ impl Provider for GitHub {
             return Err(failure("read the repository", &out));
         }
         Ok(info(&tool_json(&D, &out)?))
-    }
-
-    async fn check(&self, ctx: &Ctx) -> Result<Vec<String>> {
-        let s = self.auth_status(ctx).await?;
-        Ok(vec![format!(
-            "gh account: {} ({})",
-            s.account.as_deref().unwrap_or("none"),
-            if s.authenticated { "valid" } else { "not usable" }
-        )])
     }
 }

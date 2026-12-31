@@ -10,6 +10,8 @@ use crate::exec::{Cmd, which};
 use crate::fsutil;
 use crate::git::{Git, Repo};
 use crate::lfs::{self, LfsFile};
+use crate::remote_url::RemoteUrl;
+use crate::stage;
 use crate::unpack::{self, Reason};
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
@@ -814,7 +816,19 @@ async fn lfs_files(
     } = &r.lfs
     {
         let missing: Vec<LfsFile> = pointers.values().map(|(f, _)| f.clone()).collect();
-        if let Err(e) = lfs::fetch(&repo.git, &store, lfs::Server::Remote(remote), &missing).await {
+        // git-lfs cannot read a primary that is storage or stands behind a Git helper.
+        let url = repo.remote_url(remote).await.ok();
+        let url = url
+            .and_then(|u| RemoteUrl::parse(&u, &work.ctx.config.security.allowed_schemes).ok())
+            .filter(stage::is_stored);
+        let got = match &url {
+            Some(u) => match stage::Storage::new(work.ctx, u).await {
+                Ok(s) => s.download_lfs(&repo.git, &store, &missing).await.map(drop),
+                Err(e) => Err(e),
+            },
+            None => lfs::fetch(&repo.git, &store, lfs::Server::Remote(remote), &missing).await,
+        };
+        if let Err(e) = got {
             report
                 .warnings
                 .push(format!("Git LFS files could not be fetched from {remote}: {e}"));

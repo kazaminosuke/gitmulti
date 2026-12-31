@@ -19,6 +19,8 @@ pub struct Ctx {
     pub non_interactive: bool,
     /// `(host, provider id)` pairs whose Git credentials come from GM.
     pub token_hosts: Vec<(String, String)>,
+    /// Variables for the Git helpers of the enabled providers.
+    pub tool_env: Vec<(String, String)>,
     /// Hands tokens from the environment to the credential helper.
     pub token_relay: Option<Arc<crate::relay::Relay>>,
 }
@@ -37,6 +39,7 @@ impl Ctx {
             helper_exe: None,
             non_interactive: true,
             token_hosts: vec![],
+            tool_env: vec![],
             token_relay: None,
         }
     }

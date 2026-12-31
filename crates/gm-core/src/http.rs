@@ -95,6 +95,9 @@ impl Api {
         self.send(Method::POST, path, Some(body)).await
     }
 
+    pub async fn put(&self, path: &str, body: Value) -> Result<Reply> {
+        self.send(Method::PUT, path, Some(body)).await
+    }
     pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Reply> {
         if let Some(c) = &self.cooldown {
             c.check()?;

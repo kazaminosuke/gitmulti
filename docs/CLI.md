@@ -883,7 +883,7 @@ Usage: gmulti auth [OPTIONS] <COMMAND>
 Commands:
   status  Show whether credentials work
   login   Store a token, or start the official tool's login
-  logout  Remove a token that gm stored. Credentials of other tools and identities stay
+  logout  Remove gm's token, or end the session of the official tool. Private identity keys stay
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -948,7 +948,7 @@ Options:
           Read the token from standard input
 
       --account <ACCOUNT>
-          Account name for the stored token. Some services use it as the user name
+          Account name for the login. Some services use it as the user name
 
       --non-interactive
           Never ask questions. Confirmations are still required and must be given with --confirm
@@ -965,7 +965,7 @@ Options:
 #### `gmulti auth logout`
 
 ```text
-Remove a token that gm stored. Credentials of other tools and identities stay
+Remove gm's token, or end the session of the official tool. Private identity keys stay
 
 Usage: gmulti auth logout [OPTIONS] <PROVIDER>
 
@@ -999,6 +999,9 @@ Usage: gmulti account [OPTIONS] <COMMAND>
 Commands:
   list    List public account names and identities (npub, DID, user name)
   use     Select which stored account gm uses for a provider
+  create  Create a new identity on networks where a key is the account. Never replaces one
+  import  Take over an identity from a file that `gmulti account export` or the official tool wrote.
+          Never replaces one
   export  Write a private identity to a new file. The file is a secret
   help    Print this message or the help of the given subcommand(s)
 
@@ -1075,6 +1078,79 @@ Options:
           Print help
 ```
 
+#### `gmulti account create`
+
+```text
+Create a new identity on networks where a key is the account. Never replaces one
+
+Usage: gmulti account create [OPTIONS] <PROVIDER>
+
+Arguments:
+  <PROVIDER>
+
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --name <NAME>
+          Name for the identity. Many networks publish it
+
+      --email <EMAIL>
+          Email address, for networks that write one into the identity. It is public
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+      --passphrase-stdin
+          Read a passphrase that protects the key from standard input
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti account import`
+
+```text
+Take over an identity from a file that `gmulti account export` or the official tool wrote. Never
+replaces one
+
+Usage: gmulti account import [OPTIONS] --from <FILE> <PROVIDER>
+
+Arguments:
+  <PROVIDER>
+
+
+Options:
+      --from <FILE>
+
+
+      --json
+          Print one JSON document on standard output
+
+      --name <NAME>
+          Name under which the tool stores the identity
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+      --passphrase-stdin
+          Read the passphrase of the file from standard input
+
+  -h, --help
+          Print help
+```
+
 #### `gmulti account export`
 
 ```text
@@ -1103,6 +1179,9 @@ Options:
 
       --dry-run
           Show what would happen without changing anything
+
+      --passphrase-stdin
+          Read a passphrase for the file from standard input. Some tools export only encrypted keys
 
   -h, --help
           Print help
@@ -1252,11 +1331,13 @@ Show, enable and check providers
 Usage: gmulti provider [OPTIONS] <COMMAND>
 
 Commands:
-  list     List providers and how well each one was tested
-  info     Show capabilities, limits and warnings
+  list     List providers, what gm can do with each one and how that was tested
+  info     Show every feature with its state, the tests, limits and warnings
   enable   Allow gm to use a provider
   disable  Stop gm from using a provider. Nothing is deleted
-  check    Check tools and credentials of a provider
+  setup    Show what is missing before a provider works, and how to get it. Changes nothing
+  verify   Test a provider with the real service, in a repository that exists only for this test
+  check    Like `setup --online` for one provider, but fails when something is missing
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1278,7 +1359,7 @@ Options:
 #### `gmulti provider list`
 
 ```text
-List providers and how well each one was tested
+List providers, what gm can do with each one and how that was tested
 
 Usage: gmulti provider list [OPTIONS]
 
@@ -1301,7 +1382,7 @@ Options:
 #### `gmulti provider info`
 
 ```text
-Show capabilities, limits and warnings
+Show every feature with its state, the tests, limits and warnings
 
 Usage: gmulti provider info [OPTIONS] <PROVIDER>
 
@@ -1379,10 +1460,92 @@ Options:
           Print help
 ```
 
+#### `gmulti provider setup`
+
+```text
+Show what is missing before a provider works, and how to get it. Changes nothing
+
+Usage: gmulti provider setup [OPTIONS] [PROVIDER]
+
+Arguments:
+  [PROVIDER]
+          Default: every enabled provider
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --online
+          Also ask the service whether the login works
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti provider verify`
+
+```text
+Test a provider with the real service, in a repository that exists only for this test
+
+gm pushes, clones, replaces and deletes in the repository that you name, and nowhere else. It
+refuses a repository that has any other content. One repository is enough: every run uses it again.
+
+Usage: gmulti provider verify [OPTIONS] <PROVIDER>
+
+Arguments:
+  <PROVIDER>
+
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --repo <URL>
+          An empty repository, or the one of an earlier test
+
+      --create <NAME>
+          Create the test repository, or use it again if it exists
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+      --private
+
+
+      --public
+
+
+      --unlisted
+          Readable by everyone who has the link
+
+      --own-identity
+          Sign the test commits with your own name and email, for services that refuse unknown ones
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  gmulti provider verify gitgud --create gmulti-verify
+  gmulti provider verify generic --repo ssh://me@example.org/~/gmulti-verify.git
+```
+
 #### `gmulti provider check`
 
 ```text
-Check tools and credentials of a provider
+Like `setup --online` for one provider, but fails when something is missing
 
 Usage: gmulti provider check [OPTIONS] <PROVIDER>
 

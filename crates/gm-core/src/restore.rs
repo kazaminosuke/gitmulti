@@ -34,7 +34,8 @@ pub struct RestoredDir {
 
 /// Where the files behind Git LFS pointers can be found.
 pub(crate) enum LfsSource<'a> {
-    Storage(&'a bundle_remote::Remote),
+    Bundles(&'a bundle_remote::Remote),
+    Storage(&'a stage::Storage),
     Git(&'a RemoteUrl),
     Nowhere,
 }
@@ -59,7 +60,8 @@ pub(crate) async fn fetch_lfs(
         return Ok((0, warnings));
     }
     let problem = match source {
-        LfsSource::Storage(remote) => remote.download_lfs(store, &files).await.err(),
+        LfsSource::Bundles(remote) => remote.download_lfs(store, &files).await.err(),
+        LfsSource::Storage(storage) => storage.download_lfs(git, store, &files).await.err(),
         LfsSource::Git(url) => lfs::fetch(git, store, lfs::Server::Url(url), &files).await.err(),
         LfsSource::Nowhere => None,
     };
@@ -305,7 +307,7 @@ pub async fn from_remote(
         unbundle(&repo.git, &file).await?;
         let tip = [oid.clone()];
         let store = lfs::store(repo).await?;
-        let (_, notes) = fetch_lfs(&repo.git, &store, &tip, &LfsSource::Storage(&remote)).await?;
+        let (_, notes) = fetch_lfs(&repo.git, &store, &tip, &LfsSource::Bundles(&remote)).await?;
         let mut r = create_branch(repo, label, original, oid, branch).await?;
         r.warnings.extend(notes);
         return Ok(r);
@@ -377,7 +379,7 @@ pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>
     let git = Git::new(ctx, std::env::current_dir()?)?;
     let remote = bundle_remote::Remote::new(ctx, url)?;
     let (bundle, entry) = remote.download(ctx, &git, work.path(), file).await?;
-    let source = LfsSource::Storage(&remote);
+    let source = LfsSource::Bundles(&remote);
     bundle_to_dir(ctx, &bundle, &entry.refs, dir, &url.display(), source).await
 }
 

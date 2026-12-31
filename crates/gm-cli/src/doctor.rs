@@ -5,7 +5,7 @@ use crate::output::{Reply, row, table};
 use gm_core::exec::which;
 use gm_core::git::{Git, MIN_VERSION, Repo};
 use gm_core::journal::{self, Status};
-use gm_core::provider::is_enabled;
+use gm_core::provider::{StepStatus, is_enabled};
 use gm_core::sync::{TargetStatus, load_state};
 use gm_core::{ErrorCode, GmError, Result};
 use serde::Serialize;
@@ -253,27 +253,25 @@ pub async fn run(app: &App, online: bool) -> Result<Reply> {
         if !is_enabled(ctx, d) {
             continue;
         }
-        let missing: Vec<&str> = d
-            .tools
-            .iter()
-            .filter(|t| which(t.name).is_none())
-            .map(|t| t.name)
-            .collect();
         let name = format!("provider {}", d.id);
-        if !missing.is_empty() {
-            r.add(
-                "warning",
-                &name,
-                format!("not installed: {}", missing.join(", ")),
-                Some(d.tools[0].install),
-            );
-        } else if online {
-            match p.check(ctx).await {
-                Ok(lines) => r.add("ok", &name, lines.join("; "), None),
-                Err(e) => r.failed("warning", &name, &e),
-            }
-        } else {
-            r.add("ok", &name, "ready (use --online to test the connection)", None);
+        let s = gm_core::setup::inspect(ctx, p.as_ref(), online).await;
+        // What is fine fits on one line, and every problem gets its own.
+        let fine: Vec<String> = s
+            .steps
+            .iter()
+            .filter(|x| x.status != StepStatus::Todo && x.name != "enabled")
+            .map(|x| format!("{}: {}", x.name, x.detail))
+            .collect();
+        if s.ready {
+            let text = if fine.is_empty() {
+                "ready".into()
+            } else {
+                fine.join("; ")
+            };
+            r.add("ok", &name, text, None);
+        }
+        for x in s.steps.iter().filter(|x| x.status == StepStatus::Todo) {
+            r.add("warning", &name, format!("{}: {}", x.name, x.detail), x.fix.as_deref());
         }
     }
 

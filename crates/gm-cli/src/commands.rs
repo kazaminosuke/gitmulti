@@ -3,6 +3,7 @@
 use crate::App;
 use crate::args::*;
 use crate::output::{self, Reply, row, short, table};
+use crate::providers::{self, need_flag};
 use crate::{delegate, doctor};
 use gm_core::archive;
 use gm_core::backup;
@@ -13,15 +14,12 @@ use gm_core::git::{Git, Repo};
 use gm_core::journal::{self, Operation};
 use gm_core::paths::validate_name;
 use gm_core::policy;
-use gm_core::provider::{
-    Capability, CreateRepo, Descriptor, LoginOutcome, Provider, RepoInfo, Support, is_enabled, require_enabled,
-};
+use gm_core::provider::{Capability, CreateRepo, Provider, RepoInfo, is_enabled, require_enabled};
 use gm_core::push::{self, PushOutcome, PushRequest};
 use gm_core::rebuild::{self, RebuildRequest};
 use gm_core::remote_url::RemoteUrl;
 use gm_core::restore;
 use gm_core::scan;
-use gm_core::secretstore::{Secret, token_key};
 use gm_core::sync::{self, SyncReport, SyncRequest, TargetStatus};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
@@ -45,10 +43,10 @@ pub async fn dispatch(app: &App, command: Command) -> Result<Reply> {
         Command::Restore(a) => restore_command(app, a).await,
         Command::History { command, limit } => history(app, command, limit).await,
         Command::Config(c) => config_command(app, c).await,
-        Command::Auth(c) => auth(app, c).await,
-        Command::Account(c) => account(app, c).await,
+        Command::Auth(c) => providers::auth(app, c).await,
+        Command::Account(c) => providers::account(app, c).await,
         Command::Repo(c) => repo_command(app, c).await,
-        Command::Provider(c) => provider(app, c).await,
+        Command::Provider(c) => providers::provider(app, c).await,
         Command::Backup(c) => backup_command(app, c).await,
         Command::Primary(c) => primary_command(app, c).await,
         Command::Doctor { online } => doctor::run(app, online).await,
@@ -439,7 +437,8 @@ async fn restore_command(app: &App, a: RestoreArgs) -> Result<Reply> {
     }
     let remote = a.from_remote.as_deref().unwrap_or_default();
     let repo = Repo::discover(ctx, &app.cwd).await;
-    let (url, _) = any_url(app, repo.as_ref().ok(), remote).await?;
+    let (url, provider) = any_url(app, repo.as_ref().ok(), remote).await?;
+    provider.before_read(ctx, &url).await?;
     match to {
         Some(dir) if url.scheme == gm_core::bundle_remote::SCHEME => Ok(restored_dir(
             &restore::remote_bundle_to_dir(ctx, &url, None, &dir).await?,
@@ -566,7 +565,7 @@ fn purged(app: &App, repo: &Repo) -> Result<Reply> {
     Ok(Reply::new(json!({ "purged": list, "released": t.released }), text))
 }
 
-fn word(v: &impl serde::Serialize) -> String {
+pub fn word(v: &impl serde::Serialize) -> String {
     serde_json::to_value(v)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -694,7 +693,7 @@ fn config_in<T: Versioned>(app: &App, path: &Path, c: ConfigCommand) -> Result<R
     }
 }
 
-fn selected(app: &App, id: Option<&str>) -> Result<Vec<Arc<dyn Provider>>> {
+pub fn selected(app: &App, id: Option<&str>) -> Result<Vec<Arc<dyn Provider>>> {
     match id {
         Some(id) => {
             let p = app.registry.get(id)?;
@@ -708,272 +707,6 @@ fn selected(app: &App, id: Option<&str>) -> Result<Vec<Arc<dyn Provider>>> {
             .filter(|p| is_enabled(&app.ctx, p.descriptor()))
             .cloned()
             .collect()),
-    }
-}
-
-fn supports(d: &Descriptor, c: Capability) -> bool {
-    !matches!(d.support(c), Support::No(_))
-}
-
-fn save_account(app: &App, provider: &str, account: Option<String>) -> Result<()> {
-    config::update::<GlobalConfig, _>(&app.ctx.paths.global_config(), |c| {
-        c.providers.entry(provider.into()).or_default().account = account;
-        Ok(())
-    })
-}
-
-async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
-    match c {
-        AuthCommand::Status { provider } => {
-            let one = provider.is_some();
-            let mut list = vec![];
-            let mut rows = vec![row(["PROVIDER", "LOGGED IN", "ACCOUNT", "MANAGED BY", "DETAIL"])];
-            let mut bad = false;
-            for p in selected(app, provider.as_deref())? {
-                let d = p.descriptor();
-                if !supports(d, Capability::AuthStatus) {
-                    if one {
-                        return Err(d.unsupported(Capability::AuthStatus));
-                    }
-                    continue;
-                }
-                match p.auth_status(&app.ctx).await {
-                    Ok(s) => {
-                        bad |= !s.authenticated;
-                        rows.push(row([
-                            d.id,
-                            if s.authenticated { "yes" } else { "no" },
-                            s.account.as_deref().unwrap_or("-"),
-                            &s.managed_by,
-                            s.detail.as_deref().unwrap_or(""),
-                        ]));
-                        list.push(json!({ "provider": d.id, "status": s, "error": null }));
-                    }
-                    Err(e) if !one => {
-                        rows.push(row([d.id, "unknown", "-", "-", &e.message]));
-                        list.push(json!({ "provider": d.id, "status": null, "error": e }));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let mut reply = Reply::new(json!({ "providers": list }), table(&rows));
-            if one && bad {
-                reply.error =
-                    Some(GmError::new(ErrorCode::AuthRequired, "not logged in").hint("run `gm auth login <provider>`"));
-            }
-            Ok(reply)
-        }
-        AuthCommand::Login {
-            provider,
-            token_stdin,
-            account,
-        } => {
-            let p = app.registry.get(&provider)?;
-            let d = p.descriptor();
-            require_enabled(&app.ctx, d)?;
-            d.require(Capability::Login)?;
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("log in to {}", d.name)));
-            }
-            let mut ctx = app.ctx.clone();
-            if let Some(a) = &account {
-                ctx.config.providers.entry(d.id.into()).or_default().account = Some(a.clone());
-            }
-            let token = match d.token {
-                Some(_) if token_stdin => {
-                    let mut s = String::new();
-                    std::io::stdin().take(64 << 10).read_to_string(&mut s)?;
-                    Some(Secret::new(s))
-                }
-                Some(t) if app.can_ask() => {
-                    eprintln!("Create a token: {}", t.help);
-                    Some(Secret::new(rpassword::prompt_password("Token (not shown): ")?))
-                }
-                Some(t) => {
-                    return Err(GmError::new(ErrorCode::Usage, "no token was given").hint(format!(
-                        "pipe it in with --token-stdin; never pass a token as an argument. {}",
-                        t.help
-                    )));
-                }
-                None if token_stdin => {
-                    return Err(GmError::new(
-                        ErrorCode::Usage,
-                        format!("{} does not use a token", d.name),
-                    ));
-                }
-                None => None,
-            };
-            match p.login(&ctx, token).await? {
-                LoginOutcome::Done(s) => {
-                    save_account(app, d.id, Some(ctx.account(d.id)))?;
-                    let text = format!(
-                        "Logged in to {} as {}. The token is in the system credential store.",
-                        d.name,
-                        s.account.as_deref().unwrap_or("?")
-                    );
-                    Ok(Reply::new(json!({ "provider": d.id, "status": s }), text))
-                }
-                LoginOutcome::RunInteractive(cmd) => {
-                    if !app.can_ask() {
-                        return Err(GmError::new(
-                            ErrorCode::AuthRequired,
-                            format!("{} needs an interactive login", d.name),
-                        )
-                        .hint(format!("a person must run `{}` in a terminal", cmd.display())));
-                    }
-                    let code = cmd.interactive().await?;
-                    if code != 0 {
-                        return err(
-                            ErrorCode::AuthFailed,
-                            format!("the login of {} ended with code {code}", d.name),
-                        );
-                    }
-                    Ok(Reply::new(
-                        json!({ "provider": d.id }),
-                        format!("The official tool finished the login to {}.", d.name),
-                    ))
-                }
-            }
-        }
-        AuthCommand::Logout { provider } => {
-            let p = app.registry.get(&provider)?;
-            let d = p.descriptor();
-            let Some(t) = d.token else {
-                return Err(d.unsupported(Capability::Logout));
-            };
-            let account = app.ctx.account(d.id);
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("remove gm's token for {} ({account})", d.name)));
-            }
-            let removed = app.ctx.secrets.delete(&token_key(d.id, &account))?;
-            save_account(app, d.id, None)?;
-            let mut reply = Reply::new(
-                json!({ "provider": d.id, "account": account, "removed": removed }),
-                if removed {
-                    format!(
-                        "Removed gm's token for {}. Revoke it on the website if it is no longer needed.",
-                        d.name
-                    )
-                } else {
-                    "gm had no token for this account.".into()
-                },
-            );
-            if std::env::var_os(t.env).is_some() {
-                reply
-                    .warnings
-                    .push(format!("{} is still set in the environment", t.env));
-            }
-            Ok(reply)
-        }
-    }
-}
-
-fn need_flag(given: bool, what: &str) -> Result<()> {
-    if given {
-        return Ok(());
-    }
-    Err(GmError::new(
-        ErrorCode::ConfirmationRequired,
-        format!("this writes {what} to a file in readable form"),
-    )
-    .hint("repeat with --confirm-secret-export, then move the file to offline or encrypted storage"))
-}
-
-async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
-    match c {
-        AccountCommand::List { provider } => {
-            let one = provider.is_some();
-            let mut rows = vec![row(["PROVIDER", "ACTIVE", "ACCOUNT", "LABEL"])];
-            let mut list = vec![];
-            for p in selected(app, provider.as_deref())? {
-                let d = p.descriptor();
-                if !supports(d, Capability::Identities) {
-                    if one {
-                        return Err(d.unsupported(Capability::Identities));
-                    }
-                    continue;
-                }
-                match p.identities(&app.ctx).await {
-                    Ok(ids) => {
-                        rows.extend(ids.iter().map(|i| {
-                            row([
-                                d.id,
-                                if i.active { "*" } else { "" },
-                                &i.id,
-                                i.label.as_deref().unwrap_or(""),
-                            ])
-                        }));
-                        list.push(json!({ "provider": d.id, "accounts": ids, "error": null }));
-                    }
-                    Err(e) if !one => list.push(json!({ "provider": d.id, "accounts": [], "error": e })),
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(Reply::new(json!({ "providers": list }), table(&rows)))
-        }
-        AccountCommand::Use { provider, account } => {
-            let p = app.registry.get(&provider)?;
-            let d = p.descriptor();
-            if d.token.is_none() {
-                return Err(GmError::new(
-                    ErrorCode::Unsupported,
-                    format!("gm does not select accounts for {}", d.name),
-                )
-                .hint("use the official tool to switch the account"));
-            }
-            if app.ctx.secrets.get(&token_key(d.id, &account))?.is_none() {
-                return Err(
-                    GmError::new(ErrorCode::NotFound, format!("no token is stored for {account}")).hint(format!(
-                        "run `gm auth login {provider} --account {account} --token-stdin`"
-                    )),
-                );
-            }
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("use {account} for {}", d.name)));
-            }
-            save_account(app, d.id, Some(account.clone()))?;
-            Ok(Reply::new(
-                json!({ "provider": d.id, "account": account }),
-                format!("gm now uses {account} for {}.", d.name),
-            ))
-        }
-        AccountCommand::Export {
-            provider,
-            to,
-            confirm_secret_export,
-        } => {
-            let p = app.registry.get(&provider)?;
-            p.descriptor().require(Capability::IdentityExport)?;
-            need_flag(confirm_secret_export, "a private identity key")?;
-            let to = app.cwd.join(to);
-            if to.exists() {
-                return err(ErrorCode::Rejected, format!("{} already exists", to.display()));
-            }
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("write the identity to {}", to.display())));
-            }
-            // The tool writes the file. In a private directory nobody can read it in between.
-            let work = gm_core::fsutil::WorkDir::new(&app.ctx.paths.cache)?;
-            let draft = work.path().join("identity");
-            p.export_identity(&app.ctx, &draft).await?;
-            // Some tools put more files next to the first one, with a longer name.
-            for entry in std::fs::read_dir(work.path())? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let mut target = to.clone().into_os_string();
-                target.push(name.strip_prefix("identity").unwrap_or(&name));
-                let mut file = gm_core::fsutil::create_private(target.as_ref())?;
-                std::io::Write::write_all(&mut file, &std::fs::read(entry.path())?)?;
-                file.sync_all()?;
-            }
-            Ok(Reply::new(
-                json!({ "file": to, "secret": true }),
-                format!(
-                    "Wrote the private identity to {}. Whoever has this file is you.",
-                    to.display()
-                ),
-            ))
-        }
     }
 }
 
@@ -1132,159 +865,6 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
             ))
         }
     }
-}
-
-fn support_json(s: Support) -> Value {
-    serde_json::to_value(s).unwrap_or(Value::Null)
-}
-
-fn provider_json(app: &App, p: &dyn Provider) -> Value {
-    let d = p.descriptor();
-    let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
-    v["enabled"] = json!(is_enabled(&app.ctx, d));
-    v["pacing"] = json!(p.pacing());
-    v["capabilities"] = Capability::ALL
-        .iter()
-        .map(|c| (c.as_str().to_owned(), support_json(d.support(*c))))
-        .collect::<serde_json::Map<_, _>>()
-        .into();
-    v["tools"] = d
-        .tools
-        .iter()
-        .map(|t| json!({ "name": t.name, "install": t.install, "installed": gm_core::exec::which(t.name).is_some() }))
-        .collect();
-    v
-}
-
-async fn provider(app: &App, c: ProviderCommand) -> Result<Reply> {
-    match c {
-        ProviderCommand::List => {
-            let mut rows = vec![row([
-                "PROVIDER",
-                "NAME",
-                "ENABLED",
-                "MATURITY",
-                "CHECKED BY",
-                "PUBLIC ONLY",
-            ])];
-            let mut list = vec![];
-            for p in &app.registry.0 {
-                let d = p.descriptor();
-                let yes = |b| if b { "yes" } else { "no" };
-                rows.push(row([
-                    d.id,
-                    d.name,
-                    yes(is_enabled(&app.ctx, d)),
-                    &word(&d.maturity),
-                    &word(&d.evidence),
-                    yes(d.public_only),
-                ]));
-                list.push(provider_json(app, p.as_ref()));
-            }
-            let mut text = table(&rows);
-            text.push_str("\nNot included:\n");
-            for n in gm_providers::NOT_INCLUDED {
-                text.push_str(&format!("  {}: {}\n", n.name, n.reason));
-            }
-            Ok(Reply::new(
-                json!({ "providers": list, "not_included": gm_providers::NOT_INCLUDED }),
-                text,
-            ))
-        }
-        ProviderCommand::Info { provider } => {
-            let p = app.registry.get(&provider)?;
-            let d = p.descriptor();
-            let mut s = format!(
-                "{} ({})\n{}\nenabled: {}, maturity: {}, checked by: {}\nlimits: {}\n",
-                d.name,
-                d.id,
-                d.homepage,
-                is_enabled(&app.ctx, d),
-                word(&d.maturity),
-                word(&d.evidence),
-                d.limits.note
-            );
-            if d.public_only {
-                s.push_str("Everything sent here is public and may be permanent.\n");
-            }
-            let pacing = p.pacing();
-            s.push_str(match pacing.after_push {
-                true => "after a push: synchronised when it is enabled as a backup\n",
-                false => "after a push: not synchronised; run `gm sync`\n",
-            });
-            let rows: Vec<_> = Capability::ALL
-                .iter()
-                .map(|c| match d.support(*c) {
-                    Support::Yes => row([c.as_str(), "yes", ""]),
-                    Support::Partial(r) => row([c.as_str(), "partial", r]),
-                    Support::No(r) => row([c.as_str(), "no", r]),
-                })
-                .collect();
-            s.push_str(&table(&rows));
-            for n in d.notes {
-                s.push_str(&format!("- {n}\n"));
-            }
-            for t in d.tools {
-                s.push_str(&format!(
-                    "needs `{}`: {}\n",
-                    t.name,
-                    if gm_core::exec::which(t.name).is_some() {
-                        "installed"
-                    } else {
-                        t.install
-                    }
-                ));
-            }
-            Ok(Reply::new(provider_json(app, p.as_ref()), s))
-        }
-        ProviderCommand::Enable { provider } => switch(app, &provider, true),
-        ProviderCommand::Disable { provider } => switch(app, &provider, false),
-        ProviderCommand::Check { provider } => {
-            let p = app.registry.get(&provider)?;
-            let d = p.descriptor();
-            for t in d.tools {
-                gm_core::exec::require(t.name, t.install)?;
-            }
-            let lines = p.check(&app.ctx).await?;
-            Ok(Reply::new(
-                json!({ "provider": d.id, "checks": lines }),
-                if lines.is_empty() {
-                    "Nothing to check for this provider.".into()
-                } else {
-                    lines.join("\n")
-                },
-            ))
-        }
-    }
-}
-
-fn switch(app: &App, id: &str, on: bool) -> Result<Reply> {
-    let p = app.registry.get(id)?;
-    let d = p.descriptor();
-    if app.global.dry_run {
-        return Ok(Reply::planned(format!(
-            "{} {}",
-            if on { "enable" } else { "disable" },
-            d.name
-        )));
-    }
-    config::update::<GlobalConfig, _>(&app.ctx.paths.global_config(), |c| {
-        c.providers.entry(d.id.into()).or_default().enabled = Some(on);
-        Ok(())
-    })?;
-    let mut reply = Reply::new(
-        json!({ "provider": d.id, "enabled": on }),
-        format!("{} is now {}.", d.name, if on { "enabled" } else { "disabled" }),
-    );
-    if on {
-        if d.public_only {
-            reply
-                .warnings
-                .push("everything sent to this provider is public and may be permanent".into());
-        }
-        reply.warnings.extend(d.notes.iter().map(|n| (*n).to_owned()));
-    }
-    Ok(reply)
 }
 
 struct NewTarget {

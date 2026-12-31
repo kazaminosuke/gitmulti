@@ -22,6 +22,8 @@ pub struct Cmd {
     pub max_output: usize,
     /// Reads standard output and throws it away.
     pub discard: bool,
+    /// The program writes its answer to standard error, so that goes before standard output.
+    pub join: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +55,7 @@ impl Cmd {
             timeout: Duration::from_secs(120),
             max_output: 256 << 20,
             discard: false,
+            join: false,
         }
     }
     pub fn arg(mut self, a: impl AsRef<OsStr>) -> Self {
@@ -91,6 +94,13 @@ impl Cmd {
 
     pub fn stdout_to_null(mut self) -> Self {
         self.discard = true;
+        self
+    }
+
+    /// Puts the unchanged standard error in front of the standard output. For programs that write
+    /// their answer there; `stderr` stays redacted.
+    pub fn join_stderr(mut self) -> Self {
+        self.join = true;
         self
     }
 
@@ -192,7 +202,10 @@ impl Cmd {
         };
         match tokio::time::timeout(self.timeout, work).await {
             Ok(result) => {
-                let (code, stdout, errs) = result?;
+                let (code, mut stdout, errs) = result?;
+                if self.join {
+                    stdout = [errs.as_slice(), &stdout].concat();
+                }
                 let stderr = redact(String::from_utf8_lossy(&errs).trim());
                 tracing::debug!(command = %self.display(), ?code, "done");
                 Ok(Output { code, stdout, stderr })

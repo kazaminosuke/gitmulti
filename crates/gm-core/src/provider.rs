@@ -26,7 +26,7 @@ pub enum Maturity {
     Experimental,
 }
 
-/// The strongest check that was made for this provider. Shown to users as is.
+/// What the code for this provider was written from. [`Verification`] says how it was tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Evidence {
@@ -56,10 +56,13 @@ capabilities! {
     Login => "login",
     Logout => "logout",
     Identities => "identities",
+    IdentityCreate => "identity_create",
     IdentityExport => "identity_export",
+    IdentityImport => "identity_import",
     RepoCreate => "repo_create",
     RepoList => "repo_list",
     RepoInfo => "repo_info",
+    Visibility => "visibility",
     Clone => "clone",
     Fetch => "fetch",
     Push => "push",
@@ -69,13 +72,73 @@ capabilities! {
     Tags => "tags",
     PrivateRepos => "private_repos",
     Lfs => "lfs",
+    Restore => "restore",
 }
 
+/// How much of a feature gm has. It says nothing about tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Implementation {
+    Implemented,
+    /// Something is still missing in gm.
+    Partial,
+    /// Possible, but not written yet.
+    Missing,
+    /// The service offers no legitimate way to do it. The note says why.
+    Unsupported,
+}
+
+/// The strongest test of a feature. It says nothing about completeness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verification {
+    /// Seen to work with the real service.
+    Service,
+    /// Seen to work with the real programs on an isolated computer.
+    Tool,
+    /// Tested against a substitute that answers like the documentation or the source code.
+    Mock,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Feature {
+    pub implementation: Implementation,
+    pub verification: Verification,
+    /// A condition of the service, or the reason why it cannot be done.
+    pub note: &'static str,
+}
+
+impl Feature {
+    pub const SERVICE: Self = Self::checked(Verification::Service);
+    pub const TOOL: Self = Self::checked(Verification::Tool);
+    pub const MOCK: Self = Self::checked(Verification::Mock);
+    pub const UNTESTED: Self = Self::checked(Verification::None);
+
+    const fn checked(verification: Verification) -> Self {
+        Self {
+            implementation: Implementation::Implemented,
+            verification,
+            note: "",
+        }
+    }
+    pub const fn note(self, note: &'static str) -> Self {
+        Self { note, ..self }
+    }
+    pub const fn impossible(reason: &'static str) -> Self {
+        Self {
+            implementation: Implementation::Unsupported,
+            verification: Verification::None,
+            note: reason,
+        }
+    }
+}
+
+/// Whether gm offers a feature at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "support", content = "reason", rename_all = "snake_case")]
 pub enum Support {
     Yes,
-    /// Works with a limitation, or was not verified.
     Partial(&'static str),
     No(&'static str),
 }
@@ -92,6 +155,32 @@ pub struct Limits {
 pub struct Tool {
     pub name: &'static str,
     pub install: &'static str,
+    /// Arguments that print the version. Empty when the program has no such option.
+    pub version_args: &'static [&'static str],
+    /// Older versions lack something that gm uses.
+    pub minimum: &'static str,
+    /// The version that gm was tested with.
+    pub tested: &'static str,
+}
+
+impl Tool {
+    pub const fn new(name: &'static str, install: &'static str) -> Self {
+        Self {
+            name,
+            install,
+            version_args: &[],
+            minimum: "",
+            tested: "",
+        }
+    }
+    pub const fn version(self, args: &'static [&'static str], minimum: &'static str, tested: &'static str) -> Self {
+        Self {
+            version_args: args,
+            minimum,
+            tested,
+            ..self
+        }
+    }
 }
 
 /// Credentials that GM stores itself, as opposed to those of an official CLI.
@@ -122,16 +211,22 @@ pub struct Descriptor {
     pub tools: &'static [Tool],
     pub token: Option<TokenAuth>,
     pub limits: Limits,
-    pub capabilities: &'static [(Capability, Support)],
+    #[serde(skip)]
+    pub features: fn(Capability) -> Feature,
     pub notes: &'static [&'static str],
 }
 
 impl Descriptor {
     pub fn support(&self, capability: Capability) -> Support {
-        self.capabilities
-            .iter()
-            .find(|(c, _)| *c == capability)
-            .map_or(Support::No("not implemented in gm"), |(_, s)| *s)
+        let f = self.feature(capability);
+        match f.implementation {
+            Implementation::Implemented => Support::Yes,
+            Implementation::Partial => Support::Partial(f.note),
+            Implementation::Missing | Implementation::Unsupported => Support::No(f.note),
+        }
+    }
+    pub fn feature(&self, capability: Capability) -> Feature {
+        (self.features)(capability)
     }
     pub fn unsupported(&self, capability: Capability) -> GmError {
         let reason = match self.support(capability) {
@@ -192,6 +287,14 @@ pub struct CreateRepo {
     pub repo_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NewIdentity {
+    pub name: String,
+    pub email: Option<String>,
+    /// Protects the key file, if the network has that.
+    pub passphrase: Option<Secret>,
+}
+
 pub enum LoginOutcome {
     Done(AuthStatus),
     /// The CLI should run this official program with the terminal attached.
@@ -250,11 +353,26 @@ pub trait Provider: Send + Sync {
     async fn login(&self, _ctx: &Ctx, _token: Option<Secret>) -> Result<LoginOutcome> {
         Err(self.descriptor().unsupported(Capability::Login))
     }
+    /// Ends the session of the official tool. Never deletes a key that is the identity itself.
+    /// Returns what happened. Tokens that gm holds are removed by the caller.
+    async fn logout(&self, _ctx: &Ctx) -> Result<String> {
+        Err(self.descriptor().unsupported(Capability::Logout))
+    }
     async fn identities(&self, _ctx: &Ctx) -> Result<Vec<Identity>> {
         Err(self.descriptor().unsupported(Capability::Identities))
     }
+    /// Makes a new identity. Must fail when that would replace one.
+    async fn create_identity(&self, _ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
+        Err(self.descriptor().unsupported(Capability::IdentityCreate))
+    }
+    /// Takes over an identity that [`Provider::export_identity`] wrote. Must fail when that would
+    /// replace one.
+    async fn import_identity(&self, _ctx: &Ctx, _from: &Path, _new: &NewIdentity) -> Result<LoginOutcome> {
+        Err(self.descriptor().unsupported(Capability::IdentityImport))
+    }
     /// Writes the private identity to a new file.
-    async fn export_identity(&self, _ctx: &Ctx, _to: &Path) -> Result<()> {
+    /// `passphrase` protects the file, for tools that export only encrypted keys.
+    async fn export_identity(&self, _ctx: &Ctx, _to: &Path, _passphrase: Option<&Secret>) -> Result<()> {
         Err(self.descriptor().unsupported(Capability::IdentityExport))
     }
     async fn create_repo(&self, _ctx: &Ctx, _request: &CreateRepo) -> Result<RepoInfo> {
@@ -272,14 +390,100 @@ pub trait Provider: Send + Sync {
             return Ok(Visibility::Public);
         }
         match self.descriptor().support(Capability::RepoInfo) {
-            Support::No(_) => Ok(Visibility::Unknown),
+            Support::No(_) => anonymous_visibility(ctx, url).await,
             _ => Ok(self.repo_info(ctx, &self.repo_name(url)).await?.visibility),
         }
     }
-    /// Provider-specific checks for `gm doctor` and `gm provider check`.
-    async fn check(&self, _ctx: &Ctx) -> Result<Vec<String>> {
+    /// Runs before gm clones, fetches or restores. For networks whose Git helper reads only what
+    /// another command brought to this computer.
+    async fn before_read(&self, _ctx: &Ctx, _url: &RemoteUrl) -> Result<()> {
+        Ok(())
+    }
+    /// Whether the login state can be read without asking a server.
+    fn auth_is_local(&self) -> bool {
+        self.descriptor().kind != Kind::Hosted
+    }
+    /// Whether `gm account use` can choose between several identities.
+    fn selects_accounts(&self) -> bool {
+        self.descriptor().token.is_some()
+    }
+    /// Variables that make the official tool and its Git helper use the same settings.
+    fn environment(&self, _ctx: &Ctx) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// What this provider needs besides its programs and an account. Reads only. `online` allows
+    /// a question to the service.
+    async fn diagnose(&self, _ctx: &Ctx, _online: bool) -> Result<Vec<Step>> {
         Ok(vec![])
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Ok,
+    /// Works, but a person should know something.
+    Note,
+    /// Has to be done before the provider works.
+    Todo,
+}
+
+/// One line of a diagnosis.
+#[derive(Debug, Clone, Serialize)]
+pub struct Step {
+    pub name: String,
+    pub status: StepStatus,
+    pub detail: String,
+    /// A command or an action that solves it.
+    pub fix: Option<String>,
+}
+
+impl Step {
+    pub fn ok(name: &str, detail: impl Into<String>) -> Self {
+        Self::with(name, StepStatus::Ok, detail, None)
+    }
+    pub fn note(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::with(name, StepStatus::Note, detail, Some(fix.into()))
+    }
+    pub fn todo(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::with(name, StepStatus::Todo, detail, Some(fix.into()))
+    }
+    fn with(name: &str, status: StepStatus, detail: impl Into<String>, fix: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+            fix,
+        }
+    }
+}
+
+/// Asks a server for the refs without any credential. If it answers, everyone can read them.
+/// Silence proves nothing: the repository can be private, missing or out of reach.
+pub async fn anonymous_visibility(ctx: &Ctx, url: &RemoteUrl) -> Result<Visibility> {
+    if url.scheme != "https" {
+        return Ok(Visibility::Unknown);
+    }
+    // No settings, no helpers and no home directory, where libcurl looks for passwords.
+    let out = crate::exec::Cmd::new(crate::exec::require("git", "https://git-scm.com/downloads")?)
+        .args(["ls-remote", "--quiet", "--", url.as_str()])
+        .env("GIT_DIR", "/dev/null/none")
+        .env("HOME", "/dev/null/none")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .timeout(ctx.timeout())
+        .output()
+        .await?;
+    Ok(if out.ok() {
+        Visibility::Public
+    } else {
+        Visibility::Unknown
+    })
 }
 
 #[derive(Clone)]

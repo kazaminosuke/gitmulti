@@ -515,6 +515,7 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
         env.push((format!("GIT_CONFIG_KEY_{}", start + i), k));
         env.push((format!("GIT_CONFIG_VALUE_{}", start + i), v));
     }
+    env.extend(ctx.tool_env.iter().cloned());
     if let Some(relay) = &ctx.token_relay {
         env.push((crate::relay::ENV.to_owned(), relay.address()));
     }

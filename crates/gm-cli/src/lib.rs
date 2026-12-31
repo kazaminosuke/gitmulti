@@ -6,6 +6,7 @@ mod delegate;
 mod doctor;
 mod logging;
 mod output;
+mod providers;
 
 use args::{Cli, Command};
 use clap::CommandFactory;
@@ -187,6 +188,10 @@ async fn run(cli: Cli) -> Result<Reply> {
     let mut from_environment = vec![];
     for p in &registry.0 {
         let d = p.descriptor();
+        if is_enabled(&ctx, d) {
+            let more = p.environment(&ctx);
+            ctx.tool_env.extend(more);
+        }
         if let Some(t) = d.token
             && is_enabled(&ctx, d)
         {

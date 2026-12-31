@@ -1,0 +1,252 @@
+use crate::*;
+use async_trait::async_trait;
+use gm_core::http::{Api, Auth, segment};
+use serde_json::Value;
+
+pub struct Twigpine;
+
+const NODE: &str = "https://node.twigpine.com";
+
+static D: Descriptor = Descriptor {
+    id: "twigpine",
+    name: "Twigpine (formerly Gitlawb)",
+    kind: Kind::Decentralized,
+    maturity: Maturity::Experimental,
+    evidence: Evidence::ToolRun,
+    default_enabled: false,
+    public_only: false,
+    hosts: &[],
+    schemes: &["twigpine", "gitlawb"],
+    homepage: "https://twigpine.com",
+    tools: &[
+        Tool::new("twigpine", "npm install -g @twigpine/cli").version(&["--version"], "0.10.0", "0.10.1"),
+        Tool::new("git-remote-twigpine", "installed together with twigpine").version(
+            &["--version"],
+            "0.10.0",
+            "0.10.1",
+        ),
+    ],
+    token: None,
+    limits: limits("depends on the node"),
+    features: |c| match c {
+        Capability::AuthStatus
+        | Capability::Identities
+        | Capability::IdentityCreate
+        | Capability::IdentityExport
+        | Capability::IdentityImport => Feature::TOOL,
+        Capability::Login => Feature::MOCK.note("registers your identity at the node"),
+        Capability::RepoList | Capability::RepoInfo | Capability::Visibility => Feature::MOCK,
+        Capability::RepoCreate
+        | Capability::Clone
+        | Capability::Fetch
+        | Capability::Push
+        | Capability::ForcePush
+        | Capability::BranchCreate
+        | Capability::BranchDelete
+        | Capability::Tags
+        | Capability::Restore => Feature::MOCK,
+        Capability::PrivateRepos => Feature::MOCK.note("the operator of the node can read the data"),
+        Capability::Logout => KEY_IS_ACCOUNT,
+        Capability::Lfs => NO_LFS,
+    },
+    notes: &[
+        "Addresses with gitlawb:// need the old program git-remote-gitlawb; twigpine:// with the same path names the same repository.",
+        "providers.twigpine.endpoint selects the node for gm, the twigpine CLI and its Git helper; without it gm uses TWIGPINE_NODE or https://node.twigpine.com.",
+        "The identity is one unencrypted key file (~/.twigpine/identity.pem). Back it up; it cannot be recovered.",
+    ],
+};
+
+fn node(ctx: &Ctx) -> String {
+    let own = std::env::var("TWIGPINE_NODE").ok().filter(|v| !v.is_empty());
+    ctx.endpoint(D.id, own.as_deref().unwrap_or(NODE))
+}
+
+/// The CLI and the Git helper have different defaults, so both always get the same node.
+fn cli(ctx: &Ctx) -> Result<Cmd> {
+    Ok(tool_cmd(ctx, &D)?.env("TWIGPINE_NODE", node(ctx)))
+}
+
+fn info(v: &Value) -> RepoInfo {
+    let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let name = text("name").unwrap_or_default();
+    let owner = text("owner_did").unwrap_or_default();
+    let mut r = repo(
+        format!("{owner}/{name}"),
+        Some(format!("twigpine://{owner}/{name}")),
+        match v["is_public"].as_bool() {
+            Some(true) => Visibility::Public,
+            Some(false) => Visibility::Private,
+            None => Visibility::Unknown,
+        },
+    );
+    r.default_branch = text("default_branch");
+    r
+}
+
+impl Twigpine {
+    async fn me(&self, ctx: &Ctx) -> Result<String> {
+        self.identities(ctx)
+            .await?
+            .into_iter()
+            .next()
+            .map(|i| i.id)
+            .ok_or_else(|| {
+                GmError::new(ErrorCode::AuthRequired, "there is no Twigpine identity")
+                    .hint("run `gm account create twigpine`")
+            })
+    }
+
+    async fn repos(&self, ctx: &Ctx, path: &str) -> Result<Value> {
+        let mut api = Api::new(&node(ctx), Auth::None)?;
+        api.cooldown = Some(gm_core::cooldown::Cooldown::new(ctx, &D));
+        Ok(api.get(path).await?.body)
+    }
+}
+
+/// The node knows owners by the last part of the DID.
+fn short(did: &str) -> &str {
+    did.rsplit(':').next().unwrap_or(did)
+}
+
+#[async_trait]
+impl Provider for Twigpine {
+    fn descriptor(&self) -> &'static Descriptor {
+        &D
+    }
+
+    fn environment(&self, ctx: &Ctx) -> Vec<(String, String)> {
+        vec![("TWIGPINE_NODE".into(), node(ctx))]
+    }
+
+    async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {
+        Ok(key_status(&D, &self.identities(ctx).await?))
+    }
+
+    async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
+        refuse_token(&D, token.as_ref())?;
+        let me = self.me(ctx).await?;
+        done(&D, "register at the node", cli(ctx)?.arg("register")).await?;
+        Ok(LoginOutcome::Done(AuthStatus {
+            authenticated: true,
+            account: Some(me),
+            managed_by: "twigpine".into(),
+            detail: Some(format!("registered at {}", node(ctx))),
+        }))
+    }
+
+    async fn identities(&self, ctx: &Ctx) -> Result<Vec<Identity>> {
+        // `whoami` would ask the node.
+        let out = cli(ctx)?.args(["identity", "show"]).output().await?;
+        if !out.ok() {
+            let e = tool_error(&D, "read the identity", &out);
+            return match e.code {
+                ErrorCode::AuthRequired | ErrorCode::NotFound => Ok(vec![]),
+                _ => Err(e),
+            };
+        }
+        Ok(out
+            .text()
+            .split_whitespace()
+            .find(|w| w.starts_with("did:"))
+            .map(|d| identity(d, None, true))
+            .into_iter()
+            .collect())
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
+        refuse_second(&D, &self.identities(ctx).await?)?;
+        done(&D, "create the identity", cli(ctx)?.args(["identity", "new"])).await?;
+        Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
+    }
+
+    async fn import_identity(&self, ctx: &Ctx, from: &Path, _new: &NewIdentity) -> Result<LoginOutcome> {
+        refuse_second(&D, &self.identities(ctx).await?)?;
+        let cmd = cli(ctx)?.args(["identity", "restore"]).arg(from);
+        done(&D, "import the identity", cmd).await?;
+        Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
+    }
+
+    async fn export_identity(&self, ctx: &Ctx, to: &Path, _phrase: Option<&Secret>) -> Result<()> {
+        let cmd = cli(ctx)?.args(["identity", "backup", "--out"]).arg(to);
+        done(&D, "export the identity", cmd).await?;
+        Ok(())
+    }
+
+    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        let (_, name) = check_repo_name(&r.name)?;
+        let me = self.me(ctx).await?;
+        let mut cmd = cli(ctx)?.args(["repo", "create", name]);
+        if let Some(text) = &r.description {
+            cmd = cmd.args(["--description", text]);
+        }
+        match r.visibility {
+            Visibility::Public => {}
+            Visibility::Private => cmd = cmd.arg("--private"),
+            v => {
+                return Err(GmError::new(
+                    ErrorCode::Unsupported,
+                    format!("Twigpine has no {} repositories", v.as_str()),
+                ));
+            }
+        }
+        done(&D, "create the repository", cmd).await?;
+        Ok(repo(&r.name, Some(format!("twigpine://{me}/{name}")), r.visibility))
+    }
+
+    async fn list_repos(&self, ctx: &Ctx, limit: usize) -> Result<Vec<RepoInfo>> {
+        let me = self.me(ctx).await?;
+        let body = self
+            .repos(ctx, &format!("/api/v1/repos?owner={}", segment(short(&me))))
+            .await?;
+        let list = body.as_array().or_else(|| body["repos"].as_array());
+        Ok(list
+            .ok_or_else(|| unknown_format(&D))?
+            .iter()
+            .take(limit)
+            .map(info)
+            .collect())
+    }
+
+    async fn repo_info(&self, ctx: &Ctx, name: &str) -> Result<RepoInfo> {
+        let name = name.trim_start_matches("twigpine://").trim_start_matches("gitlawb://");
+        let (owner, short_name) = match name.rsplit_once('/') {
+            Some((o, n)) => (o.to_owned(), n),
+            None => (self.me(ctx).await?, name),
+        };
+        check_repo_name(short_name)?;
+        let path = format!("/api/v1/repos/{}/{}", segment(short(&owner)), segment(short_name));
+        let body = self.repos(ctx, &path).await?;
+        Ok(info(if body["repo"].is_object() { &body["repo"] } else { &body }))
+    }
+
+    fn repo_name(&self, url: &RemoteUrl) -> String {
+        url.as_str().to_owned()
+    }
+
+    async fn diagnose(&self, ctx: &Ctx, online: bool) -> Result<Vec<Step>> {
+        let at = node(ctx);
+        if !online {
+            return Ok(vec![Step::ok("node", at)]);
+        }
+        let Ok(me) = self.me(ctx).await else {
+            return Ok(vec![]);
+        };
+        let out = cli(ctx)?.args(["whoami", "--json"]).output().await?;
+        if !out.ok() {
+            return Ok(vec![Step::todo(
+                "node",
+                format!("{at} does not answer"),
+                "check providers.twigpine.endpoint",
+            )]);
+        }
+        Ok(vec![if tool_json(&D, &out)?["registered"] == true {
+            Step::ok("node", format!("{me} is registered at {at}"))
+        } else {
+            Step::todo(
+                "node",
+                format!("the identity is not registered at {at}"),
+                "run `gm auth login twigpine`",
+            )
+        }])
+    }
+}

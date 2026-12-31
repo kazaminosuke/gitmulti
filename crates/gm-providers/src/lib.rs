@@ -1,26 +1,50 @@
 //! Hosting services and storage backends known to gm.
 //!
-//! Every descriptor states what was actually checked. A capability that was only read about
-//! is `Partial`, never `Yes`.
+//! Every descriptor says for each feature whether gm has it, and separately how it was tested.
 
-mod git_only;
+mod freenet;
+mod generic;
 mod github;
+mod gitopia;
+mod gosh;
+mod ipfs;
+mod iris;
+mod keybase;
+mod nostr;
+mod radicle;
 mod rest;
+mod reticulum;
 mod storage;
-mod tools;
+mod tangled;
+mod twigpine;
 
+use gm_core::config::Visibility;
 use gm_core::exec::{Cmd, Output, require};
-use gm_core::provider::{Descriptor, Registry, Support};
+use gm_core::provider::*;
+use gm_core::remote_url::RemoteUrl;
+use gm_core::secretstore::Secret;
 use gm_core::{Ctx, ErrorCode, GmError, Result};
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn registry() -> Registry {
     let mut all: Vec<Arc<dyn gm_core::provider::Provider>> = vec![Arc::new(github::GitHub)];
     all.extend(rest::all());
-    all.extend(tools::all());
+    all.push(Arc::new(tangled::Tangled));
+    all.push(Arc::new(nostr::Nostr));
+    all.push(Arc::new(radicle::Radicle));
+    all.push(Arc::new(twigpine::Twigpine));
+    all.push(Arc::new(iris::Iris));
+    all.push(Arc::new(freenet::Freenet));
+    all.push(Arc::new(keybase::Keybase));
     all.extend(storage::all());
-    all.extend(git_only::all());
+    all.push(Arc::new(generic::GitFlow));
+    all.push(Arc::new(gosh::Gosh));
+    all.push(Arc::new(ipfs::Ipfs));
+    all.push(Arc::new(gitopia::Gitopia));
+    all.push(Arc::new(reticulum::Reticulum));
+    all.push(Arc::new(generic::Generic));
     Registry(all)
 }
 
@@ -50,23 +74,58 @@ pub const NOT_INCLUDED: &[NotIncluded] = &[
     },
 ];
 
-const UNTESTED: Support =
-    Support::Partial("written from the service's documentation and not tested against the service");
+/// Where nobody publishes a fixed limit.
+const NO_LIMITS: Limits = Limits {
+    max_push_bytes: None,
+    max_object_bytes: None,
+    max_repo_bytes: None,
+    note: "no fixed limit is documented",
+};
+const fn limits(note: &'static str) -> Limits {
+    Limits { note, ..NO_LIMITS }
+}
 
-/// Runs an official tool. The caller decides what an unsuccessful exit means.
+const SERVER_ACCOUNT: Feature = Feature::impossible(
+    "the service keeps the account; it has no private key that could be created, moved or exported",
+);
+const KEY_IS_ACCOUNT: Feature = Feature::impossible(
+    "there is no session to end: the key is the identity, and removing it would destroy the account",
+);
+const NO_LFS: Feature = Feature::impossible(
+    "Git LFS needs an HTTPS, SSH or file server next to the repository, and this network carries only Git objects",
+);
+const PUBLIC_ONLY: Feature =
+    Feature::impossible("everything on this network can be read by anyone, and it has no access control");
+
+/// The command for one of the provider's own programs.
+fn program(ctx: &Ctx, d: &'static Descriptor, name: &str) -> Result<Cmd> {
+    let install = d.tools.iter().find(|t| t.name == name).map_or("", |t| t.install);
+    Ok(Cmd::new(require(name, install)?).timeout(ctx.timeout()))
+}
+
+/// Runs the first program of the provider. The caller decides what an unsuccessful exit means.
 async fn tool(ctx: &Ctx, d: &'static Descriptor, args: &[&str]) -> Result<Output> {
     tool_cmd(ctx, d)?.args(args).output().await
 }
 
 fn tool_cmd(ctx: &Ctx, d: &'static Descriptor) -> Result<Cmd> {
-    let t = d.tools.first().expect("tool providers name their tool");
-    let cmd = Cmd::new(require(t.name, t.install)?).timeout(ctx.timeout());
-    Ok(if t.name == "gh" {
+    let cmd = program(ctx, d, d.tools.first().expect("tool providers name their tool").name)?;
+    Ok(if d.id == "github" {
         // The user's variables could send the request to another server or repository.
         cmd.env("GH_HOST", "github.com").env_remove("GH_REPO")
     } else {
         cmd
     })
+}
+
+/// Runs a command that has to succeed.
+async fn done(d: &'static Descriptor, what: &str, cmd: Cmd) -> Result<Output> {
+    let out = cmd.output().await?;
+    if out.ok() {
+        Ok(out)
+    } else {
+        Err(tool_error(d, what, &out))
+    }
 }
 
 fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
@@ -76,38 +135,195 @@ fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
         out.stderr.clone()
     };
     let lower = stderr.to_ascii_lowercase();
-    let code = if [
+    let has = |words: &[&str]| words.iter().any(|n| lower.contains(n));
+    let code = if has(&[
         "not logged in",
         "unauthorized",
+        "http 401",
+        "bad credentials",
         "authentication",
         "profile not found",
         "no identity",
-    ]
-    .iter()
-    .any(|n| lower.contains(n))
-    {
+        "no default identity",
+    ]) {
         ErrorCode::AuthRequired
-    } else if lower.contains("already exists") {
+    } else if has(&["already exists", "refusing to overwrite"]) {
         ErrorCode::Rejected
-    } else if lower.contains("not found") {
+    } else if has(&["not found", "does not exist"]) {
         ErrorCode::NotFound
+    } else if has(&[
+        "connection refused",
+        "timed out",
+        "error sending request",
+        "must be running",
+    ]) {
+        ErrorCode::Network
     } else {
         ErrorCode::ExternalToolFailed
     };
-    GmError::new(code, format!("{} could not {what}", d.name))
+    let e = GmError::new(code, format!("{} could not {what}", d.name))
         .cause(stderr)
-        .target(d.id)
+        .target(d.id);
+    match code {
+        ErrorCode::AuthRequired | ErrorCode::Network => {
+            e.hint(format!("`gm provider setup {}` shows what is missing", d.id))
+        }
+        _ => e,
+    }
+}
+
+fn unknown_format(d: &Descriptor) -> GmError {
+    GmError::new(
+        ErrorCode::ExternalToolFailed,
+        format!("{} printed an unknown format", d.name),
+    )
+    .target(d.id)
+    .hint(format!(
+        "compare the installed version with the tested one in `gm provider setup {}`",
+        d.id
+    ))
 }
 
 fn tool_json(d: &Descriptor, out: &Output) -> Result<serde_json::Value> {
-    serde_json::from_slice(&out.stdout).map_err(|_| {
-        GmError::new(
-            ErrorCode::ExternalToolFailed,
-            format!("{} printed an unknown format", d.name),
+    serde_json::from_slice(&out.stdout).map_err(|_| unknown_format(d))
+}
+
+fn identity(id: impl Into<String>, label: Option<String>, active: bool) -> Identity {
+    Identity {
+        id: id.into(),
+        label,
+        active,
+    }
+}
+
+/// The login state of a network where a key is the account.
+fn key_status(d: &Descriptor, ids: &[Identity]) -> AuthStatus {
+    let active = ids.iter().find(|i| i.active);
+    AuthStatus {
+        authenticated: active.is_some(),
+        account: active.map(|i| i.id.clone()),
+        managed_by: d.tools[0].name.into(),
+        detail: match active {
+            Some(i) => i.label.clone(),
+            None if ids.is_empty() => Some(format!("no identity; `gm account create {}` makes one", d.id)),
+            None => Some("identities exist, but none is active".into()),
+        },
+    }
+}
+
+fn refuse_token(d: &Descriptor, token: Option<&Secret>) -> Result<()> {
+    match token {
+        None => Ok(()),
+        Some(_) => Err(GmError::new(
+            ErrorCode::Usage,
+            format!("{} does not use a token through gm", d.name),
+        )),
+    }
+}
+
+fn need_name(new: &NewIdentity) -> Result<&str> {
+    let n = new.name.as_str();
+    if n.is_empty() || n.starts_with('-') || n.contains(char::is_control) {
+        return Err(GmError::new(ErrorCode::Usage, "this needs a name for the identity")
+            .hint("pass --name <name>; on public networks everyone can read it"));
+    }
+    Ok(n)
+}
+
+/// A new identity must never replace one, whatever the official tool would do.
+fn refuse_second(d: &Descriptor, ids: &[Identity]) -> Result<()> {
+    match ids.first() {
+        None => Ok(()),
+        Some(i) => Err(GmError::new(
+            ErrorCode::Rejected,
+            format!(
+                "{} already has an identity on this computer, and holds only one",
+                d.name
+            ),
         )
-        .target(d.id)
-        .hint("the tool may be older or newer than the version gm was tested with; see `gm provider info`")
+        .target(&i.id)
+        .hint(format!(
+            "it was not changed; `gm account export {} --to <file>` saves it",
+            d.id
+        ))),
+    }
+}
+
+fn need_public(d: &Descriptor, r: &CreateRepo) -> Result<()> {
+    if r.visibility == Visibility::Public {
+        return Ok(());
+    }
+    Err(GmError::new(
+        ErrorCode::VisibilityPolicy,
+        format!("{} can only hold public repositories", d.name),
+    )
+    .hint("pass --public if everything in the repository may be published permanently"))
+}
+
+fn need_dir(d: &Descriptor, r: &CreateRepo) -> Result<std::path::PathBuf> {
+    r.repo_dir.clone().ok_or_else(|| {
+        GmError::new(
+            ErrorCode::NotARepository,
+            format!("{} creates a repository from a local one", d.name),
+        )
+        .hint("run this inside a Git repository that has a commit")
     })
+}
+
+fn repo(name: impl Into<String>, clone_url: Option<String>, visibility: Visibility) -> RepoInfo {
+    RepoInfo {
+        name: name.into(),
+        clone_url,
+        web_url: None,
+        visibility,
+        default_branch: None,
+        size_bytes: None,
+    }
+}
+
+fn no_such_repo(d: &Descriptor, name: &str) -> GmError {
+    GmError::new(ErrorCode::NotFound, format!("{} has no such repository", d.name)).target(name)
+}
+
+/// Writes a secret to a file that nobody else can read, and never over another one.
+fn write_secret(to: &Path, content: &[u8]) -> Result<()> {
+    let mut file = gm_core::fsutil::create_private(to)?;
+    std::io::Write::write_all(&mut file, content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| GmError::new(ErrorCode::InvalidConfig, "HOME is not set"))
+}
+
+/// What Git itself can say about a repository on any server.
+async fn git_info(ctx: &Ctx, d: &'static Descriptor, url: &RemoteUrl) -> Result<RepoInfo> {
+    let git = gm_core::git::Git::new(ctx, std::env::temp_dir())?;
+    let out = git
+        .output(["ls-remote", "--symref", "--", url.as_str(), "HEAD"])
+        .await?;
+    if !out.ok() {
+        return Err(gm_core::git::git_error("git ls-remote", &out.stderr).target(d.id));
+    }
+    let mut info = repo(
+        url.path.clone(),
+        Some(url.as_str().into()),
+        if d.public_only {
+            Visibility::Public
+        } else {
+            anonymous_visibility(ctx, url).await?
+        },
+    );
+    info.default_branch = out
+        .text()
+        .lines()
+        .find_map(|l| l.strip_prefix("ref: refs/heads/")?.split_once('\t'))
+        .map(|(b, _)| b.to_owned());
+    Ok(info)
 }
 
 /// Names go to other programs and into URLs.
@@ -133,8 +349,6 @@ fn check_repo_name(name: &str) -> Result<(Option<&str>, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gm_core::provider::{Capability, Evidence, Maturity};
-    use gm_core::remote_url::RemoteUrl;
 
     #[test]
     fn descriptors_are_consistent() {
@@ -145,24 +359,22 @@ mod tests {
             assert!(ids.insert(d.id), "duplicate {}", d.id);
             gm_core::paths::validate_name("provider", d.id).unwrap();
             for c in Capability::ALL {
-                assert!(
-                    d.capabilities.iter().filter(|(x, _)| x == c).count() == 1,
-                    "{}: {} must be stated once",
-                    d.id,
-                    c.as_str()
-                );
+                let f = d.feature(*c);
+                let at = format!("{}: {}", d.id, c.as_str());
+                match f.implementation {
+                    Implementation::Implemented => assert_ne!(f.verification, Verification::None, "{at} has no test"),
+                    Implementation::Unsupported => {
+                        assert!(f.note.len() > 30, "{at} must say why it is impossible");
+                        assert_eq!(f.verification, Verification::None, "{at}");
+                    }
+                    // The enum has these values so that unfinished work can be named. None is left.
+                    Implementation::Partial | Implementation::Missing => panic!("{at} is unfinished"),
+                }
             }
             if d.default_enabled {
                 assert!(!d.public_only, "{}", d.id);
                 assert_eq!(d.maturity, Maturity::Stable, "{}", d.id);
                 assert_ne!(d.evidence, Evidence::DocsOnly, "{}", d.id);
-            }
-            if d.evidence == Evidence::DocsOnly {
-                assert!(
-                    d.capabilities.iter().all(|(_, s)| *s != Support::Yes),
-                    "{} claims untested features",
-                    d.id
-                );
             }
             if d.public_only {
                 assert!(
@@ -170,6 +382,9 @@ mod tests {
                     "{}",
                     d.id
                 );
+            }
+            for t in d.tools {
+                assert!(!t.install.is_empty(), "{} does not say how to install {}", d.id, t.name);
             }
         }
         assert!(ids.contains("generic"));

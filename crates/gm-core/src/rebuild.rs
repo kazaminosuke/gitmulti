@@ -1,6 +1,5 @@
 //! Fills a new, empty primary repository from a backup, after the old primary was lost.
 
-use crate::bundle_remote::Remote;
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::git::{Refs, Repo, heads_and_tags};
@@ -90,6 +89,7 @@ async fn rebuild(
     let remote = heads_and_tags(&transfer::read_refs(via, &dest).await?)?;
 
     let prefix = &ctx.config.backup.rescue_prefix;
+    r.source_provider.before_read(ctx, &r.source).await?;
     let (left_out, source): (Refs, Refs) = fetch_source(ctx, repo, &r.source)
         .await?
         .into_iter()
@@ -134,7 +134,7 @@ async fn rebuild(
         let store = lfs::store(repo).await?;
         let storage;
         let from = if stage::is_stored(&r.source) {
-            storage = Remote::new(ctx, &r.source)?;
+            storage = stage::Storage::new(ctx, &r.source).await?;
             LfsSource::Storage(&storage)
         } else {
             LfsSource::Git(&r.source)

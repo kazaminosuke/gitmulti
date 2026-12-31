@@ -96,8 +96,16 @@ fn experimental_and_public_providers_are_off_by_default() {
     s.gm(&["auth", "status", "radicle"]).fails(9, "provider_disabled");
     let v = s.gm(&["provider", "enable", "freenet"]).ok();
     assert!(v["warnings"][0].as_str().unwrap().contains("public"));
-    s.gm(&["repo", "create", "x", "--provider", "freenet", "--public"])
-        .fails(9, "unsupported");
+    // It is implemented, and the official program is what is missing here.
+    let v = s
+        .gm(&["repo", "create", "x", "--provider", "freenet", "--public"])
+        .fails(13, "dependency_missing");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("cargo install freenet-git")
+    );
     s.gm(&["provider", "check", "freenet"]).fails(13, "dependency_missing");
     s.gm(&["provider", "info", "nope"]).fails(14, "not_found");
 }
@@ -242,7 +250,7 @@ fn logins_never_take_a_token_from_the_command_line() {
     assert!(v["error"]["hint"].as_str().unwrap().contains("--token-stdin"));
     // The official tool owns this login, and it needs a person.
     s.gm(&["auth", "login", "github"]).fails(3, "auth_required");
-    s.gm(&["auth", "logout", "github"]).fails(9, "unsupported");
+    s.gm(&["auth", "logout", "github"]).fails(3, "auth_required");
     let mock = Mock::new(gitlab);
     s.gm(&["config", "set", "--global", "providers.gitgud.endpoint", &mock.url])
         .ok();
@@ -452,6 +460,8 @@ fn gerrithub_uses_authenticated_paths_and_strips_the_json_prefix() {
             ")]}'\n{\"id\":\"alice%2Fdemo\",\"name\":\"alice/demo\"}".into(),
         ),
         "GET /a/projects/?n=5" => (200, "", ")]}'\n{\"alice/demo\":{\"id\":\"alice%2Fdemo\"}}".into()),
+        "GET /projects/open%2Fdemo" => (200, "", ")]}'\n{\"name\":\"open/demo\"}".into()),
+        "PUT /a/projects/open%2Fdemo" => (201, "", ")]}'\n{}".into()),
         _ => (404, "", "Not found".into()),
     });
     s.gm(&["config", "set", "--global", "providers.gerrithub.account", "alice"])
@@ -470,11 +480,22 @@ fn gerrithub_uses_authenticated_paths_and_strips_the_json_prefix() {
         v["data"]["repository"]["clone_url"],
         "https://review.gerrithub.io/alice/demo"
     );
-    assert_eq!(v["data"]["repository"]["visibility"], "unknown");
+    // Only the owner sees this one. The next one answers without a password.
+    assert_eq!(v["data"]["repository"]["visibility"], "private");
+    let v = s.gm(&["repo", "info", "open/demo", "--provider", "gerrithub"]).ok();
+    assert_eq!(v["data"]["repository"]["visibility"], "public");
+    assert!(
+        !seen(&mock, "GET /projects/open%2Fdemo")
+            .to_lowercase()
+            .contains("authorization")
+    );
     let v = s.gm(&["repo", "list", "--provider", "gerrithub", "--limit", "5"]).ok();
     assert_eq!(v["data"]["repositories"][0]["name"], "alice/demo");
-    s.gm(&["repo", "create", "alice/x", "--provider", "gerrithub"])
+    // The server decides who reads a new project, so gm must not promise a private one.
+    s.gm(&["repo", "create", "open/demo", "--provider", "gerrithub"])
         .fails(9, "unsupported");
+    s.gm(&["repo", "create", "open/demo", "--provider", "gerrithub", "--public"])
+        .ok();
 }
 
 #[test]
@@ -517,20 +538,35 @@ fn gitmoap_looks_up_the_group_and_follows_pages() {
 }
 
 #[test]
-fn smolforge_creates_only_in_the_own_account() {
+fn smolforge_creates_in_the_named_account() {
     let repo = r#"{"name":"demo","visibility":"unlisted","owner":{"username":"alice"}}"#;
     let (s, mock) = hosted("smolforge", move |l, _| match l {
         "GET /api/auth/whoami" => (200, "", r#"{"user":{"username":"alice"}}"#.into()),
         "POST /api/repos" | "GET /api/repos/alice/demo" => (200, "", format!(r#"{{"repository":{repo}}}"#).into()),
         "GET /api/repos" => (200, "", format!(r#"{{"repositories":[{repo}]}}"#).into()),
+        "POST /api/orgs/team/repos" => (
+            200,
+            "",
+            r#"{"repository":{"name":"demo","visibility":"private","owner":{"username":"team"}}}"#.into(),
+        ),
         _ => (404, "", "{}".into()),
     });
     assert_eq!(
         s.gm(&["auth", "status", "smolforge"]).ok()["data"]["providers"][0]["status"]["account"],
         "alice"
     );
+    // Another name is an organisation. It never falls back to the own account.
     s.gm(&["repo", "create", "bob/demo", "--provider", "smolforge"])
-        .fails(9, "unsupported");
+        .fails(14, "not_found");
+    assert!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.starts_with("POST /api/repos"))
+    );
+    let v = s.gm(&["repo", "create", "team/demo", "--provider", "smolforge"]).ok();
+    assert_eq!(v["data"]["repository"]["name"], "team/demo");
     let v = s.gm(&["repo", "create", "alice/demo", "--provider", "smolforge"]).ok();
     assert_eq!(v["data"]["repository"]["name"], "alice/demo");
     assert!(seen(&mock, "POST /api/repos").contains(r#""visibility":"private""#));
@@ -546,23 +582,38 @@ fn smolforge_creates_only_in_the_own_account() {
 }
 
 #[test]
-fn rebasely_refuses_public_creation() {
+fn rebasely_asks_for_the_publication_of_a_new_repository() {
     let (s, mock) = hosted("rebasely", |l, _| match l {
         "GET /user" => (200, "", r#"{"username":"alice"}"#.into()),
         "POST /orgs/team/repos" => (201, "", "{}".into()),
         "GET /repos/team/demo" => (200, "", r#"{"full_name":"team/demo","visibility":"private"}"#.into()),
         _ => (404, "", "{}".into()),
     });
-    s.gm(&["repo", "create", "team/demo", "--provider", "rebasely", "--public"])
-        .fails(9, "unsupported");
-    assert!(mock.requests.lock().unwrap().iter().all(|r| !r.starts_with("POST")));
     let v = s.gm(&["repo", "create", "team/demo", "--provider", "rebasely"]).ok();
+    assert!(mock.requests.lock().unwrap().iter().all(|r| !r.contains("/visibility")));
     assert_eq!(
         v["data"]["repository"]["clone_url"],
         "https://rebasely.com/team/demo.git"
     );
     s.gm(&["repo", "list", "--provider", "rebasely"])
         .fails(9, "unsupported");
+    // The creation worked, so the message must say that the repository exists.
+    let v = s
+        .gm(&["repo", "create", "team/demo", "--provider", "rebasely", "--public"])
+        .fails(14, "not_found");
+    assert!(v["error"]["hint"].as_str().unwrap().contains("exists and is private"));
+    let (s, mock) = hosted("rebasely", |l, _| match l {
+        "POST /orgs/team/repos" => (201, "", "{}".into()),
+        "POST /repos/team/demo/visibility" => (202, "", r#"{"status":"pending"}"#.into()),
+        "GET /repos/team/demo" => (200, "", r#"{"full_name":"team/demo","visibility":"private"}"#.into()),
+        _ => (404, "", "{}".into()),
+    });
+    let v = s
+        .gm(&["repo", "create", "team/demo", "--provider", "rebasely", "--public"])
+        .ok();
+    // An owner still has to approve it, and gm reports what is true now.
+    assert_eq!(v["data"]["repository"]["visibility"], "private");
+    assert!(seen(&mock, "POST /repos/team/demo/visibility").contains(r#""visibility":"public""#));
 }
 
 #[test]
@@ -649,7 +700,7 @@ fn twigpine_identities_are_read_without_the_network() {
     let v = s.gm(&["account", "list", "twigpine"]).ok();
     assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "did:key:z6Mkabc");
     let v = s.gm(&["repo", "create", "demo", "--provider", "twigpine"]).ok();
-    assert_eq!(v["data"]["repository"]["clone_url"], "gitlawb://did:key:z6Mkabc/demo");
+    assert_eq!(v["data"]["repository"]["clone_url"], "twigpine://did:key:z6Mkabc/demo");
     // Whatever the tool does, only the user can read the exported key.
     s.gm(&[
         "account",
@@ -679,22 +730,29 @@ fn a_long_temporary_path_does_not_stop_token_users() {
 }
 
 #[test]
-fn tangled_is_read_in_the_form_of_its_cli() {
+fn tangled_reports_an_ended_session() {
     let s = Sandbox::new();
     s.gm(&["provider", "enable", "tangled"]).ok();
+    // With a broken session the real tool prints the list and then fails.
     s.tool(
         "tangled",
-        "#!/bin/sh\ncase \"$*\" in\n'auth status') echo 'Error: Not logged in; run `tangled auth login <handle>`' >&2; exit 1;;\n'repo view --template json --repo a.example/core') echo '{\"defaultBranch\":\"master\",\"name\":\"core\",\"url\":\"https://tangled.org/a.example/core\"}';;\n*) echo \"unexpected $*\" >&2; exit 9;; esac\n",
+        "#!/bin/sh\n[ -e \"$HOME/none\" ] && { echo 'Error: Not logged in; run `tangled auth login <handle>`' >&2; exit 1; }\necho '[{\"handle\":\"a.example\",\"did\":\"did:plc:a\",\"current\":true,\"valid\":false,\"status\":\"expired\"}]'; exit 1\n",
     );
     let v = s.gm(&["auth", "status", "tangled"]).fails(3, "auth_required");
-    assert_eq!(v["data"]["providers"][0]["status"]["authenticated"], false);
-    let v = s.gm(&["repo", "info", "a.example/core", "--provider", "tangled"]).ok();
-    let r = &v["data"]["repository"];
-    assert_eq!(r["clone_url"], "https://tangled.org/a.example/core");
-    assert_eq!(
-        (r["default_branch"].as_str(), r["visibility"].as_str()),
-        (Some("master"), Some("unknown"))
+    let status = &v["data"]["providers"][0]["status"];
+    assert_eq!(status["authenticated"], false);
+    assert!(status["detail"].as_str().unwrap().contains("session has ended"));
+    let v = s.gm(&["account", "list", "tangled"]).ok();
+    assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "a.example");
+    fs::write(s.path("home/none"), "").unwrap();
+    let v = s.gm(&["auth", "status", "tangled"]).fails(3, "auth_required");
+    assert!(
+        v["data"]["providers"][0]["status"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not logged in")
     );
+    s.gm(&["auth", "login", "tangled"]).fails(2, "usage");
 }
 
 #[test]
