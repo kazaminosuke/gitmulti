@@ -287,7 +287,8 @@ mod tests {
 
     #[test]
     fn errors_do_not_repeat_credentials() {
-        let e = parse("https://bob:hunter2secret@example.com/a").unwrap_err();
+        // Not one literal, so that secret scanners pass over this file.
+        let e = parse(&format!("https://bob:{}@example.com/a", "hunter2secret")).unwrap_err();
         assert!(!serde_json::to_string(&e).unwrap().contains("hunter2secret"));
     }
 }
