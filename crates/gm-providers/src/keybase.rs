@@ -16,7 +16,8 @@ static D: Descriptor = Descriptor {
     schemes: &["keybase"],
     homepage: "https://keybase.io",
     tools: &[
-        Tool::new("keybase", "https://keybase.io/download").version(&["--version"], "6.0.0", ""),
+        // This form only prints the number. Others ask the Keybase service.
+        Tool::new("keybase", "https://keybase.io/download").version(&["version", "-S"], "6.0.0", ""),
         Tool::new("git-remote-keybase", "installed together with keybase"),
     ],
     token: None,

@@ -412,14 +412,14 @@ fn versions_are_compared_with_what_gm_needs() {
     let s = with_tool(
         "keybase",
         "keybase",
-        r#"case "$1" in --version) cat "$HOME/version";; status) echo '{"Username":"alice","LoggedIn":true}';; esac"#,
+        r#"case "$*" in 'version -S') cat "$HOME/version";; status*) echo '{"Username":"alice","LoggedIn":true}';; esac"#,
     );
     s.tool("git-remote-keybase", "#!/bin/sh\n");
-    fs::write(s.path("home/version"), "keybase version 5.9.3-20220216\n").unwrap();
+    fs::write(s.path("home/version"), "5.9.3-20220216\n").unwrap();
     let v = s.gm(&["provider", "check", "keybase"]).fails(13, "dependency_missing");
     assert!(v["error"]["message"].as_str().unwrap().contains("5.9.3"), "{v:#}");
     assert!(v["error"]["hint"].as_str().unwrap().starts_with("update it: "));
-    fs::write(s.path("home/version"), "keybase version 6.5.1-20250614\n").unwrap();
+    fs::write(s.path("home/version"), "6.5.1-20250614\n").unwrap();
     let v = s.gm(&["provider", "check", "keybase"]).ok();
     assert_eq!(v["data"]["setup"]["ready"], true, "{v:#}");
     let v = s.gm(&["provider", "setup", "keybase"]).ok();
