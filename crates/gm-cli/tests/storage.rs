@@ -22,9 +22,7 @@ fn confirm(s: &Sandbox, args: &[&str]) -> serde_json::Value {
 }
 
 /// Every step for one format: push, clone, fetch, replace, delete, tags, restore.
-fn full_cycle(provider: &str, url: &str) {
-    let (s, _) = Sandbox::with_origin();
-    s.gm(&["provider", "enable", provider]).ok();
+fn full_cycle(s: &Sandbox, url: &str) {
     s.gm(&["remote", "add", "store", url]).ok();
     let first = s.head();
     s.git(&["tag", "-a", "v1", "-m", "one"]);
@@ -56,12 +54,12 @@ fn full_cycle(provider: &str, url: &str) {
     s.git(&["reset", "-q", "--hard", "HEAD~1"]);
     let other = s.commit("c.txt", "three\n");
     s.gm(&["push", "store", "main"]).fails(1, "rejected");
-    let v = confirm(&s, &["push", "store", "main", "--force"]);
+    let v = confirm(s, &["push", "store", "main", "--force"]);
     let rescue = v["data"]["push"]["operation"]["rescues"][0]["remote_ref"]
         .as_str()
         .unwrap()
         .to_owned();
-    confirm(&s, &["push", "store", "--delete", "topic"]);
+    confirm(s, &["push", "store", "--delete", "topic"]);
     let v = s.gm(&["restore", "--from-remote", url, "--to", "all"]).ok();
     let refs = &v["data"]["refs"];
     assert_eq!(refs["refs/heads/main"], other.as_str(), "{v:#}");
@@ -76,12 +74,114 @@ fn full_cycle(provider: &str, url: &str) {
 
 #[test]
 fn bundles_are_a_complete_remote() {
-    full_cycle("rclone", "rclone-bundle://enc/cycle");
+    full_cycle(&Sandbox::with_origin().0, "rclone-bundle://enc/cycle");
 }
 
 #[test]
 fn the_archive_of_git_remote_rclone_is_a_complete_remote() {
-    full_cycle("rclone-git", "rclone://enc/cycle");
+    let (s, _) = Sandbox::with_origin();
+    s.gm(&["provider", "enable", "rclone-git"]).ok();
+    full_cycle(&s, "rclone://enc/cycle");
+}
+
+/// A repository on IPFS and its address.
+fn on_ipfs() -> (Sandbox, String) {
+    let (s, _) = Sandbox::with_origin();
+    s.tool("ipfs", world::IPFS);
+    s.gm(&["config", "set", "primary_visibility", "public"]).ok();
+    s.gm(&["provider", "enable", "ipfs"]).ok();
+    let v = s.gm(&["repo", "create", "demo", "--provider", "ipfs", "--public"]).ok();
+    (s, v["data"]["repository"]["clone_url"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_repository_on_ipfs_is_a_complete_remote() {
+    let (s, url) = on_ipfs();
+    full_cycle(&s, &url);
+    // Without the key the repository can be read, but not changed.
+    fs::remove_dir_all(s.path("home/ipfs/key")).unwrap();
+    s.gm(&["fetch", "store"]).ok();
+    s.commit("d.txt", "four\n");
+    s.gm(&["push", "store", "main:other"]).fails(3, "auth_required");
+}
+
+#[test]
+fn a_name_that_does_not_resolve_is_not_an_empty_repository() {
+    let (s, url) = on_ipfs();
+    s.gm(&["push", &url, "main"]).ok();
+    let names = s.path("home/ipfs/name");
+    fs::rename(&names, s.path("home/ipfs/hidden")).unwrap();
+    s.gm(&["push", &url, "main"]).fails(14, "not_found");
+    assert_eq!(
+        fs::read_dir(&names).unwrap().count(),
+        0,
+        "gm published over an unknown state"
+    );
+}
+
+#[test]
+fn an_object_with_the_content_of_another_one_is_refused() {
+    let (s, url) = on_ipfs();
+    s.gm(&["push", &url, "main"]).ok();
+    // Git itself does not compare an object that has a file of its own with its name.
+    let key = url.strip_prefix("ipfs://").unwrap();
+    let cid = fs::read_to_string(s.path("home/ipfs/name").join(key)).unwrap();
+    let objects = s.path("home/ipfs/cid").join(cid.trim()).join("objects");
+    let file = |oid: &str| objects.join(&oid[..2]).join(&oid[2..]);
+    let blob = s.git(&["rev-parse", "HEAD:a.txt"]);
+    let other = s.git(&["rev-parse", "HEAD^{tree}"]);
+    assert!(file(&blob).exists() && file(&other).exists());
+    fs::remove_file(file(&blob)).unwrap();
+    fs::copy(file(&other), file(&blob)).unwrap();
+    let v = s.gm(&["clone", &url, "copy"]).fails(1, "backup_failed");
+    assert!(v["error"].to_string().contains(&blob), "{v:#}");
+    assert!(!s.work().join("copy").exists());
+}
+
+/// Purged history must not leave its large files behind.
+#[test]
+fn a_purge_also_deletes_the_lfs_files_of_the_purged_history() {
+    for kind in ["rclone-bundle://enc/demo", "rclone://enc/demo", "ipfs"] {
+        let (s, url) = match kind {
+            "ipfs" => on_ipfs(),
+            url => {
+                let s = Sandbox::with_origin().0;
+                s.gm(&["provider", "enable", "rclone-git"]).ok();
+                (s, url.to_owned())
+            }
+        };
+        s.backup_key();
+        let kept = s.commit_lfs("model.bin", b"harmless\n");
+        s.gm(&["push", &url, "main"]).ok();
+        let bad = s.commit_lfs("dump.bin", b"launch code\n");
+        s.gm(&["push", &url, "main"]).ok();
+        s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        s.commit("clean.txt", "fine\n");
+        let stored = || -> String {
+            let from = match kind {
+                "ipfs" => {
+                    let key = url.strip_prefix("ipfs://").unwrap();
+                    let cid = fs::read_to_string(s.path("home/ipfs/name").join(key)).unwrap();
+                    s.path("home/ipfs/cid").join(cid.trim()).join("lfs")
+                }
+                _ => s.path("home/rclone/enc/demo/lfs"),
+            };
+            let out = s.command("find", &from).args([".", "-type", "f"]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(
+            stored().contains(&kept) && stored().contains(&bad),
+            "{kind}: {}",
+            stored()
+        );
+        confirm(&s, &["push", &url, "main", "--purge-sensitive"]);
+        assert!(stored().contains(&kept), "{kind} lost a file that is still in use");
+        assert!(!stored().contains(&bad), "{kind} still has {bad}");
+        s.gm(&["clone", &url, "copy"]).ok();
+        let git = s.work().join("copy/.git");
+        let file = Sandbox::lfs_path(git.to_str().unwrap(), &kept);
+        assert_eq!(fs::read(file).unwrap(), b"harmless\n", "{kind}");
+    }
 }
 
 #[test]

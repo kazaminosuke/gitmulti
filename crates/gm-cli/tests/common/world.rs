@@ -84,7 +84,7 @@ esac
 "#;
 
 /// Content addresses are checksums of the content, and an IPNS name is a file with one of them.
-const IPFS: &str = r#"
+pub const IPFS: &str = r#"#!/bin/sh
 R=$HOME/ipfs; mkdir -p "$R/cid" "$R/name" "$R/key" "$R/mfs"
 sum() { (cd "$1" 2>/dev/null && find . -type f -exec sha256sum {} + -o -type d -print | LC_ALL=C sort || cat "$1") | sha256sum | cut -c1-50; }
 keep() { c=bafy$(sum "$1"); [ -e "$R/cid/$c" ] || cp -r "$1" "$R/cid/$c"; echo "$c"; }
@@ -331,6 +331,6 @@ impl World {
         self.script("rclone", &format!("{RCLONE_MORE}\n{rest}"));
     }
     pub fn ipfs(&self) {
-        self.script("ipfs", IPFS);
+        self.s.tool("ipfs", IPFS);
     }
 }

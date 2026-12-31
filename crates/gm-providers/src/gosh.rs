@@ -430,9 +430,17 @@ mod tests {
 
     #[test]
     fn a_code_cell_gets_the_hash_of_the_chain() {
-        // Two cells; the expected value comes from `ever-cli decode stateinit`.
-        assert_eq!(from_base64("te6ccg==").unwrap(), [0xb5, 0xee, 0x9c, 0x72]);
-        assert!(code_hash(b"no cells").is_none());
+        // Cells with references, full and partial bytes. `ever-cli 0.44.0 decode stateinit` printed
+        // the code and its hash.
+        let code = "te6ccgEBBAEAXAACCP8A9KQCAQGMeHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eAMBC2hlbGxvsAMAAA==";
+        let code = from_base64(code).unwrap();
+        assert_eq!(
+            code_hash(&code).unwrap(),
+            "692d86b7ca9a54b126e4518a8c4b0686c9abe6415b199e1af1e580c34026bc49"
+        );
+        for damaged in [&code[..code.len() - 1], b"no cells", &[]] {
+            assert!(code_hash(damaged).is_none());
+        }
         // The hash of the empty cell is a constant of the network.
         let empty = [0xb5, 0xee, 0x9c, 0x72, 1, 1, 1, 1, 0, 2, 0, 0, 0];
         assert_eq!(

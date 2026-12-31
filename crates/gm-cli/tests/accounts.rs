@@ -335,3 +335,65 @@ fn twigpine_registers_the_existing_identity() {
     assert_eq!(v["data"]["status"]["account"], "did:key:z6Mkabc");
     assert_eq!(log(&s).lines().last(), Some("register"));
 }
+
+/// Whoever knows only the name of a service must get from here to a working setup.
+#[test]
+fn every_provider_says_what_is_missing_and_how_to_get_it() {
+    let mut s = Sandbox::new();
+    for t in ["gh", "rclone", "gitleaks"] {
+        s.remove_tool(t);
+    }
+    s.tool("git", "#!/bin/sh\nexec /usr/bin/git \"$@\"\n");
+    // Programs of this computer must not count.
+    s.env
+        .push(("PATH".into(), s.path("bin").to_string_lossy().into_owned()));
+    let all = s.gm(&["provider", "list"]).ok()["data"]["providers"].clone();
+    assert_eq!(all.as_array().unwrap().len(), 23);
+    for p in all.as_array().unwrap() {
+        let id = p["id"].as_str().unwrap();
+        let v = s.gm(&["provider", "setup", id]).ok();
+        let setup = &v["data"]["setup"][0];
+        let steps = setup["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["name"], "enabled", "{id}");
+        assert_eq!(steps[0]["status"] == "ok", p["enabled"] == true, "{id}");
+        for t in p["tools"].as_array().unwrap() {
+            assert_eq!(t["installed"], false, "{id}");
+            let step = steps.iter().find(|x| x["name"] == t["name"]).unwrap();
+            assert_eq!(step["status"], "todo", "{id}");
+            assert!(
+                step["fix"].as_str().unwrap().starts_with("install it: "),
+                "{id}: {step}"
+            );
+        }
+        for step in steps.iter().filter(|x| x["status"] == "todo") {
+            assert!(!step["fix"].as_str().unwrap_or("").is_empty(), "{id}: {step}");
+        }
+        if !p["tools"].as_array().unwrap().is_empty() {
+            assert_eq!(setup["ready"], false, "{id}");
+            s.gm(&["provider", "enable", id]).ok();
+            s.gm(&["provider", "check", id]).fails(13, "dependency_missing");
+        }
+    }
+    // The answer never depends on the network unless the user asks for it.
+    let v = s.gm(&["provider", "setup", "gitgud"]).ok();
+    assert!(v["data"]["setup"][0]["steps"].to_string().contains("--online"));
+}
+
+#[test]
+fn versions_are_compared_with_what_gm_needs() {
+    let s = with_tool(
+        "keybase",
+        "keybase",
+        r#"case "$1" in --version) cat "$HOME/version";; status) echo '{"Username":"alice","LoggedIn":true}';; esac"#,
+    );
+    s.tool("git-remote-keybase", "#!/bin/sh\n");
+    fs::write(s.path("home/version"), "keybase version 5.9.3-20220216\n").unwrap();
+    let v = s.gm(&["provider", "check", "keybase"]).fails(13, "dependency_missing");
+    assert!(v["error"]["message"].as_str().unwrap().contains("5.9.3"), "{v:#}");
+    assert!(v["error"]["hint"].as_str().unwrap().starts_with("update it: "));
+    fs::write(s.path("home/version"), "keybase version 6.5.1-20250614\n").unwrap();
+    let v = s.gm(&["provider", "check", "keybase"]).ok();
+    assert_eq!(v["data"]["setup"]["ready"], true, "{v:#}");
+    let v = s.gm(&["provider", "setup", "keybase"]).ok();
+    assert_eq!(v["data"]["setup"][0]["tools"][0]["version"], "6.5.1");
+}

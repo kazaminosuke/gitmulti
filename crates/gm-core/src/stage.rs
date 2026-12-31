@@ -493,25 +493,39 @@ impl Stage {
         Ok(warnings)
     }
 
-    /// Deletes the files of Git LFS that only purged history used.
-    async fn purge_lfs(&self, remote: &Remote, refs: &Refs) -> Result<Vec<String>> {
+    /// Deletes the files of Git LFS that only purged history used. `tips` is everything that the
+    /// storage still has.
+    async fn purge_lfs(&self, remote: &Remote, tips: &[String]) -> Result<Vec<String>> {
         let stored = remote.list("lfs").await?;
         if stored.is_empty() {
             return Ok(vec![]);
         }
-        let tips: Vec<String> = refs.values().cloned().collect();
-        let used = lfs::pointers(&self.git, &tips, &[]).await?;
-        let mut gone = 0;
+        let known = self.git.existing(tips.iter()).await?;
+        if !tips.iter().all(|t| known.contains(t)) {
+            return Ok(vec![
+                "an older bundle has commits that are missing here, so gm cannot tell which Git LFS files it needs and kept all of them; files of the purged history can be among them. Fetch it with `gm restore --from-remote`, or delete `lfs/` files with rclone".into(),
+            ]);
+        }
+        let used = lfs::pointers(&self.git, tips, &[]).await?;
+        let (mut gone, mut left) = (0, vec![]);
         for name in stored.keys().filter(|n| !used.iter().any(|f| f.oid == **n)) {
             if remote.delete(&format!("lfs/{name}")).await? {
                 gone += 1;
+            } else {
+                left.push(name.as_str());
             }
         }
-        Ok(if gone > 0 {
-            vec![format!("deleted {gone} Git LFS file(s) that no ref uses any more")]
-        } else {
-            vec![]
-        })
+        let mut notes = vec![];
+        if gone > 0 {
+            notes.push(format!("deleted {gone} Git LFS file(s) that nothing uses any more"));
+        }
+        if !left.is_empty() {
+            notes.push(format!(
+                "the storage still has Git LFS files that can belong to the purged history; delete them with rclone: lfs/{}",
+                left.join(", lfs/")
+            ));
+        }
+        Ok(notes)
     }
 
     /// Deletes older bundles that hold purged history and nothing else that is missing in the
@@ -525,7 +539,7 @@ impl Stage {
             return Ok(warnings);
         }
         if matches!(self.store, Store::Archive { .. }) {
-            let now = self.git.local_refs("refs/").await?;
+            let now: Vec<String> = self.git.local_refs("refs/").await?.into_values().collect();
             return self.purge_lfs(remote, &now).await;
         }
         let (manifest, _) = remote.manifest(ctx, &self.git).await?;
@@ -561,9 +575,11 @@ impl Stage {
             }
         }
         warnings.extend(remote.delete_bundles(&manifest, &gone).await?);
-        if gone.len() == older.len() {
-            warnings.extend(self.purge_lfs(remote, &last.refs).await?);
-        }
+        // Older bundles with other history stay, and so do the files that they need.
+        let kept = manifest.bundles.iter().filter(|b| !gone.contains(&b.file));
+        let tips: std::collections::BTreeSet<String> = kept.flat_map(|b| b.refs.values().cloned()).collect();
+        let tips: Vec<String> = tips.into_iter().collect();
+        warnings.extend(self.purge_lfs(remote, &tips).await?);
         Ok(warnings)
     }
 
