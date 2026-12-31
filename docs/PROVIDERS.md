@@ -198,6 +198,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - The service calls itself a preview; do not keep the only copy there.
 - Unlisted repositories can be read by anyone who has the URL.
 - Git gets its credential from `sf`, for this one service and only while gm runs Git. `sf` makes one for each repository when it is needed; it is valid for 7 days.
+- It runs the workflows in `.github/workflows` of a copy too, and a push cannot switch that off. A job with `if: github.server_url == 'https://github.com'` runs only at GitHub.
 - Addresses must end in `.git`: `sf` gives no credential for others.
 - `login`: starts `sf auth login`; `sf` keeps the session, and gm stores nothing
 - `logout`: `sf auth logout`, which also revokes the Git credentials that `sf` made
