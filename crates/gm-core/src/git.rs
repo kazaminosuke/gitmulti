@@ -176,6 +176,23 @@ impl Git {
         Ok(refs)
     }
 
+    /// Fetches the named refs of a remote and nothing else.
+    pub async fn fetch(&self, options: &[&str], url: &str, specs: &[&str]) -> Result<String> {
+        // Git calls a remote without a name by its URL. The helper of Keybase puts that name into
+        // a refspec of its own, where the colon of the URL is an error. A name helps.
+        let (git, from) = if url.starts_with("keybase:") {
+            let named = self.clone().with_config("remote.gm-source.url", url);
+            (named, "gm-source")
+        } else {
+            (self.clone(), url)
+        };
+        let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
+        args.extend(options);
+        args.extend(["--", from]);
+        args.extend(specs);
+        git.ok(args).await
+    }
+
     /// History ends at a shallow boundary, so a copy of this repository would be incomplete.
     pub async fn is_shallow(&self) -> Result<bool> {
         Ok(self.ok(["rev-parse", "--is-shallow-repository"]).await? == "true")

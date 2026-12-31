@@ -135,19 +135,14 @@ async fn snapshot(ctx: &Ctx, repo: &Repo, primary: &str) -> Result<Refs> {
     let mut attempts = 0;
     transfer::with_retries(ctx, &mut attempts, || async {
         repo.git
-            .ok([
-                "fetch",
-                "--quiet",
-                "--prune",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--refmap=",
-                "--no-recurse-submodules",
-                "--",
+            .fetch(
+                &["--prune", "--refmap=", "--no-recurse-submodules"],
                 &raw,
-                "+refs/heads/*:refs/gm/primary/heads/*",
-                "+refs/tags/*:refs/gm/primary/tags/*",
-            ])
+                &[
+                    "+refs/heads/*:refs/gm/primary/heads/*",
+                    "+refs/tags/*:refs/gm/primary/tags/*",
+                ],
+            )
             .await
     })
     .await

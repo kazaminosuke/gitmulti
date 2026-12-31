@@ -75,6 +75,18 @@ fn info(v: &Value) -> RepoInfo {
     }
 }
 
+/// The same for an answer that names no owner, as the list and the creation do. What belongs to an
+/// organisation has its ID there.
+fn owned(v: &Value, me: &str) -> RepoInfo {
+    let found = info(v);
+    if !found.name.is_empty() || !v["org_id"].is_null() {
+        return found;
+    }
+    let mut v = v.clone();
+    v["owner_username"] = me.into();
+    info(&v)
+}
+
 /// `sf` ends each failure with an object that names the kind of problem.
 fn failure(what: &str, out: &Output) -> GmError {
     let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
@@ -227,7 +239,9 @@ impl Provider for SmolForge {
         let mut args = vec!["repo", "create", &kind];
         args.extend(about.as_deref());
         args.extend(["--", name]);
-        let made = info(&sf(ctx, "create the repository", &args).await?["repository"]);
+        // The answer names only the ID of the owner.
+        let me = username(ctx).await?;
+        let made = owned(&sf(ctx, "create the repository", &args).await?["repository"], &me);
         if made.name.is_empty() {
             return Err(GmError::new(
                 ErrorCode::ExternalToolFailed,
@@ -242,7 +256,16 @@ impl Provider for SmolForge {
     async fn list_repos(&self, ctx: &Ctx, limit: usize) -> Result<Vec<RepoInfo>> {
         let v = sf(ctx, "list repositories", &["repo", "list"]).await?;
         let all = v["repositories"].as_array().ok_or_else(|| crate::unknown_format(&D))?;
-        Ok(all.iter().take(limit).map(info).collect())
+        let me = username(ctx).await?;
+        let mut found = vec![];
+        for r in all.iter().take(limit) {
+            let mut one = owned(r, &me);
+            if one.name.is_empty() {
+                one.name = text(r, "name").ok_or_else(|| crate::unknown_format(&D))?;
+            }
+            found.push(one);
+        }
+        Ok(found)
     }
 
     async fn repo_info(&self, ctx: &Ctx, name: &str) -> Result<RepoInfo> {

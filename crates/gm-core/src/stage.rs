@@ -271,19 +271,8 @@ impl Stage {
     async fn download(&self, ctx: &Ctx) -> Result<()> {
         match (&self.store, &self.storage) {
             (Store::Network(_), Storage::Helper(h)) => {
-                let specs = ["heads", "tags"].map(|k| format!("+refs/{k}/*:refs/gm/in/{k}/*"));
-                self.git
-                    .ok([
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        "--",
-                        h.url.as_str(),
-                    ]
-                    .into_iter()
-                    .chain(specs.iter().map(String::as_str)))
-                    .await?;
+                let specs = ["+refs/heads/*:refs/gm/in/heads/*", "+refs/tags/*:refs/gm/in/tags/*"];
+                self.git.fetch(&[], h.url.as_str(), &specs).await?;
                 for name in self.git.local_refs("refs/gm/in/").await?.keys() {
                     self.git.delete_ref(name).await?;
                 }

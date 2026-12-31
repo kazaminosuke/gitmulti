@@ -30,6 +30,9 @@ while read -r cmd rest; do case "$cmd" in
     if [ ! -d "$d" ] || { [ -e "$d/private" ] && [ "$HOME" = /dev/null/none ]; }; then
       echo "fatal: repository '$2' not found" >&2; exit 128
     fi
+    # Pushes to Tangled end at the knot, which accepts only what the official program answers.
+    case "$2 $rest" in https://tangled.org/*git-receive-pack|https://knot1.tangled.sh/*git-receive-pack)
+      git config --get-urlmatch credential.helper https://knot1.tangled.sh | grep -q "/tangled' git credential$" || { echo 'fatal: Authentication failed' >&2; exit 128; };; esac
     echo; exec git "${rest#git-}" "$d";;
   '') exit;;
   *) echo unsupported;;
@@ -47,7 +50,9 @@ while read -r cmd rest; do case "$cmd" in
     head=$(git --git-dir="$d" symbolic-ref HEAD)
     git --git-dir="$d" rev-parse -q --verify "$head" >/dev/null && echo "@$head HEAD"
     echo;;
-  fetch) want=; while [ -n "$cmd" ]; do want="$want ${rest%% *}"; read -r cmd rest || break; done
+  # The real one builds a refspec with the name of the remote, which is the URL when it has none.
+  fetch) case "$1" in *:*) echo 'git-remote-keybase error: (1) malformed refspec, separators are wrong' >&2; exit 1;; esac
+    want=; while [ -n "$cmd" ]; do want="$want ${rest%% *}"; read -r cmd rest || break; done
     git fetch -q --no-write-fetch-head --no-tags "$d" $want >&2 || exit 1; echo;;
   push) while [ -n "$cmd" ]; do
       src=${rest%%:*}; dst=${rest#*:}
@@ -99,7 +104,8 @@ fi
 [ -e "$HOME/sf-out" ] && fail AUTH_REQUIRED 10 'Not authenticated. Run `sf auth login` or set SMOLFORGE_TOKEN.'
 for last in "$@"; do :; done
 info() { v=public; [ -e "$(at "forge.smol.ai/$1")/private" ] && v=private; [ -e "$(at "forge.smol.ai/$1")/unlisted" ] && v=unlisted
-  printf '{"name":"%s","visibility":"%s","default_branch":"main","owner_username":"alice","owner":{"username":"alice"}}' "${1#*/}" "$v"; }
+  printf '{"name":"%s","visibility":"%s","default_branch":"main","owner_id":"1","org_id":null%s}' "${1#*/}" "$v" "$2"; }
+owner=',"owner_username":"alice","owner":{"username":"alice"}'
 case "$1 $2" in
   'whoami '*) echo '{"schema":"forge.auth.whoami.v1","authenticated":true,"auth_type":"session","user":{"id":"1","username":"alice"}}';;
   'auth login') rm -f "$HOME/sf-out";;
@@ -109,7 +115,7 @@ case "$1 $2" in
     [ "$kind" = unlisted ] && touch "$(at "$r")/unlisted"
     printf '{"repository":%s}\n' "$(info "alice/$last")";;
   'repo get') [ -d "$(at "forge.smol.ai/$last")" ] || fail NOT_FOUND 11 '404 : Repository not found'
-    printf '{"repository":%s}\n' "$(info "$last")";;
+    printf '{"repository":%s}\n' "$(info "$last" "$owner")";;
   'repo list') all=; for r in "$(at forge.smol.ai/alice)"/*; do [ -d "$r" ] && all="$all${all:+,}$(info "alice/$(basename "$r")")"; done
     printf '{"repositories":[%s]}\n' "$all";;
   *) fail INVALID_ARGUMENT 64 "unexpected: $*";;

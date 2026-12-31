@@ -219,19 +219,14 @@ async fn fetch_source(ctx: &Ctx, repo: &Repo, url: &RemoteUrl) -> Result<Refs> {
     };
     let at = stage.as_ref().map_or(url, |s| s.at());
     repo.git
-        .ok([
-            "fetch",
-            "--quiet",
-            "--prune",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "--no-recurse-submodules",
-            "--",
+        .fetch(
+            &["--prune", "--refmap=", "--no-recurse-submodules"],
             at.as_str(),
-            "+refs/heads/*:refs/gm/rebuild/heads/*",
-            "+refs/tags/*:refs/gm/rebuild/tags/*",
-        ])
+            &[
+                "+refs/heads/*:refs/gm/rebuild/heads/*",
+                "+refs/tags/*:refs/gm/rebuild/tags/*",
+            ],
+        )
         .await?;
     let refs = repo.git.local_refs(PLACE).await?;
     Ok(refs

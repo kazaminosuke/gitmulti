@@ -211,17 +211,7 @@ async fn configured_url(repo: &Repo, target: &str) -> Result<String> {
 
 async fn fetch_exact(repo: &Repo, url: &str, name: &str, oid: &str) -> Result<()> {
     check_ref_name(name)?;
-    repo.git
-        .ok([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--",
-            url,
-            name,
-        ])
-        .await?;
+    repo.git.fetch(&[], url, &[name]).await?;
     if repo.git.has_object(oid).await? {
         Ok(())
     } else {
@@ -402,16 +392,14 @@ pub async fn remote_to_dir(ctx: &Ctx, url: &RemoteUrl, dir: &Path) -> Result<Res
         return Err(GmError::new(ErrorCode::NotFound, "the remote has no branches or tags").target(url.display()));
     }
     let (git, path) = init_dir(ctx, &outer, &refs, dir).await?;
-    git.ok([
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--",
+    git.fetch(
+        &[],
         at.as_str(),
-        "+refs/heads/*:refs/gm/restore/heads/*",
-        "+refs/tags/*:refs/gm/restore/tags/*",
-    ])
+        &[
+            "+refs/heads/*:refs/gm/restore/heads/*",
+            "+refs/tags/*:refs/gm/restore/tags/*",
+        ],
+    )
     .await?;
     let restored = finish_dir(&git, &refs, &path, &url.display(), files).await?;
     for name in git.local_refs("refs/gm/restore/").await?.keys() {

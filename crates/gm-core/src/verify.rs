@@ -625,16 +625,14 @@ async fn earlier_run(ctx: &Ctx, repo: &Repo, p: &dyn Provider, url: &RemoteUrl) 
     };
     let at = stage.as_ref().map_or(url, |s| s.at());
     repo.git
-        .ok([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--",
+        .fetch(
+            &[],
             at.as_str(),
-            "+refs/heads/*:refs/gm/verify/heads/*",
-            "+refs/tags/*:refs/gm/verify/tags/*",
-        ])
+            &[
+                "+refs/heads/*:refs/gm/verify/heads/*",
+                "+refs/tags/*:refs/gm/verify/tags/*",
+            ],
+        )
         .await?;
     let roots = repo.git.ok(["rev-list", "--max-parents=0", &refs[MARKER]]).await?;
     let title = repo.git.ok(["log", "-1", "--format=%s", roots.trim()]).await;

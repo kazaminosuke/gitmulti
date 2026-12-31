@@ -191,28 +191,58 @@ fn filebase() {
     w.rclone();
     complete(&w, "filebase", &["--create", &format!("enc/{NAME}")], &[]);
 }
-#[test]
-fn tangled() {
+fn tangled_world() -> World {
     let mut w = World::new("tangled");
     w.script(
         "tangled",
         r#"case "$*" in
   'auth status --template json') echo '[{"handle":"alice.example","did":"did:plc:abc","current":true,"valid":true,"status":"active"}]';;
   'repo create --visibility '*) for a in "$@"; do last=$a; done
-    mk "tangled.org/alice.example/$last" "$4"; echo "{\"url\":\"https://tangled.org/alice.example/$last\"}";;
+    [ "$4" = private ] && at=knot1.tangled.sh/did:plc:repo || at=tangled.org/alice.example/$last
+    mk "$at" "$4"; echo "{\"url\":\"https://tangled.org/alice.example/$last\"}";;
   *) echo "unexpected $*" >&2; exit 9;; esac"#,
     );
     w.api("tangled", |l, srv, me| match l {
         "GET /xrpc/com.atproto.identity.resolveHandle?handle=alice.example" => Some(json!({ "did": "did:plc:abc" })),
         "GET /did%3Aplc%3Aabc" => Some(json!({ "service": [{ "id": "#atproto_pds", "serviceEndpoint": me }] })),
         _ if l.starts_with("GET /xrpc/com.atproto.repo.listRecords?repo=did%3Aplc%3Aabc") => {
-            let made = srv.join("tangled.org/alice.example").join(NAME).exists();
-            let one = json!({ "uri": "at://did:plc:abc/sh.tangled.repo/3k", "value": { "name": NAME } });
-            Some(json!({ "records": if made { vec![one] } else { vec![] } }))
+            // Repositories have other records since 2026-12, with the name at the end of the address.
+            let public = srv.join("tangled.org/alice.example").join(NAME).exists();
+            let private = srv.join("knot1.tangled.sh/did:plc:repo").exists();
+            let one = json!({ "uri": format!("at://did:plc:abc/org.tangled.repo.declaration/{NAME}"),
+                "value": { "repo": "did:plc:repo" } });
+            let here = (public || private) && l.contains("collection=org.tangled.repo.declaration&");
+            Some(json!({ "records": if here { vec![one] } else { vec![] } }))
         }
+        "GET /did%3Aplc%3Arepo" => Some(json!({ "service": [
+            { "id": "#atproto_pds", "serviceEndpoint": "https://knot1.tangled.sh" },
+            { "id": "#tangled_knot", "serviceEndpoint": "https://knot1.tangled.sh/repo/a5" }] })),
         _ => None,
     });
+    w
+}
+#[test]
+fn tangled() {
+    let w = tangled_world();
     complete(&w, "tangled", &["--create", NAME, "--public"], &[]);
+}
+/// tangled.org does not show a private repository even to its owner, but its knot does.
+#[test]
+fn tangled_private() {
+    let w = tangled_world();
+    let r = complete(&w, "tangled", &["--create", NAME, "--private"], &[]);
+    assert_eq!(r["url"], "https://knot1.tangled.sh/did:plc:repo");
+    let v =
+        w.s.gm(&[
+            "repo",
+            "info",
+            "--provider",
+            "tangled",
+            &format!("alice.example/{NAME}"),
+        ])
+        .ok();
+    assert_eq!(v["data"]["repository"]["visibility"], "private", "{v:#}");
+    assert_eq!(v["data"]["repository"]["clone_url"], r["url"]);
 }
 
 #[test]
@@ -284,6 +314,11 @@ fn twigpine() {
         r#"case "$*" in
   'identity show') echo did:key:z6Mkabc;;
   'repo create '*) case "$*" in *--private*) v=private;; esac; mk "twigpine://did:key:z6Mkabc/$3" $v;;
+  # Printed by twigpine 0.10.1. Strangers get nothing about a private repository.
+  'repo list') printf 'Repositories (z6Mkabc...)\n\n'; [ -e "$(at "twigpine://did:key:z6Mkabc/gmulti-verify")" ] &&
+    echo '  gmulti-verify             private   2026-12-31  Only for automatic tests; may be deleted'; exit 0;;
+  'repo info gmulti-verify') [ -e "$(at "twigpine://did:key:z6Mkabc/$3")" ] || { echo "Error: repository 'z6Mkabc/$3' not found" >&2; exit 1; }
+    printf 'Repository: z6Mkabc/gmulti-verify\n  Public:     false\n  Branch:     gmulti-verify\n';;
   *) echo "unexpected $*" >&2; exit 9;; esac"#,
     );
     w.api("twigpine", |l, srv, _| {
@@ -291,7 +326,8 @@ fn twigpine() {
         let v = json!({ "name": NAME, "owner_did": "did:key:z6Mkabc", "default_branch": NAME,
             "is_public": !at.join("private").exists() });
         match l {
-            _ if !at.exists() => None,
+            "GET /api/v1/repos?owner=z6Mkabc" if at.join("private").exists() => Some(json!([])),
+            _ if !at.exists() || at.join("private").exists() => None,
             "GET /api/v1/repos?owner=z6Mkabc" => Some(json!([v])),
             _ => (l == format!("GET /api/v1/repos/z6Mkabc/{NAME}")).then_some(v),
         }

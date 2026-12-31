@@ -137,17 +137,7 @@ pub async fn pin_remote_commits(repo: &Repo, url: &str, wanted: &[(String, Strin
         if repo.git.has_object(oid).await? {
             repo.git.update_ref(&local, oid).await?;
         } else {
-            repo.git
-                .ok([
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--",
-                    url,
-                    &format!("+{name}:{local}"),
-                ])
-                .await?;
+            repo.git.fetch(&[], url, &[&format!("+{name}:{local}")]).await?;
             let got = repo.git.rev_parse(&local).await?;
             if got.as_deref() != Some(oid) {
                 return Err(GmError::new(

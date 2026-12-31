@@ -85,6 +85,26 @@ fn info(v: &Value) -> RepoInfo {
     r
 }
 
+/// The private ones in what `twigpine repo list` prints: a name, `public` or `private`, a date and
+/// a description in each line.
+fn private_names(list: &str) -> impl Iterator<Item = &str> {
+    list.lines().filter_map(|l| {
+        let mut words = l.strip_prefix("  ")?.split_whitespace();
+        let name = words.next()?;
+        (words.next()? == "private" && check_repo_name(name).is_ok()).then_some(name)
+    })
+}
+
+fn private_repo(owner: &str, name: &str, branch: Option<&str>) -> RepoInfo {
+    let mut r = repo(
+        format!("{owner}/{name}"),
+        Some(format!("twigpine://{owner}/{name}")),
+        Visibility::Private,
+    );
+    r.default_branch = branch.map(Into::into);
+    r
+}
+
 impl Twigpine {
     async fn me(&self, ctx: &Ctx) -> Result<String> {
         self.identities(ctx)
@@ -221,12 +241,14 @@ impl Provider for Twigpine {
             .repos(ctx, &format!("/api/v1/repos?owner={}", segment(short(&me))))
             .await?;
         let list = body.as_array().or_else(|| body["repos"].as_array());
-        Ok(list
-            .ok_or_else(|| unknown_format(&D))?
-            .iter()
-            .take(limit)
-            .map(info)
-            .collect())
+        let mut all: Vec<RepoInfo> = list.ok_or_else(|| unknown_format(&D))?.iter().map(info).collect();
+        // The node tells strangers nothing about private repositories. The CLI signs its question.
+        let out = done(&D, "list the repositories", cli(ctx)?.args(["repo", "list"])).await?;
+        for name in private_names(&out.text()) {
+            all.push(private_repo(&me, name, None));
+        }
+        all.truncate(limit);
+        Ok(all)
     }
 
     async fn repo_info(&self, ctx: &Ctx, name: &str) -> Result<RepoInfo> {
@@ -237,7 +259,21 @@ impl Provider for Twigpine {
         };
         check_repo_name(short_name)?;
         let path = format!("/api/v1/repos/{}/{}", segment(short(&owner)), segment(short_name));
-        let body = self.repos(ctx, &path).await?;
+        let body = match self.repos(ctx, &path).await {
+            Err(e)
+                if e.code == ErrorCode::NotFound && self.me(ctx).await.is_ok_and(|me| short(&me) == short(&owner)) =>
+            {
+                let me = self.me(ctx).await?;
+                let out = cli(ctx)?.args(["repo", "info", short_name]).output().await?;
+                let text = out.text();
+                let field = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k)).map(str::trim);
+                return match (out.ok(), field("Public:")) {
+                    (true, Some("false")) => Ok(private_repo(&me, short_name, field("Branch:"))),
+                    _ => Err(e),
+                };
+            }
+            other => other?,
+        };
         Ok(info(if body["repo"].is_object() { &body["repo"] } else { &body }))
     }
 

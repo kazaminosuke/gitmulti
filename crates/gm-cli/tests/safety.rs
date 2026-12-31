@@ -115,14 +115,11 @@ fn a_public_destination_needs_an_external_scanner() {
 fn a_scanner_without_a_version_number_is_used() {
     let (s, _) = Sandbox::with_origin();
     s.gm(&["config", "set", "primary_visibility", "public"]).ok();
-    let real = fs::read_to_string(s.path("bin/gitleaks")).unwrap();
+    // The substitute, or the real program when GM_TEST_REAL_TOOLS is set.
+    fs::rename(s.path("bin/gitleaks"), s.path("bin/gitleaks-numbered")).unwrap();
     let with = |help: &str| {
-        real.replacen(
-            "if [ \"$1\" = version ]; then echo 8.30.1; exit 0; fi",
-            &format!(
-                "case \"$1 $2\" in 'version ') echo 'version is set by build process'; exit;; 'dir --help') {help}; exit;; esac"
-            ),
-            1,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in 'version ') echo 'version is set by build process'; exit;; 'dir --help') {help}; exit;; esac\nexec gitleaks-numbered \"$@\"\n"
         )
     };
     s.commit("b.txt", "two\n");

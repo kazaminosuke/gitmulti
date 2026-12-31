@@ -212,10 +212,10 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Hosts: tangled.org, tangled.sh
 - Needs `tangled` 0.1.0 or later (tested: 0.1.0): the official program from https://cli.tangled.org/install
 - Limits: depends on the knot that hosts the repository
-- Repository metadata is published on the AT Protocol network.
-- Run `tangled auth setup-git` in each checkout to push over HTTPS.
+- Repository metadata is published on the AT Protocol network, also the names of private repositories.
+- Git gets its credential for Tangled's own knots from `tangled`, only while gm runs Git. For another knot, run `tangled auth setup-git` in the checkout.
 - `login`: starts `tangled auth login`, which opens your browser
-- `private_repos`: the guarantee depends on the knot
+- `private_repos`: their address names the knot, because tangled.org does not show them even to their owner; the guarantee depends on the knot
 - `lfs`: knots have an LFS server, tangled.org only forwards Git: use the address of the knot or SSH
 - `identity_create`, `identity_export`, `identity_import` impossible: the identity is an account at your PDS (AT Protocol); create, move and recover it there
 
