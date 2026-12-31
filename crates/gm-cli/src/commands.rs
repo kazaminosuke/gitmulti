@@ -505,9 +505,35 @@ async fn restore_command(app: &App, a: RestoreArgs) -> Result<Reply> {
     let repo = Repo::discover(ctx, &app.cwd).await;
     let (url, provider) = any_url(app, repo.as_ref().ok(), remote).await?;
     provider.before_read(ctx, &url).await?;
+    let versioned = url.scheme == gm_core::bundle_remote::SCHEME;
+    if (a.versions || a.at_version.is_some()) && !versioned {
+        return Err(
+            GmError::new(ErrorCode::Unsupported, "only storage of rclone keeps versions")
+                .target(url.display())
+                .hint("on other remotes, replaced and deleted commits are in the gm-rescue/ branches"),
+        );
+    }
+    if a.versions {
+        let (list, warnings) = restore::versions(ctx, &url).await?;
+        let mut rows = vec![row(["VERSION", "CREATED", "SIZE", "REFS"])];
+        for e in &list {
+            let refs: Vec<String> = e
+                .refs
+                .iter()
+                .map(|(n, o)| format!("{}={}", n.trim_start_matches("refs/"), &o[..12.min(o.len())]))
+                .collect();
+            rows.push(row([
+                e.file.as_str(),
+                e.created_at.as_str(),
+                &e.size.to_string(),
+                &refs.join(" "),
+            ]));
+        }
+        return Ok(Reply::new(json!({ "versions": list }), table(&rows)).warn(warnings));
+    }
     match to {
-        Some(dir) if url.scheme == gm_core::bundle_remote::SCHEME => Ok(restored_dir(
-            &restore::remote_bundle_to_dir(ctx, &url, None, &dir).await?,
+        Some(dir) if versioned => Ok(restored_dir(
+            &restore::remote_bundle_to_dir(ctx, &url, a.at_version.as_deref(), &dir).await?,
         )),
         Some(dir) => Ok(restored_dir(&restore::remote_to_dir(ctx, &url, &dir).await?)),
         None => Ok(restored(

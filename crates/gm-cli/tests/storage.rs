@@ -190,3 +190,41 @@ fn a_purge_also_deletes_older_bundles() {
     }
     assert!(v["warnings"].to_string().contains("older bundle"), "{v:#}");
 }
+
+#[test]
+fn a_version_from_before_a_forced_push_can_be_chosen() {
+    let (s, _) = Sandbox::with_origin();
+    let url = "rclone-bundle://enc/project";
+    s.gm(&["backup", "add", "store", url]).ok();
+    s.commit("b.txt", "two\n");
+    let lost = s.head();
+    s.gm(&["push", "origin", "main"]).ok();
+    // Another program replaces the commit, so no rescue branch has it.
+    s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let kept = s.commit("c.txt", "three\n");
+    s.git(&["push", "-q", "-f", "--no-verify", "origin", "main"]);
+    s.gm(&["sync"]).ok();
+
+    let v = s.gm(&["restore", "--from-remote", "store", "--versions"]).ok();
+    let list = v["data"]["versions"].as_array().unwrap();
+    let main = |i: usize| list[i]["refs"]["refs/heads/main"].as_str().unwrap();
+    assert_eq!((main(0), main(list.len() - 1)), (lost.as_str(), kept.as_str()));
+    let file = list[0]["file"].as_str().unwrap();
+    s.gm(&["restore", "--from-remote", url, "--at-version", file, "--to", "old"])
+        .ok();
+    let old = s.work().join("old");
+    assert_eq!(s.git(&["-C", old.to_str().unwrap(), "rev-parse", "main"]), lost);
+
+    s.gm(&[
+        "restore",
+        "--from-remote",
+        url,
+        "--at-version",
+        "no.bundle",
+        "--to",
+        "none",
+    ])
+    .fails(14, "not_found");
+    s.gm(&["restore", "--from-remote", "origin", "--versions"])
+        .fails(9, "unsupported");
+}

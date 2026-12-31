@@ -267,6 +267,12 @@ pub struct RestoreArgs {
     /// Restore from a remote, a backup target or a URL
     #[arg(long, value_name = "REMOTE", group = "source")]
     pub from_remote: Option<String>,
+    /// With --from-remote and storage of rclone: list the versions that are still there
+    #[arg(long, requires = "from_remote", conflicts_with_all = ["to", "reference", "branch", "at_version"])]
+    pub versions: bool,
+    /// An older version from that list, for example from before a forced push (needs --to)
+    #[arg(long, value_name = "FILE", requires_all = ["from_remote", "to"])]
+    pub at_version: Option<String>,
     /// Ref to restore
     #[arg(long = "ref", value_name = "REF")]
     pub reference: Option<String>,

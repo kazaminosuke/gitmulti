@@ -373,6 +373,13 @@ pub async fn backup_to_dir(ctx: &Ctx, meta: &Meta, identity: Option<&Path>, dir:
     .await
 }
 
+/// Every version that the storage still has, the newest last.
+pub async fn versions(ctx: &Ctx, url: &RemoteUrl) -> Result<(Vec<bundle_remote::Entry>, Vec<String>)> {
+    let git = Git::new(ctx, std::env::current_dir()?)?;
+    let (m, warnings) = bundle_remote::Remote::new(ctx, url)?.manifest(ctx, &git).await?;
+    Ok((m.bundles, warnings))
+}
+
 pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>, dir: &Path) -> Result<RestoredDir> {
     check_new_dir(dir)?;
     let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;

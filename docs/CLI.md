@@ -502,6 +502,12 @@ Options:
       --from-remote <REMOTE>
           Restore from a remote, a backup target or a URL
 
+      --versions
+          With --from-remote and storage of rclone: list the versions that are still there
+
+      --at-version <FILE>
+          An older version from that list, for example from before a forced push (needs --to)
+
       --ref <REF>
           Ref to restore
 
