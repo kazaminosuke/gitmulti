@@ -29,13 +29,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Test with the real gitleaks
+      - name: Test with the real gitleaks and git-lfs
         run: |
           mkdir "$RUNNER_TEMP/tools"
           cd "$RUNNER_TEMP"
           curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "$GITLEAKS_SHA256  gitleaks.tar.gz" | sha256sum --check
           tar -xzf gitleaks.tar.gz -C tools gitleaks
+          ln -s "$(command -v git-lfs)" tools/git-lfs
           cd "$GITHUB_WORKSPACE"
           GM_TEST_REAL_TOOLS="$RUNNER_TEMP/tools" cargo test -p gm-cli --locked
       - run: cargo build --release --locked

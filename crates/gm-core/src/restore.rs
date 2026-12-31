@@ -6,6 +6,7 @@ use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
 use crate::git::{Git, Refs, Repo, check_ref_name};
 use crate::journal;
+use crate::lfs;
 use crate::remote_url::RemoteUrl;
 use serde::Serialize;
 use std::path::Path;
@@ -25,6 +26,48 @@ pub struct RestoredDir {
     pub path: String,
     pub refs: Refs,
     pub head: Option<String>,
+    /// Files of Git LFS that are in the new repository.
+    pub lfs_files: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Where the files behind Git LFS pointers can be found.
+pub(crate) enum LfsSource<'a> {
+    Storage(&'a bundle_remote::Remote),
+    Git(&'a RemoteUrl),
+    Nowhere,
+}
+
+/// Gets the files of Git LFS for `tips` into `store`. Returns their number and what is missing.
+pub(crate) async fn fetch_lfs(
+    git: &Git,
+    store: &Path,
+    tips: &[String],
+    source: &LfsSource<'_>,
+) -> Result<(usize, Vec<String>)> {
+    let files = lfs::pointers(git, tips, &[]).await?;
+    let mut warnings = vec![];
+    if files.is_empty() {
+        return Ok((0, warnings));
+    }
+    let problem = match source {
+        LfsSource::Storage(remote) => remote.download_lfs(store, &files).await.err(),
+        LfsSource::Git(url) => lfs::fetch(git, store, lfs::Server::Url(url), &files).await.err(),
+        LfsSource::Nowhere => None,
+    };
+    let here = files
+        .iter()
+        .filter(|f| lfs::object_path(store, &f.oid).exists())
+        .count();
+    if here < files.len() {
+        warnings.push(format!(
+            "{} of {} Git LFS file(s) are missing{}; get them from a remote that has them with `git lfs fetch --all`",
+            files.len() - here,
+            files.len(),
+            problem.map_or(String::new(), |e| format!(" ({e})"))
+        ));
+    }
+    Ok((here, warnings))
 }
 
 fn full(name: &str) -> String {
@@ -248,17 +291,25 @@ pub async fn from_remote(
     let _lock = repo.lock(&ctx.paths).await?;
     if url.scheme == bundle_remote::SCHEME {
         let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
-        let (file, entry) = bundle_remote::Remote::new(ctx, url)?
-            .download(ctx, &repo.git, work.path(), None)
-            .await?;
+        let remote = bundle_remote::Remote::new(ctx, url)?;
+        let (file, entry) = remote.download(ctx, &repo.git, work.path(), None).await?;
         let (original, oid) = pick(&entry.refs, name)?;
         unbundle(&repo.git, &file).await?;
-        return create_branch(repo, label, original, oid, branch).await;
+        let tip = [oid.clone()];
+        let store = lfs::store(repo).await?;
+        let (_, notes) = fetch_lfs(&repo.git, &store, &tip, &LfsSource::Storage(&remote)).await?;
+        let mut r = create_branch(repo, label, original, oid, branch).await?;
+        r.warnings.extend(notes);
+        return Ok(r);
     }
     let refs = repo.git.ls_remote(url.as_str()).await?;
     let (original, oid) = pick(&refs, name)?;
     fetch_exact(repo, url.as_str(), original, oid).await?;
-    create_branch(repo, label, original, oid, branch).await
+    let store = lfs::store(repo).await?;
+    let (_, notes) = fetch_lfs(&repo.git, &store, std::slice::from_ref(oid), &LfsSource::Git(url)).await?;
+    let mut r = create_branch(repo, label, original, oid, branch).await?;
+    r.warnings.extend(notes);
+    Ok(r)
 }
 
 fn check_new_dir(dir: &Path) -> Result<()> {
@@ -289,6 +340,7 @@ pub async fn backup_to_dir(ctx: &Ctx, meta: &Meta, identity: Option<&Path>, dir:
         &backup_refs(meta),
         dir,
         &format!("local backup {}", meta.id),
+        LfsSource::Nowhere,
     )
     .await
 }
@@ -297,10 +349,10 @@ pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>
     check_new_dir(dir)?;
     let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
     let git = Git::new(ctx, std::env::current_dir()?)?;
-    let (bundle, entry) = bundle_remote::Remote::new(ctx, url)?
-        .download(ctx, &git, work.path(), file)
-        .await?;
-    bundle_to_dir(ctx, &bundle, &entry.refs, dir, &url.display()).await
+    let remote = bundle_remote::Remote::new(ctx, url)?;
+    let (bundle, entry) = remote.download(ctx, &git, work.path(), file).await?;
+    let source = LfsSource::Storage(&remote);
+    bundle_to_dir(ctx, &bundle, &entry.refs, dir, &url.display(), source).await
 }
 
 /// Copies every branch and tag of a Git remote into a new repository, including saved commits.
@@ -323,7 +375,7 @@ pub async fn remote_to_dir(ctx: &Ctx, url: &RemoteUrl, dir: &Path) -> Result<Res
         "+refs/tags/*:refs/gm/restore/tags/*",
     ])
     .await?;
-    let restored = finish_dir(&git, &refs, &path, &url.display()).await?;
+    let restored = finish_dir(&git, &refs, &path, &url.display(), LfsSource::Git(url)).await?;
     for name in git.local_refs("refs/gm/restore/").await?.keys() {
         git.delete_ref(name).await?;
     }
@@ -349,11 +401,12 @@ pub(crate) async fn bundle_to_dir(
     refs: &Refs,
     dir: &Path,
     source: &str,
+    files: LfsSource<'_>,
 ) -> Result<RestoredDir> {
     let outer = Git::new(ctx, std::env::current_dir()?)?;
     let (git, path) = init_dir(ctx, &outer, refs, dir).await?;
     unbundle(&git, bundle).await?;
-    finish_dir(&git, refs, &path, source).await
+    finish_dir(&git, refs, &path, source, files).await
 }
 
 /// Stash entries live in a reflog, which a bundle does not carry. Puts them back in order.
@@ -375,7 +428,13 @@ async fn restore_stash(git: &Git, refs: &Refs) -> Result<()> {
 }
 
 /// Creates the refs, checks the objects and checks out a branch in a new repository.
-pub(crate) async fn finish_dir(git: &Git, refs: &Refs, path: &str, source: &str) -> Result<RestoredDir> {
+pub(crate) async fn finish_dir(
+    git: &Git,
+    refs: &Refs,
+    path: &str,
+    source: &str,
+    files: LfsSource<'_>,
+) -> Result<RestoredDir> {
     let mut input = String::new();
     for (n, o) in refs {
         check_ref_name(n)?;
@@ -387,6 +446,9 @@ pub(crate) async fn finish_dir(git: &Git, refs: &Refs, path: &str, source: &str)
     }
     git.ok(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])
         .await?;
+    let tips: Vec<String> = refs.values().cloned().collect();
+    let store = Path::new(path).join(".git/lfs/objects");
+    let (lfs_files, mut warnings) = fetch_lfs(git, &store, &tips, &files).await?;
     restore_stash(git, refs).await?;
     let head = ["refs/heads/main", "refs/heads/master"]
         .iter()
@@ -395,12 +457,30 @@ pub(crate) async fn finish_dir(git: &Git, refs: &Refs, path: &str, source: &str)
         .or_else(|| refs.keys().find(|n| n.starts_with("refs/heads/")).cloned());
     if let Some(h) = &head {
         git.ok(["symbolic-ref", "HEAD", h]).await?;
-        git.ok(["reset", "--quiet", "--hard"]).await?;
+        // A filter that cannot find a file would stop the checkout, so the files follow after it.
+        let out = git
+            .cmd(["reset", "--quiet", "--hard"])
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .output()
+            .await?;
+        if !out.ok() {
+            return Err(crate::git::git_error("git reset", &out.stderr));
+        }
+        if lfs_files > 0 {
+            let ready = git.config_get("filter.lfs.smudge").await?.is_some();
+            if !ready || !git.output(["lfs", "checkout"]).await?.ok() {
+                warnings.push(
+                    "the work tree has Git LFS pointers; run `git lfs install` and `git lfs checkout` in it".into(),
+                );
+            }
+        }
     }
     Ok(RestoredDir {
         source: source.into(),
         path: path.into(),
         refs: refs.clone(),
         head,
+        lfs_files,
+        warnings,
     })
 }

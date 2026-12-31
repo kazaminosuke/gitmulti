@@ -500,10 +500,28 @@ pub enum BackupCommand {
         /// Accept copying a private repository to this target although it is not private
         #[arg(long)]
         allow_public: bool,
-        /// Whether `gm push` also synchronises this target. Default: yes, except for networks
-        /// where every synchronisation publishes permanent data
+        /// Whether `gm push` also synchronises this target. Default: true
         #[arg(long, value_name = "BOOL")]
         after_push: Option<bool>,
+        /// Whether the files of Git LFS are copied too. Default: true, where the target can
+        #[arg(long, value_name = "BOOL")]
+        lfs: Option<bool>,
+    },
+    /// Change the settings of a target. Options that are left out stay as they are
+    Edit {
+        name: String,
+        /// Declared visibility, used when the service cannot tell
+        #[arg(long, value_enum)]
+        visibility: Option<Declared>,
+        /// Accept copying a private repository to this target although it is not private
+        #[arg(long, value_name = "BOOL")]
+        allow_public: Option<bool>,
+        /// Whether `gm push` also synchronises this target
+        #[arg(long, value_name = "BOOL")]
+        after_push: Option<bool>,
+        /// Whether the files of Git LFS are copied too
+        #[arg(long, value_name = "BOOL")]
+        lfs: Option<bool>,
     },
     /// List backup targets with their last result
     List,

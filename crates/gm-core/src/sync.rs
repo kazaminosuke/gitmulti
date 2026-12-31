@@ -9,10 +9,11 @@ use crate::error::{ErrorCode, GmError, Result, err};
 use crate::fsutil::{read_json, write_json};
 use crate::git::{Refs, Repo, heads_and_tags};
 use crate::journal::{self, Journal, RefChange, Status, now};
+use crate::lfs::{self, LfsFile};
 use crate::policy::{self, Taint};
 use crate::provider::{Capability, Provider, Registry, Support, require_enabled};
 use crate::remote_url::RemoteUrl;
-use crate::scan;
+use crate::scan::{self, LfsMode};
 use crate::transfer::{self, Dest, Options, is_rescue_ref};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -478,7 +479,7 @@ impl Job {
                     .hint(format!("clean it with `gm push {} --purge-sensitive <branch>`; a normal synchronisation would copy the old commits into a rescue ref", self.target.name)));
             }
         }
-        self.scan(&diff.changes, &remote, visibility, d, report).await?;
+        let files = self.scan(&diff.changes, &remote, visibility, d, report).await?;
         if self.dry_run {
             return Ok((TargetStatus::Planned, None));
         }
@@ -498,6 +499,14 @@ impl Job {
             push_options: provider.pacing().push_options.iter().map(|o| (*o).to_owned()).collect(),
             ..Default::default()
         };
+        if let Err(e) = lfs::push(&repo.git, lfs::Server::Url(&dest.url), &files).await {
+            journal.step("upload_lfs_files", false, Some(e.to_string()))?;
+            journal.finish(Status::Failed, Some(&e))?;
+            return Err(e);
+        }
+        if !files.is_empty() {
+            journal.step("upload_lfs_files", true, Some(format!("{} file(s)", files.len())))?;
+        }
         let mut current = remote;
         loop {
             match transfer::apply(ctx, repo, &dest, &current, &diff.changes, &options, &mut journal).await {
@@ -547,7 +556,7 @@ impl Job {
         visibility: Visibility,
         d: &crate::provider::Descriptor,
         report: &mut TargetReport,
-    ) -> Result<()> {
+    ) -> Result<Vec<LfsFile>> {
         // One at a time: the second target then finds most objects in the cache.
         let _turn = self.scanning.lock().await;
         let include: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
@@ -557,24 +566,43 @@ impl Job {
             .map(|c| c.name.clone())
             .collect();
         let exclude = self.repo.git.existing(remote.values()).await?;
-        let mut result = scan::scan(&self.ctx, &self.repo, &include, &exclude, &names, visibility.exposes()).await?;
+        let mut result = scan::scan(
+            &self.ctx,
+            &self.repo,
+            &scan::ScanRequest {
+                include: &include,
+                exclude: &exclude,
+                ref_names: &names,
+                exposes: visibility.exposes(),
+                lfs: if self.copies_lfs(d).is_ok() {
+                    LfsMode::Files {
+                        fetch_from: Some(self.repo.config()?.primary),
+                    }
+                } else {
+                    LfsMode::Pointers
+                },
+            },
+        )
+        .await?;
         report.warnings.append(&mut result.warnings);
-        if result.lfs_pointers > 0 {
-            report.warnings.push(match d.support(Capability::Lfs) {
-                Support::No(reason) => format!(
-                    "the contents of {} Git LFS file(s) are not in this backup: {reason}",
-                    result.lfs_pointers
-                ),
-                _ => format!(
-                    "the contents of {} Git LFS file(s) were not copied; run `git lfs push --all {}`",
-                    result.lfs_pointers, self.target.url
-                ),
-            });
+        if result.lfs_pointers > 0
+            && let Err(reason) = self.copies_lfs(d)
+        {
+            report.warnings.push(format!(
+                "the contents of {} Git LFS file(s) are not in this backup: {reason}",
+                result.lfs_pointers
+            ));
         }
-        if result.findings.is_empty() {
-            Ok(())
-        } else {
-            Err(scan::secrets_error(&result))
+        scan::verdict(&self.ctx, &result)?;
+        Ok(result.lfs_files)
+    }
+
+    /// Whether the files of Git LFS go to this target, or the reason why not.
+    fn copies_lfs(&self, d: &crate::provider::Descriptor) -> std::result::Result<(), &'static str> {
+        match d.support(Capability::Lfs) {
+            _ if self.target.lfs == Some(false) => Err("the target is set to copy only the pointers"),
+            Support::No(reason) => Err(reason),
+            _ => Ok(()),
         }
     }
 
@@ -604,13 +632,17 @@ impl Job {
         }
         let changes = report.changes.clone();
         let d = self.registry.get(&self.target.provider)?.descriptor();
-        self.scan(&changes, &Refs::new(), visibility, d, report).await?;
+        let files = self.scan(&changes, &Refs::new(), visibility, d, report).await?;
         if self.dry_run {
             return Ok((TargetStatus::Planned, None));
         }
         let mut journal = Journal::begin(ctx, repo, "sync", &self.target.name, &url.display(), changes)?;
         report.operation = Some(journal.op.id.clone());
-        match remote.upload(ctx, repo, &self.source, &manifest).await {
+        let done = match remote.upload_lfs(repo, &files).await {
+            Ok(()) => remote.upload(ctx, repo, &self.source, &manifest).await,
+            Err(e) => Err(e),
+        };
+        match done {
             Ok(w) => {
                 report.warnings.extend(w);
                 journal.step("upload_bundle", true, None)?;

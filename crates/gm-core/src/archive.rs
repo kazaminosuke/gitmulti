@@ -13,7 +13,7 @@ use crate::journal::now;
 use crate::policy::Taint;
 use crate::provider::Registry;
 use crate::remote_url::RemoteUrl;
-use crate::restore::{RestoredDir, finish_dir};
+use crate::restore::{LfsSource, RestoredDir, finish_dir};
 use crate::scan::{self, ScanReport};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -170,15 +170,25 @@ pub async fn review(ctx: &Ctx, registry: &Registry, repo: &Repo, raw: &str) -> R
         .await?;
     let tips: Vec<String> = fetched.values().cloned().collect();
     let names: Vec<String> = fetched.keys().cloned().collect();
-    let report = scan::scan(ctx, repo, &tips, &[], &names, true).await?;
+    let report = scan::scan(
+        ctx,
+        repo,
+        &scan::ScanRequest {
+            include: &tips,
+            ref_names: &names,
+            exposes: true,
+            // The archive stores only what is in Git.
+            ..Default::default()
+        },
+    )
+    .await?;
+    let verdict = scan::verdict(ctx, &report);
     let mut record = load(ctx, url.as_str())?;
     record.last_reviewed = Some(now());
     record.reviewed_refs = fetched;
-    record.review_id = report.findings.is_empty().then(|| review_id(&record));
+    record.review_id = verdict.is_ok().then(|| review_id(&record));
     save(ctx, &record)?;
-    if !report.findings.is_empty() {
-        return Err(scan::secrets_error(&report));
-    }
+    verdict?;
     Ok(Review {
         record,
         scan: report,
@@ -432,5 +442,7 @@ pub async fn restore(ctx: &Ctx, swhid: &str, dir: &Path, wait: std::time::Durati
         refs.insert(name, o);
         git.delete_ref(&n).await?;
     }
-    Ok(Fetch::Restored(finish_dir(&git, &refs, &path, core).await?))
+    Ok(Fetch::Restored(
+        finish_dir(&git, &refs, &path, core, LfsSource::Nowhere).await?,
+    ))
 }

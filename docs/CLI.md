@@ -1415,6 +1415,7 @@ Usage: gmulti backup [OPTIONS] <COMMAND>
 
 Commands:
   add      Add a repository that receives a copy of the primary
+  edit     Change the settings of a target. Options that are left out stay as they are
   list     List backup targets with their last result
   remove   Stop using a target. Its data stays where it is
   enable   Use a target again
@@ -1479,8 +1480,59 @@ Options:
           Show what would happen without changing anything
 
       --after-push <BOOL>
-          Whether `gmulti push` also synchronises this target. Default: yes, except for networks
-          where every synchronisation publishes permanent data
+          Whether `gmulti push` also synchronises this target. Default: true
+
+          [possible values: true, false]
+
+      --lfs <BOOL>
+          Whether the files of Git LFS are copied too. Default: true, where the target can
+
+          [possible values: true, false]
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti backup edit`
+
+```text
+Change the settings of a target. Options that are left out stay as they are
+
+Usage: gmulti backup edit [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --visibility <VISIBILITY>
+          Declared visibility, used when the service cannot tell
+
+          [possible values: public, unlisted, private]
+
+      --allow-public <BOOL>
+          Accept copying a private repository to this target although it is not private
+
+          [possible values: true, false]
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --after-push <BOOL>
+          Whether `gmulti push` also synchronises this target
+
+          [possible values: true, false]
+
+      --dry-run
+          Show what would happen without changing anything
+
+      --lfs <BOOL>
+          Whether the files of Git LFS are copied too
 
           [possible values: true, false]
 

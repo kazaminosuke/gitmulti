@@ -389,6 +389,7 @@ fn restored_dir(r: &restore::RestoredDir) -> Reply {
         r,
         format!("Restored {} ref(s) from {} into {}.", r.refs.len(), r.source, r.path),
     )
+    .warn(r.warnings.clone())
 }
 
 async fn restore_command(app: &App, a: RestoreArgs) -> Result<Reply> {
@@ -1062,6 +1063,7 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
                                 visibility: info.visibility,
                                 allow_public: false,
                                 after_push: None,
+                                lfs: None,
                             };
                             add_target(app, l, new)
                         }
@@ -1292,6 +1294,7 @@ struct NewTarget {
     visibility: Visibility,
     allow_public: bool,
     after_push: Option<bool>,
+    lfs: Option<bool>,
 }
 
 async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTarget, Vec<String>)> {
@@ -1302,6 +1305,7 @@ async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTar
         visibility,
         allow_public,
         after_push,
+        lfs,
     } = new;
     validate_name("backup", &name)?;
     let url = RemoteUrl::parse(&raw, &app.ctx.config.security.allowed_schemes)?;
@@ -1314,13 +1318,11 @@ async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTar
     d.require(Capability::Push)?;
     let config = repo.config()?;
     let mut warnings = vec![];
-    if let Ok(primary) = repo.remote_url(&config.primary).await {
-        if primary == raw {
-            return err(
-                ErrorCode::Rejected,
-                "this is the primary repository itself, not a backup",
-            );
-        }
+    if repo.remote_url(&config.primary).await.is_ok_and(|p| p == raw) {
+        return err(
+            ErrorCode::Rejected,
+            "this is the primary repository itself, not a backup",
+        );
     }
     let (primary_url, others) = sync::destinations(&app.ctx, repo, &config).await;
     policy::refuse_replication(&app.registry, (&name, &url), primary_url.as_ref(), &others)?;
@@ -1346,6 +1348,7 @@ async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTar
         enabled: true,
         allow_public,
         after_push,
+        lfs,
     };
     if !app.global.dry_run {
         let _lock = repo.lock(&app.ctx.paths).await?;
@@ -1373,6 +1376,7 @@ async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
             visibility,
             allow_public,
             after_push,
+            lfs,
         } => {
             let repo = repo(app).await?;
             let new = NewTarget {
@@ -1382,6 +1386,7 @@ async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
                 visibility: visibility.map_or(Visibility::Unknown, Into::into),
                 allow_public,
                 after_push,
+                lfs,
             };
             let (t, warnings) = add_target(app, &repo, new).await?;
             if app.global.dry_run {
@@ -1392,6 +1397,29 @@ async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
                 format!("Added {}. Run `gm sync {}` for the first copy.", t.name, t.name),
             )
             .warn(warnings))
+        }
+        BackupCommand::Edit {
+            name,
+            visibility,
+            allow_public,
+            after_push,
+            lfs,
+        } => {
+            let repo = repo(app).await?;
+            edit_target(app, &repo, &name, |c, i| {
+                let b = &mut c.backups[i];
+                b.visibility = visibility.map_or(b.visibility, Into::into);
+                b.allow_public = allow_public.unwrap_or(b.allow_public);
+                b.after_push = after_push.or(b.after_push);
+                b.lfs = lfs.or(b.lfs);
+            })
+            .await?;
+            let now = repo.config()?.backups.into_iter().find(|b| b.name == name);
+            Ok(if app.global.dry_run {
+                Reply::planned(format!("change the backup target {name}"))
+            } else {
+                Reply::new(&now, format!("Changed {name}."))
+            })
         }
         BackupCommand::List => {
             let repo = repo(app).await?;
@@ -1611,36 +1639,44 @@ async fn scan_command(app: &App, a: ScanArgs) -> Result<Reply> {
             for n in repo.git.local_refs("refs/gm/primary/").await?.into_keys() {
                 names.push(n.replacen("refs/gm/primary/", "refs/", 1));
             }
-            let report = scan::scan(ctx, &repo, &all, &[], &names, false).await?;
-            let Some(f) = report
+            let request = scan::ScanRequest {
+                include: &all,
+                ref_names: &names,
+                lfs: scan::LfsMode::Files { fetch_from: None },
+                ..Default::default()
+            };
+            let report = scan::scan(ctx, &repo, &request).await?;
+            let finding = report
                 .findings
                 .iter()
                 .chain(&report.allowed)
                 .find(|f| f.fingerprint == fingerprint)
-            else {
+                .map(|f| (f.rules.clone(), f.path.clone(), format!("{}:{}", f.path, f.line)));
+            let closed = report
+                .uninspectable
+                .iter()
+                .chain(&report.uninspectable_allowed)
+                .find(|u| u.fingerprint == fingerprint)
+                .map(|u| {
+                    let rule = format!("uninspectable:{}", word(&u.reason));
+                    (vec![rule], u.path.clone(), u.path.clone())
+                });
+            let Some((rules, path, place)) = finding.or(closed) else {
                 return Err(GmError::new(ErrorCode::NotFound, "no finding has this fingerprint")
                     .hint("run `gm scan` and copy the fingerprint"));
             };
             if app.global.dry_run {
-                return Ok(Reply::planned(format!(
-                    "accept {} in {}:{}",
-                    f.rules.join(","),
-                    f.path,
-                    f.line
-                )));
+                return Ok(Reply::planned(format!("accept {} in {place}", rules.join(","))));
             }
             let entry = scan::Allowed {
                 fingerprint: fingerprint.clone(),
                 reason,
                 added_at: journal::now(),
-                rules: f.rules.clone(),
-                path: f.path.clone(),
+                rules: rules.clone(),
+                path,
             };
             scan::set_allowed(&repo, &fingerprint, Some(entry.clone()))?;
-            Ok(Reply::new(
-                &entry,
-                format!("Accepted {} in {}:{}.", f.rules.join(","), f.path, f.line),
-            ))
+            Ok(Reply::new(&entry, format!("Accepted {} in {place}.", rules.join(","))))
         }
         Some(ScanCommand::Disallow { fingerprint }) => {
             if app.global.dry_run {
@@ -1657,19 +1693,33 @@ async fn scan_command(app: &App, a: ScanArgs) -> Result<Reply> {
             ))
         }
         None => {
-            let mut report = scan::scan(ctx, &repo, &tips(&repo, &a.revisions).await?, &[], &[], false).await?;
+            let request = scan::ScanRequest {
+                include: &tips(&repo, &a.revisions).await?,
+                lfs: scan::LfsMode::Local,
+                ..Default::default()
+            };
+            let mut report = scan::scan(ctx, &repo, &request).await?;
             let warnings = std::mem::take(&mut report.warnings);
             let text = format!(
-                "Scanned {} object(s) with {}: {} finding(s), {} accepted.",
+                "Scanned {} object(s) and {} part(s) of compressed files with {}: {} finding(s), {} accepted; {} file(s) could not be inspected, {} accepted.",
                 report.objects + report.objects_cached,
+                report.unpacked_files,
                 report.engine,
                 report.findings.len(),
-                report.allowed.len()
+                report.allowed.len(),
+                report.uninspectable.len(),
+                report.uninspectable_allowed.len(),
             );
             let mut reply = Reply::new(&report, text).warn(warnings);
             if !report.findings.is_empty() {
                 let mut e = scan::secrets_error(&report);
                 e.message = format!("{} possible secret(s) found", report.findings.len());
+                reply.error = Some(e);
+            } else if let Err(mut e) = scan::verdict(ctx, &report) {
+                e.message = format!(
+                    "{} file(s) could not be checked for secrets",
+                    report.uninspectable.len()
+                );
                 reply.error = Some(e);
             }
             Ok(reply)

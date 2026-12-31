@@ -15,6 +15,7 @@ pub mod fsutil;
 pub mod git;
 pub mod http;
 pub mod journal;
+pub mod lfs;
 pub mod paths;
 pub mod policy;
 pub mod provider;
@@ -28,6 +29,7 @@ pub mod scan;
 pub mod secretstore;
 pub mod sync;
 pub mod transfer;
+pub mod unpack;
 
 pub use ctx::Ctx;
 pub use error::{ErrorCode, GmError, Result};

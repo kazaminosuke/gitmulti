@@ -95,7 +95,57 @@ case "$1" in
 esac
 "#;
 
+/// Imitates the git-lfs commands that gm uses, for directories instead of servers.
+const FAKE_GIT_LFS: &str = r#"#!/bin/sh
+store=$(git rev-parse --path-format=absolute --git-common-dir)/lfs/objects
+url=$(git config --get lfs.url) || {
+  r=$(git config --get remote.lfsdefault || echo origin); url=$(git config --get "remote.$r.url"); }
+far=${url#file://}/lfs/objects
+at() { echo "$(echo "$1" | cut -c1-2)/$(echo "$1" | cut -c3-4)/$1"; }
+put() { mkdir -p "$(dirname "$2")" && cp "$1" "$2"; }
+case "$1" in
+  push) while read -r oid; do p=$(at "$oid"); [ -e "$store/$p" ] && put "$store/$p" "$far/$p" || exit 2; done;;
+  smudge) p=$(at "$(sed -n 's/^oid sha256://p')")
+    [ -e "$store/$p" ] || { [ -e "$far/$p" ] && put "$far/$p" "$store/$p"; } || exit 2
+    cat "$store/$p";;
+  checkout) ;;
+  *) echo "unexpected: $*" >&2; exit 9;;
+esac
+"#;
+
 impl Sandbox {
+    /// Puts git-lfs on the PATH and commits a file as `git lfs track` would do it.
+    pub fn commit_lfs(&self, file: &str, content: &[u8]) -> String {
+        use sha2::Digest;
+        self.tool("git-lfs", FAKE_GIT_LFS);
+        let oid = hex::encode(sha2::Sha256::digest(content));
+        let p = self
+            .work()
+            .join(".git/lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(&oid);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+        fs::write(self.work().join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+        self.commit(
+            file,
+            &format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+                content.len()
+            ),
+        );
+        oid
+    }
+    /// A file of the LFS store of a bare repository.
+    pub fn lfs_path(bare: &str, oid: &str) -> PathBuf {
+        Path::new(bare)
+            .join("lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(oid)
+    }
+
     pub fn new() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("gm-")
@@ -130,8 +180,9 @@ impl Sandbox {
 
     pub fn tool(&self, name: &str, script: &str) {
         // Real tools can replace the fakes for the two that support it.
-        if let (Ok(real), "gitleaks") = (std::env::var("GM_TEST_REAL_TOOLS"), name)
-            && script == FAKE_GITLEAKS
+        if let Ok(real) = std::env::var("GM_TEST_REAL_TOOLS")
+            && [FAKE_GITLEAKS, FAKE_GIT_LFS].contains(&script)
+            && Path::new(&real).join(name).exists()
         {
             let _ = std::os::unix::fs::symlink(Path::new(&real).join(name), self.path("bin").join(name));
             return;

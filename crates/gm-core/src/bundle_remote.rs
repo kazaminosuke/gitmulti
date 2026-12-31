@@ -12,6 +12,7 @@ use crate::error::{ErrorCode, GmError, Result, err};
 use crate::exec::{Cmd, Output, require};
 use crate::git::{Git, Refs, Repo};
 use crate::journal::now;
+use crate::lfs::{self, LfsFile};
 use crate::paths::random_hex;
 use crate::remote_url::RemoteUrl;
 use serde::{Deserialize, Serialize};
@@ -150,10 +151,14 @@ impl Remote {
 
     /// Names and sizes of the stored files.
     async fn files(&self) -> Result<BTreeMap<String, u64>> {
+        self.list("").await
+    }
+
+    async fn list(&self, below: &str) -> Result<BTreeMap<String, u64>> {
         let out = self
             .cmd()
             .args(["lsjson", "--files-only", "--no-modtime"])
-            .arg(format!("{}:{}", self.name, self.path))
+            .arg(self.at(below).trim_end_matches('/'))
             .output()
             .await?;
         match out.code {
@@ -198,7 +203,15 @@ impl Remote {
             .collect();
         refs.retain(|n, _| n.starts_with("refs/"));
         // Restoring it once is the only proof that it is complete.
-        crate::restore::bundle_to_dir(ctx, &local, &refs, &work.path().join("check"), file).await?;
+        crate::restore::bundle_to_dir(
+            ctx,
+            &local,
+            &refs,
+            &work.path().join("check"),
+            file,
+            crate::restore::LfsSource::Nowhere,
+        )
+        .await?;
         Ok(Entry {
             file: file.into(),
             created_at: now(),
@@ -391,6 +404,58 @@ impl Remote {
             ));
         }
         Ok(warnings)
+    }
+
+    /// Stores the files of Git LFS next to the bundles, each one once and under its checksum.
+    pub async fn upload_lfs(&self, repo: &Repo, files: &[LfsFile]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let there = self.list("lfs").await?;
+        let store = lfs::store(repo).await?;
+        for f in files.iter().filter(|f| there.get(&f.oid) != Some(&f.size)) {
+            let out = self
+                .cmd()
+                .args(["copyto", "--immutable"])
+                .arg(lfs::object_path(&store, &f.oid))
+                .arg(self.at(&format!("lfs/{}", f.oid)))
+                .output()
+                .await?;
+            if !out.ok() {
+                return Err(self.fail("upload a Git LFS file", &out.stderr));
+            }
+        }
+        Ok(())
+    }
+
+    /// Gets files of Git LFS back into `store`. Returns those that the storage does not have.
+    pub async fn download_lfs(&self, store: &Path, files: &[LfsFile]) -> Result<Vec<LfsFile>> {
+        let mut missing = vec![];
+        if files.is_empty() {
+            return Ok(missing);
+        }
+        let there = self.list("lfs").await?;
+        for f in files {
+            let to = lfs::object_path(store, &f.oid);
+            if to.exists() {
+                continue;
+            }
+            if !there.contains_key(&f.oid) {
+                missing.push(f.clone());
+                continue;
+            }
+            let part = to.with_extension("part");
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            self.fetch(&format!("lfs/{}", f.oid), &part).await?;
+            if crate::backup::sha256_file(&part)?.1 != f.oid {
+                std::fs::remove_file(&part)?;
+                return Err(GmError::new(ErrorCode::BackupFailed, "a stored Git LFS file is damaged").target(&f.oid));
+            }
+            std::fs::rename(&part, &to)?;
+        }
+        Ok(missing)
     }
 
     async fn fetch(&self, file: &str, to: &Path) -> Result<()> {

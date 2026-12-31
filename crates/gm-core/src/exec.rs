@@ -20,6 +20,8 @@ pub struct Cmd {
     pub timeout: Duration,
     /// Upper bound on captured output, so a broken tool cannot exhaust memory.
     pub max_output: usize,
+    /// Reads standard output and throws it away.
+    pub discard: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,7 @@ impl Cmd {
             stdin: None,
             timeout: Duration::from_secs(120),
             max_output: 256 << 20,
+            discard: false,
         }
     }
     pub fn arg(mut self, a: impl AsRef<OsStr>) -> Self {
@@ -83,6 +86,11 @@ impl Cmd {
 
     pub fn max_output(mut self, bytes: usize) -> Self {
         self.max_output = bytes;
+        self
+    }
+
+    pub fn stdout_to_null(mut self) -> Self {
+        self.discard = true;
         self
     }
 
@@ -157,13 +165,20 @@ impl Cmd {
                 }
             };
             let (mut out, mut errs) = (Vec::new(), Vec::new());
-            let mut out_reader = (&mut stdout).take(limit + 1);
+            let contents = async {
+                if self.discard {
+                    tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await
+                } else {
+                    let mut limited = (&mut stdout).take(limit + 1);
+                    limited.read_to_end(&mut out).await.map(|n| n as u64)
+                }
+            };
             let messages = async {
                 (&mut stderr).take(4 << 20).read_to_end(&mut errs).await?;
                 // The rest is dropped, but it must be read, or the child would wait forever.
                 tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await
             };
-            let ((), a, b) = tokio::join!(feed, out_reader.read_to_end(&mut out), messages);
+            let ((), a, b) = tokio::join!(feed, contents, messages);
             a?;
             b?;
             if out.len() as u64 > limit {

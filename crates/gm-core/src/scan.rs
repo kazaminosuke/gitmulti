@@ -3,12 +3,14 @@
 //! An established scanner (gitleaks or betterleaks) does most of the work. GM's own rules run
 //! in addition, because neither scanner knows Nostr keys and some provider tokens.
 
-use crate::config::{RequireExternal, ScannerChoice};
+use crate::config::{RequireExternal, ScannerChoice, Uninspectable};
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::exec::{Cmd, which};
 use crate::fsutil;
 use crate::git::{Git, Repo};
+use crate::lfs::{self, LfsFile};
+use crate::unpack::{self, Reason};
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,8 +21,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-/// Changes whenever the built-in rules change, so cached results are discarded.
-const RULES_VERSION: &str = "2";
+/// Changes whenever the built-in rules or the way of reading files change, so cached results are discarded.
+const RULES_VERSION: &str = "3";
 const BATCH_BYTES: u64 = 256 << 20;
 const BATCH_FILES: usize = 4000;
 /// Exit code requested from the scanner. By default gitleaks uses 1 both for
@@ -137,6 +139,20 @@ pub struct Finding {
     pub line: u64,
 }
 
+/// Something that is sent, but that nobody could look into.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Uninspected {
+    /// Accepts this file in `gm scan allow`.
+    pub fingerprint: String,
+    pub object: String,
+    /// `blob` or `lfs_file`.
+    pub object_type: String,
+    pub path: String,
+    pub reason: Reason,
+    /// What it is and what is wrong with it, for each place.
+    pub details: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ScanReport {
     pub engine: String,
@@ -145,10 +161,17 @@ pub struct ScanReport {
     pub bytes: u64,
     pub findings: Vec<Finding>,
     pub allowed: Vec<Finding>,
-    /// Git LFS pointers. Their contents are not part of the Git objects and were not scanned.
+    /// Encrypted, damaged and unknown formats. They stop a push unless a setting allows them.
+    pub uninspectable: Vec<Uninspected>,
+    pub uninspectable_allowed: Vec<Uninspected>,
+    /// Git LFS pointers. The files behind them were scanned too, unless they are not sent.
     pub lfs_pointers: usize,
-    /// Archives and other compressed files, whose contents were not scanned.
+    /// The files behind the pointers that were inspected and can be sent.
+    pub lfs_files: Vec<LfsFile>,
+    /// Archives, compressed files and documents with compressed parts.
     pub compressed_files: usize,
+    /// Parts that were found inside of them and scanned.
+    pub unpacked_files: usize,
     /// Size of the largest scanned object.
     pub largest_object: u64,
     pub warnings: Vec<String>,
@@ -387,17 +410,183 @@ impl Name {
     }
 }
 
+/// What to do with the files behind Git LFS pointers.
+#[derive(Debug, Clone, Default)]
+pub enum LfsMode {
+    /// Only the pointers are sent.
+    #[default]
+    Pointers,
+    /// The files are sent too, so they are scanned. Missing ones are fetched from this remote.
+    Files { fetch_from: Option<String> },
+    /// Scans what is here and does not complain about the rest.
+    Local,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanRequest<'a> {
+    pub include: &'a [String],
+    pub exclude: &'a [String],
+    pub ref_names: &'a [String],
+    /// Whether people outside could read the destination.
+    pub exposes: bool,
+    pub lfs: LfsMode,
+}
+
+/// One object, LFS file or list of names.
+struct Entry {
+    /// Stands for the entry in the cache and in fingerprints.
+    id: String,
+    object: String,
+    kind: String,
+    path: String,
+}
+
+/// Files that the scanner has not seen yet.
+struct Sheet {
+    work: fsutil::WorkDir,
+    data: PathBuf,
+    names: FileNames,
+    /// Entry and place inside of it, by the number of the file.
+    leaves: Vec<(usize, String)>,
+    bytes: u64,
+}
+
+struct Hit {
+    entry: usize,
+    member: String,
+    rule: String,
+    line: u64,
+}
+
+struct Inspection<'a> {
+    ctx: &'a Ctx,
+    engine: &'a Engine,
+    entries: Vec<Entry>,
+    sheet: Option<Sheet>,
+    hits: Vec<Hit>,
+    problems: Vec<(usize, unpack::Problem)>,
+    compressed: usize,
+    unpacked: usize,
+    opaque: Vec<String>,
+}
+
+impl Inspection<'_> {
+    /// Applies the built-in rules to everything in `content` and lays it out for the scanner.
+    async fn add(&mut self, entry: Entry, content: &[u8]) -> Result<()> {
+        if self.sheet.is_none() {
+            let work = fsutil::WorkDir::new(&self.ctx.paths.cache)?;
+            self.sheet = Some(Sheet {
+                data: work.path().join("data"),
+                work,
+                names: FileNames::default(),
+                leaves: vec![],
+                bytes: 0,
+            });
+        }
+        let Some(sheet) = &mut self.sheet else { return Ok(()) };
+        let index = self.entries.len();
+        let external = !matches!(self.engine, Engine::Builtin);
+        let (path, hits) = (&entry.path, &mut self.hits);
+        let mut parts = 0;
+        let mut leaf = |member: &str, content: &[u8]| {
+            parts += 1;
+            let decoded = decode_utf16(content);
+            let content = decoded.as_ref().map_or(content, String::as_bytes);
+            hits.extend(builtin(content).into_iter().map(|(rule, line)| Hit {
+                entry: index,
+                member: member.to_owned(),
+                rule: rule.to_owned(),
+                line,
+            }));
+            if external {
+                let name = sheet.names.neutral(if member.is_empty() { path } else { member });
+                write_scan_file(&sheet.data, sheet.leaves.len(), name, content)?;
+                sheet.bytes += content.len() as u64;
+            }
+            sheet.leaves.push((index, member.to_owned()));
+            Ok(())
+        };
+        if matches!(entry.kind.as_str(), "blob" | "lfs_file") {
+            let problems = unpack::unpack(content, self.ctx.config.security.unpack_limits(), &mut leaf)?;
+            if parts > 1 || !problems.is_empty() {
+                self.compressed += 1;
+                self.unpacked += parts - 1;
+            } else if unpack::looks_opaque(content) {
+                self.opaque.push(safe_path(path, ""));
+            }
+            self.problems.extend(problems.into_iter().map(|p| (index, p)));
+        } else {
+            leaf("", content)?;
+        }
+        let full = sheet.bytes > BATCH_BYTES || sheet.leaves.len() > BATCH_FILES;
+        self.entries.push(entry);
+        if full {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        let Some(sheet) = self.sheet.take() else { return Ok(()) };
+        if matches!(self.engine, Engine::Builtin) {
+            return Ok(());
+        }
+        let found = run_engine(
+            self.engine,
+            &sheet.data,
+            sheet.work.path(),
+            &sheet.names,
+            sheet.leaves.len(),
+        )
+        .await?;
+        self.hits.extend(found.into_iter().map(|(leaf, rule, line)| {
+            let (entry, member) = sheet.leaves[leaf].clone();
+            Hit {
+                entry,
+                member,
+                rule,
+                line,
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// A path for messages. The name of a file can be the secret itself.
+fn safe_path(path: &str, member: &str) -> String {
+    let show = |s: &str, other: &str| {
+        if contains_secret(s) || crate::redact::redact(s) != s {
+            other.to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    show(path, "(a name that looks like a secret)") + &show(member, "!(a name that looks like a secret)")
+}
+
+/// `*` stands for any text, including slashes.
+fn matches_pattern(pattern: &str, path: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = parts.next().and_then(|first| path.strip_prefix(first)) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for p in parts {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 /// Scans everything reachable from `include` that is not reachable from `exclude`, the names of
-/// the files, and `ref_names`.
-pub async fn scan(
-    ctx: &Ctx,
-    repo: &Repo,
-    include: &[String],
-    exclude: &[String],
-    ref_names: &[String],
-    exposes: bool,
-) -> Result<ScanReport> {
-    let engine = Engine::detect(ctx, exposes).await?;
+/// the files, `ref_names`, the insides of compressed files and the files of Git LFS.
+pub async fn scan(ctx: &Ctx, repo: &Repo, r: &ScanRequest<'_>) -> Result<ScanReport> {
+    let engine = Engine::detect(ctx, r.exposes).await?;
     let mut report = ScanReport {
         engine: engine.name(),
         ..Default::default()
@@ -407,10 +596,10 @@ pub async fn scan(
             "no external secret scanner is installed, so only gm's own rules were applied; install gitleaks for full coverage".into(),
         );
     }
-    if include.is_empty() {
+    if r.include.is_empty() {
         return Ok(report);
     }
-    let objects = repo.git.new_objects(include, exclude).await?;
+    let objects = repo.git.new_objects(r.include, r.exclude).await?;
     let cache = Cache::open(ctx, &engine);
     let (todo, cached): (Vec<_>, Vec<_>) = objects.into_iter().partition(|(o, _)| !cache.clean.contains(o));
     report.objects_cached = cached.len();
@@ -430,106 +619,257 @@ pub async fn scan(
     report.largest_object = info.iter().map(|(_, _, s)| *s).max().unwrap_or(0);
 
     let mut names: BTreeMap<String, Name> = BTreeMap::new();
-    for n in ref_names.iter().map(|n| Name::new(n.as_bytes(), None)) {
+    for n in r.ref_names.iter().map(|n| Name::new(n.as_bytes(), None)) {
         names.insert(n.id.clone(), n);
     }
     tree_names(&repo.git, &trees, &mut names).await?;
     let names: Vec<Name> = names.into_values().filter(|n| !cache.clean.contains(&n.id)).collect();
 
-    let mut found: BTreeMap<(String, u64), Finding> = BTreeMap::new();
-    let mut clean = vec![];
-    let mut start = 0;
-    let mut names_done = names.is_empty();
-    while start < info.len() || !names_done {
-        let mut end = start;
-        let mut size = 0;
-        while end < info.len() && end - start < BATCH_FILES && (end == start || size + info[end].2 <= BATCH_BYTES) {
-            size += info[end].2;
-            end += 1;
-        }
-        let batch = &info[start..end];
-        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
-        let data = work.path().join("data");
-        let mut files = FileNames::default();
-        let mut hits = extract(&repo.git, batch, &paths, &data, &mut files, &mut report).await?;
-        if !names_done {
-            // The names follow the objects as one more file.
-            let text = names.iter().map(|n| n.text.as_slice()).collect::<Vec<_>>().join(&b'\n');
-            hits.extend(builtin(&text).into_iter().map(|(r, l)| (batch.len(), r.to_owned(), l)));
-            write_scan_file(&data, batch.len(), files.neutral(""), &text)?;
-        }
-        if !matches!(engine, Engine::Builtin) {
-            let entries = batch.len() + usize::from(!names_done);
-            hits.extend(run_engine(&engine, &data, work.path(), &files, entries).await?);
-        }
-        let dirty: HashSet<usize> = hits.iter().map(|(i, _, _)| *i).collect();
-        clean.extend(
-            (0..batch.len())
-                .filter(|i| !dirty.contains(i))
-                .map(|i| batch[i].0.clone()),
-        );
-        let mut dirty_names = HashSet::new();
-        for (index, rule, line) in hits {
-            let (id, line, finding) = if index == batch.len() {
-                let i = usize::try_from(line).unwrap_or(1).clamp(1, names.len()) - 1;
-                let n = &names[i];
-                dirty_names.insert(i);
-                let finding = Finding {
-                    fingerprint: fingerprint(&n.id, 1),
-                    rules: vec![],
-                    object: n.tree.clone().unwrap_or_default(),
-                    object_type: if n.tree.is_some() { "file_name" } else { "ref_name" }.into(),
-                    // The name itself is the secret.
-                    path: if n.tree.is_some() {
-                        "(the name of an entry in this tree)"
-                    } else {
-                        "(the name of a branch or tag)"
-                    }
-                    .into(),
-                    line: 1,
-                };
-                (n.id.clone(), 1, finding)
-            } else {
-                let (oid, kind, _) = &batch[index];
-                let finding = Finding {
-                    fingerprint: fingerprint(oid, line),
-                    rules: vec![],
-                    object: oid.clone(),
-                    object_type: kind.clone(),
-                    path: paths.get(oid).cloned().unwrap_or_default(),
-                    line,
-                };
-                (oid.clone(), line, finding)
+    let mut work = Inspection {
+        ctx,
+        engine: &engine,
+        entries: vec![],
+        sheet: None,
+        hits: vec![],
+        problems: vec![],
+        compressed: 0,
+        unpacked: 0,
+        opaque: vec![],
+    };
+    let mut pointers: BTreeMap<String, (LfsFile, String)> = BTreeMap::new();
+    let mut reader = ObjectReader::open(&repo.git, &info)?;
+    while let Some((index, content)) = reader.next().await? {
+        let (oid, kind, _) = &info[index];
+        let path = paths.get(oid).cloned().unwrap_or_default();
+        if kind == "blob"
+            && let Some((file, size)) = lfs::parse_pointer(&content)
+        {
+            report.lfs_pointers += 1;
+            let lfs = LfsFile {
+                oid: file.clone(),
+                size,
+                path: safe_path(&path, ""),
             };
-            let entry = found.entry((id, line)).or_insert(finding);
-            if !entry.rules.contains(&rule) {
-                entry.rules.push(rule);
-            }
+            pointers.entry(file).or_insert((lfs, oid.clone()));
         }
-        if !names_done {
-            clean.extend(
-                (0..names.len())
-                    .filter(|i| !dirty_names.contains(i))
-                    .map(|i| names[i].id.clone()),
-            );
-            names_done = true;
-        }
-        start = end;
+        let entry = Entry {
+            id: oid.clone(),
+            object: oid.clone(),
+            kind: kind.clone(),
+            path,
+        };
+        work.add(entry, &content).await?;
     }
+    // Never cached as clean: the next scan must find the files behind the pointers again.
+    let mut open: HashSet<String> = pointers.values().map(|(_, blob)| blob.clone()).collect();
+    lfs_files(repo, r, &cache, pointers, &mut work, &mut report).await?;
+
+    let list = work.entries.len();
+    if !names.is_empty() {
+        let text = names.iter().map(|n| n.text.as_slice()).collect::<Vec<_>>().join(&b'\n');
+        let entry = Entry {
+            id: String::new(),
+            object: String::new(),
+            kind: "names".into(),
+            path: String::new(),
+        };
+        work.add(entry, &text).await?;
+    }
+    work.flush().await?;
+
+    let mut found: BTreeMap<(String, String, u64), Finding> = BTreeMap::new();
+    for hit in &work.hits {
+        let (id, line, finding) = if hit.entry == list {
+            let i = usize::try_from(hit.line).unwrap_or(1).clamp(1, names.len()) - 1;
+            let n = &names[i];
+            let finding = Finding {
+                fingerprint: fingerprint(&n.id, 1),
+                rules: vec![],
+                object: n.tree.clone().unwrap_or_default(),
+                object_type: if n.tree.is_some() { "file_name" } else { "ref_name" }.into(),
+                // The name itself is the secret.
+                path: if n.tree.is_some() {
+                    "(the name of an entry in this tree)"
+                } else {
+                    "(the name of a branch or tag)"
+                }
+                .into(),
+                line: 1,
+            };
+            (n.id.clone(), 1, finding)
+        } else {
+            let e = &work.entries[hit.entry];
+            let inside = if hit.member.is_empty() {
+                e.id.clone()
+            } else {
+                format!("{}\0{}", e.id, hit.member)
+            };
+            let finding = Finding {
+                fingerprint: fingerprint(&inside, hit.line),
+                rules: vec![],
+                object: e.object.clone(),
+                object_type: e.kind.clone(),
+                path: safe_path(&e.path, &hit.member),
+                line: hit.line,
+            };
+            (e.id.clone(), hit.line, finding)
+        };
+        open.insert(id.clone());
+        let entry = found.entry((id, hit.member.clone(), line)).or_insert(finding);
+        if !entry.rules.contains(&hit.rule) {
+            entry.rules.push(hit.rule.clone());
+        }
+    }
+    let mut closed: BTreeMap<usize, Uninspected> = BTreeMap::new();
+    for (index, p) in &work.problems {
+        let e = &work.entries[*index];
+        open.insert(e.id.clone());
+        let entry = closed.entry(*index).or_insert_with(|| Uninspected {
+            fingerprint: hex::encode(&Sha256::digest(format!("gm-uninspectable\0{}", e.id))[..12]),
+            object: e.object.clone(),
+            object_type: e.kind.clone(),
+            path: safe_path(&e.path, ""),
+            reason: p.reason,
+            details: vec![],
+        });
+        if entry.details.len() < 5 {
+            entry.details.push(format!(
+                "{} {}{}",
+                p.format,
+                p.reason.text(),
+                match safe_path("", &p.member).trim_start_matches('!') {
+                    "" => String::new(),
+                    place => format!(" (inside: {place})"),
+                }
+            ));
+        }
+    }
+
+    let mut clean: Vec<String> = work.entries[..list]
+        .iter()
+        .map(|e| &e.id)
+        .chain(names.iter().map(|n| &n.id))
+        .filter(|id| !open.contains(*id))
+        .cloned()
+        .collect();
     // A tree is clean only when every name in it is.
     if !found.values().any(|f| f.object_type == "file_name") {
         clean.extend(trees.into_iter().map(|(o, _, _)| o));
     }
     cache.add(&clean);
-    if report.compressed_files > 0 {
+
+    report.compressed_files = work.compressed;
+    report.unpacked_files = work.unpacked;
+    if !work.opaque.is_empty() {
         report.warnings.push(format!(
-            "{} compressed file(s) were not unpacked, so secrets inside them would not be found",
-            report.compressed_files
+            "{} file(s) look compressed or encrypted, but their format is unknown, so only the raw bytes were scanned: {}",
+            work.opaque.len(),
+            work.opaque.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
     let allowed = load_allowed(repo)?;
     (report.allowed, report.findings) = found.into_values().partition(|f| allowed.contains_key(&f.fingerprint));
+    let patterns = repo.config()?.uninspectable_paths;
+    (report.uninspectable_allowed, report.uninspectable) = closed
+        .into_values()
+        .partition(|u| allowed.contains_key(&u.fingerprint) || patterns.iter().any(|p| matches_pattern(p, &u.path)));
+    let sent = if ctx.config.security.uninspectable == Uninspectable::Warn {
+        report
+            .uninspectable
+            .iter()
+            .chain(&report.uninspectable_allowed)
+            .collect()
+    } else {
+        report.uninspectable_allowed.iter().collect::<Vec<_>>()
+    };
+    if !sent.is_empty() {
+        report.warnings.push(format!(
+            "{} accepted file(s) could not be checked for secrets: {}",
+            sent.len(),
+            sent.iter()
+                .take(5)
+                .map(|u| u.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     Ok(report)
+}
+
+/// Reads the files behind the pointers and scans them like any other file.
+async fn lfs_files(
+    repo: &Repo,
+    r: &ScanRequest<'_>,
+    cache: &Cache,
+    pointers: BTreeMap<String, (LfsFile, String)>,
+    work: &mut Inspection<'_>,
+    report: &mut ScanReport,
+) -> Result<()> {
+    if pointers.is_empty() || matches!(r.lfs, LfsMode::Pointers) {
+        return Ok(());
+    }
+    let store = lfs::store(repo).await?;
+    if let LfsMode::Files {
+        fetch_from: Some(remote),
+    } = &r.lfs
+    {
+        let missing: Vec<LfsFile> = pointers.values().map(|(f, _)| f.clone()).collect();
+        if let Err(e) = lfs::fetch(&repo.git, &store, lfs::Server::Remote(remote), &missing).await {
+            report
+                .warnings
+                .push(format!("Git LFS files could not be fetched from {remote}: {e}"));
+        }
+    }
+    let max = work.ctx.config.security.max_lfs_file_bytes;
+    let mut absent = 0;
+    for (oid, (file, blob)) in pointers {
+        let entry = Entry {
+            id: oid.clone(),
+            object: blob,
+            kind: "lfs_file".into(),
+            path: file.path.clone(),
+        };
+        let here = lfs::object_path(&store, &oid).exists();
+        if here && cache.clean.contains(&oid) {
+            report.lfs_files.push(file);
+            continue;
+        }
+        let reason = match lfs::read(&store, &oid, max)? {
+            Some(lfs::Contents::Data(data)) => {
+                work.add(entry, &data).await?;
+                report.bytes += data.len() as u64;
+                report.lfs_files.push(file);
+                continue;
+            }
+            Some(lfs::Contents::TooLarge) => {
+                // It exists, so it can be sent after somebody accepted it.
+                report.lfs_files.push(file);
+                Reason::TooLarge
+            }
+            Some(lfs::Contents::Damaged) => Reason::Damaged,
+            None if matches!(r.lfs, LfsMode::Local) => {
+                absent += 1;
+                continue;
+            }
+            None => Reason::Missing,
+        };
+        let index = work.entries.len();
+        work.entries.push(entry);
+        work.problems.push((
+            index,
+            unpack::Problem {
+                reason,
+                format: "Git LFS file",
+                member: String::new(),
+            },
+        ));
+    }
+    if absent > 0 {
+        report.warnings.push(format!(
+            "{absent} Git LFS file(s) are not on this computer and were not scanned; `git lfs fetch --all` gets them"
+        ));
+    }
+    Ok(())
 }
 
 /// Runs the external scanner over the extracted files and returns `(index, rule, line)`.
@@ -589,7 +929,40 @@ pub fn secrets_error(report: &ScanReport) -> GmError {
         format!("{} possible secret(s) found in the data to send; nothing was sent", report.findings.len()),
     )
     .hint("revoke any real credential first, then remove it from the history. For a false positive, run `gm scan allow <fingerprint> --reason <text>`")
-    .details(serde_json::json!({ "engine": report.engine, "findings": report.findings }))
+    .details(serde_json::json!({
+        "engine": report.engine,
+        "findings": report.findings,
+        "uninspectable": report.uninspectable,
+    }))
+}
+
+pub fn uninspectable_error(report: &ScanReport) -> GmError {
+    let first = report
+        .uninspectable
+        .first()
+        .map(|u| format!("{}: {}", u.path, u.details.join("; ")))
+        .unwrap_or_default();
+    GmError::new(
+        ErrorCode::Uninspectable,
+        format!(
+            "{} file(s) could not be checked for secrets; nothing was sent",
+            report.uninspectable.len()
+        ),
+    )
+    .cause(first)
+    .hint("look at each file. If it may be sent, run `gm scan allow <fingerprint> --reason <text>`, or name its place with `gm config set uninspectable_paths <pattern>...`. `security.uninspectable` changes the rule for all repositories")
+    .details(serde_json::json!({ "engine": report.engine, "uninspectable": report.uninspectable }))
+}
+
+/// The error for a report that must stop a transfer. Every caller that sends data uses this.
+pub fn verdict(ctx: &Ctx, report: &ScanReport) -> Result<()> {
+    if !report.findings.is_empty() {
+        Err(secrets_error(report))
+    } else if !report.uninspectable.is_empty() && ctx.config.security.uninspectable == Uninspectable::Refuse {
+        Err(uninspectable_error(report))
+    } else {
+        Ok(())
+    }
 }
 
 fn canary_value() -> Result<String> {
@@ -674,44 +1047,57 @@ fn decode_utf16(content: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-fn is_compressed(content: &[u8]) -> bool {
-    [
-        b"PK\x03\x04".as_slice(),
-        b"\x1f\x8b",
-        b"\xfd7zXZ\0",
-        b"\x28\xb5\x2f\xfd",
-        b"BZh",
-        b"7z\xbc\xaf\x27\x1c",
-        b"Rar!\x1a\x07",
-    ]
-    .iter()
-    .any(|m| content.starts_with(m))
+/// Reads objects with one Git process.
+pub(crate) struct ObjectReader<'a> {
+    list: &'a [(String, String, u64)],
+    at: usize,
+    child: Option<(tokio::process::Child, BufReader<tokio::process::ChildStdout>)>,
 }
 
-/// Reads objects in one Git process and hands each to `each`.
-async fn read_objects(
-    git: &Git,
-    batch: &[(String, String, u64)],
-    mut each: impl FnMut(usize, Vec<u8>) -> Result<()>,
-) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
+impl<'a> ObjectReader<'a> {
+    pub(crate) fn open(git: &Git, list: &'a [(String, String, u64)]) -> Result<Self> {
+        if list.is_empty() {
+            return Ok(Self {
+                list,
+                at: 0,
+                child: None,
+            });
+        }
+        let mut child = git
+            .cmd(["cat-file", "--batch"])
+            .command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let request: String = list.iter().map(|(o, _, _)| format!("{o}\n")).collect();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(request.as_bytes()).await;
+        });
+        let out = BufReader::new(child.stdout.take().expect("piped"));
+        Ok(Self {
+            list,
+            at: 0,
+            child: Some((child, out)),
+        })
     }
-    let bad = |m: &str| GmError::new(ErrorCode::ScanFailed, "cannot read objects for the scan").cause(m);
-    let mut child = git
-        .cmd(["cat-file", "--batch"])
-        .command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let request: String = batch.iter().map(|(o, _, _)| format!("{o}\n")).collect();
-    let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(request.as_bytes()).await;
-    });
-    let mut out = BufReader::new(child.stdout.take().expect("piped"));
-    for (index, (oid, _, size)) in batch.iter().enumerate() {
+
+    /// The position in the list and the content, or nothing after the last object.
+    pub(crate) async fn next(&mut self) -> Result<Option<(usize, Vec<u8>)>> {
+        let bad = |m: &str| GmError::new(ErrorCode::ScanFailed, "cannot read objects for the scan").cause(m);
+        let Some((child, out)) = &mut self.child else {
+            return Ok(None);
+        };
+        let Some((oid, _, size)) = self.list.get(self.at) else {
+            let status = child.wait().await?;
+            self.child = None;
+            return if status.success() {
+                Ok(None)
+            } else {
+                Err(bad("git cat-file failed"))
+            };
+        };
         let mut header = String::new();
         out.read_line(&mut header).await?;
         if !header.starts_with(oid.as_str()) || !header.trim_end().ends_with(&format!(" {size}")) {
@@ -720,46 +1106,16 @@ async fn read_objects(
         let mut content = vec![0u8; usize::try_from(*size).map_err(|_| bad("object too large"))? + 1];
         out.read_exact(&mut content).await?;
         content.pop();
-        each(index, content)?;
+        self.at += 1;
+        Ok(Some((self.at - 1, content)))
     }
-    writer.await.ok();
-    if !child.wait().await?.success() {
-        return Err(bad("git cat-file failed"));
-    }
-    Ok(())
-}
-
-/// Writes objects as `<index>/<neutral name>` and applies the built-in rules on the way.
-async fn extract(
-    git: &Git,
-    batch: &[(String, String, u64)],
-    paths: &BTreeMap<String, String>,
-    dir: &Path,
-    files: &mut FileNames,
-    report: &mut ScanReport,
-) -> Result<Vec<(usize, String, u64)>> {
-    let mut hits = vec![];
-    read_objects(git, batch, |index, content| {
-        let (oid, kind, _) = &batch[index];
-        if content.len() < 1024 && content.starts_with(b"version https://git-lfs.github.com/spec/") {
-            report.lfs_pointers += 1;
-        }
-        if kind == "blob" && is_compressed(&content) {
-            report.compressed_files += 1;
-        }
-        let content = decode_utf16(&content).map_or(content, String::into_bytes);
-        hits.extend(builtin(&content).into_iter().map(|(r, l)| (index, r.to_owned(), l)));
-        let name = files.neutral(paths.get(oid).map_or("", String::as_str));
-        write_scan_file(dir, index, name, &content)
-    })
-    .await?;
-    Ok(hits)
 }
 
 /// Collects the names in tree objects, each one once.
 async fn tree_names(git: &Git, trees: &[(String, String, u64)], names: &mut BTreeMap<String, Name>) -> Result<()> {
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    read_objects(git, trees, |index, content| {
+    let mut reader = ObjectReader::open(git, trees)?;
+    while let Some((index, content)) = reader.next().await? {
         let oid = &trees[index].0;
         let mut rest = content.as_slice();
         // `<mode> <name>\0<binary object ID>`
@@ -775,9 +1131,8 @@ async fn tree_names(git: &Git, trees: &[(String, String, u64)], names: &mut BTre
             }
             rest = rest.get(end + 1 + oid.len() / 2..).ok_or_else(damaged)?;
         }
-        Ok(())
-    })
-    .await
+    }
+    Ok(())
 }
 
 struct Cache {

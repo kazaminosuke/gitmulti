@@ -58,7 +58,7 @@ const fn caps(tested: Support) -> [(Capability, Support); 17] {
             Capability::PrivateRepos,
             Support::Partial("private only on an rclone crypt remote"),
         ),
-        (Capability::Lfs, Support::No("a bundle holds only Git objects")),
+        (Capability::Lfs, tested),
     ]
 }
 

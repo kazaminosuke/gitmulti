@@ -96,13 +96,61 @@ pub enum RequireExternal {
     Never,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+/// What happens to data that nobody can look into, for example encrypted archives.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Uninspectable {
+    /// Nothing is sent until each file is accepted with `gm scan allow`.
+    #[default]
+    Refuse,
+    /// A warning names the files, and they are sent.
+    Warn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Security {
     pub scanner: ScannerChoice,
     pub require_external_scanner: RequireExternal,
+    pub uninspectable: Uninspectable,
+    /// Archives inside archives that are opened.
+    pub max_archive_depth: usize,
+    /// Bytes that one compressed file may expand to.
+    pub max_unpacked_bytes: u64,
+    /// Files that one archive may contain, including those of nested archives.
+    pub max_unpacked_files: usize,
+    /// Time to open one compressed file.
+    pub max_unpack_secs: u64,
+    /// Largest Git LFS file that is inspected. It is read into memory.
+    pub max_lfs_file_bytes: u64,
     /// Extra remote-helper schemes accepted by the generic provider.
     pub allowed_schemes: Vec<String>,
+}
+
+impl Default for Security {
+    fn default() -> Self {
+        Self {
+            scanner: ScannerChoice::default(),
+            require_external_scanner: RequireExternal::default(),
+            uninspectable: Uninspectable::default(),
+            max_archive_depth: 5,
+            max_unpacked_bytes: 512 << 20,
+            max_unpacked_files: 50_000,
+            max_unpack_secs: 120,
+            max_lfs_file_bytes: 1 << 30,
+            allowed_schemes: vec![],
+        }
+    }
+}
+impl Security {
+    pub fn unpack_limits(&self) -> crate::unpack::Limits {
+        crate::unpack::Limits {
+            depth: self.max_archive_depth,
+            bytes: self.max_unpacked_bytes,
+            files: self.max_unpacked_files,
+            time: std::time::Duration::from_secs(self.max_unpack_secs),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -191,6 +239,9 @@ pub struct RepoConfig {
     pub primary: String,
     /// Declared visibility of the primary when no API can tell.
     pub primary_visibility: Visibility,
+    /// Paths whose files may be sent although nobody can look into them, such as
+    /// `secrets/*.age`. `*` stands for any text.
+    pub uninspectable_paths: Vec<String>,
     pub backups: Vec<BackupTarget>,
 }
 impl Default for RepoConfig {
@@ -199,6 +250,7 @@ impl Default for RepoConfig {
             version: VERSION,
             primary: "origin".into(),
             primary_visibility: Visibility::Unknown,
+            uninspectable_paths: vec![],
             backups: vec![],
         }
     }
@@ -217,9 +269,12 @@ pub struct BackupTarget {
     /// The user accepted that a private repository is copied to this non-private target.
     #[serde(default)]
     pub allow_public: bool,
-    /// Whether `gm push` synchronises this target. The provider decides when this is not set.
+    /// Whether `gm push` synchronises this target. It does when this is not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_push: Option<bool>,
+    /// Whether Git LFS files are copied too. They are when this is not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs: Option<bool>,
 }
 fn yes() -> bool {
     true

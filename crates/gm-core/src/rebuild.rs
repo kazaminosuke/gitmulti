@@ -5,11 +5,13 @@ use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::git::{Refs, Repo, heads_and_tags};
 use crate::journal::{self, Journal, Operation, RefChange, Status};
+use crate::lfs;
 use crate::policy::{self, Taint};
-use crate::provider::{Capability, Provider, Registry, require_enabled};
+use crate::provider::{Capability, Provider, Registry, Support, require_enabled};
 use crate::push;
 use crate::remote_url::RemoteUrl;
-use crate::scan;
+use crate::restore::{self, LfsSource};
+use crate::scan::{self, LfsMode};
 use crate::transfer::{self, Options, is_rescue_ref};
 use serde::Serialize;
 use std::sync::Arc;
@@ -119,11 +121,38 @@ async fn rebuild(
     let tips: Vec<String> = changes.iter().filter_map(|c| c.new.clone()).collect();
     let names: Vec<String> = changes.iter().map(|c| c.name.clone()).collect();
     let known = repo.git.existing(remote.values()).await?;
-    let mut report = scan::scan(ctx, repo, &tips, &known, &names, exposes).await?;
-    warnings.append(&mut report.warnings);
-    if !report.findings.is_empty() {
-        return Err(scan::secrets_error(&report).target(&dest.name));
+    let copies_lfs = !matches!(d.support(Capability::Lfs), Support::No(_));
+    if copies_lfs {
+        let store = lfs::store(repo).await?;
+        let storage;
+        let from = if r.source.scheme == bundle_remote::SCHEME {
+            storage = Remote::new(ctx, &r.source)?;
+            LfsSource::Storage(&storage)
+        } else {
+            LfsSource::Git(&r.source)
+        };
+        warnings.extend(restore::fetch_lfs(&repo.git, &store, &tips, &from).await?.1);
     }
+    let request = scan::ScanRequest {
+        include: &tips,
+        exclude: &known,
+        ref_names: &names,
+        exposes,
+        lfs: if copies_lfs {
+            LfsMode::Files { fetch_from: None }
+        } else {
+            LfsMode::Pointers
+        },
+    };
+    let mut report = scan::scan(ctx, repo, &request).await?;
+    warnings.append(&mut report.warnings);
+    if report.lfs_pointers > 0 && !copies_lfs {
+        warnings.push(format!(
+            "{} Git LFS file(s) stay behind, because {} cannot store them",
+            report.lfs_pointers, d.name
+        ));
+    }
+    scan::verdict(ctx, &report).map_err(|e| e.target(&dest.name))?;
 
     let mut done = Rebuilt {
         source: r.source_name.clone(),
@@ -140,6 +169,10 @@ async fn rebuild(
         return Ok(done);
     }
     let mut journal = Journal::begin(ctx, repo, "rebuild", &dest.name, &done.url, changes.clone())?;
+    if let Err(e) = lfs::push(&repo.git, lfs::Server::Url(&dest.url), &report.lfs_files).await {
+        journal.finish(Status::Failed, Some(&e))?;
+        return Err(e.target(&dest.name));
+    }
     match transfer::apply(ctx, repo, &dest, &remote, &changes, &Options::default(), &mut journal).await {
         Ok(applied) => {
             done.verified = applied.verified;

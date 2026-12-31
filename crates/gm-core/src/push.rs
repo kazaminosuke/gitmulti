@@ -5,10 +5,11 @@ use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
 use crate::git::{Refs, Repo, check_ref_name, git_error};
 use crate::journal::{self, Journal, Operation, RefChange, Status};
+use crate::lfs;
 use crate::policy::{self, Taint};
 use crate::provider::{Capability, Registry, Support, require_enabled};
 use crate::remote_url::RemoteUrl;
-use crate::scan::{self, ScanReport};
+use crate::scan::{self, LfsMode, ScanReport};
 use crate::transfer::{self, Dest, Options, is_destructive};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -575,14 +576,28 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
             repo.git.existing(remote.values()).await?
         };
         let names: Vec<String> = new.keys().cloned().collect();
-        let mut report = scan::scan(ctx, repo, &include, &exclude, &names, visibility.exposes()).await?;
+        let mut report = scan::scan(
+            ctx,
+            repo,
+            &scan::ScanRequest {
+                include: &include,
+                exclude: &exclude,
+                ref_names: &names,
+                exposes: visibility.exposes(),
+                lfs: match d.support(Capability::Lfs) {
+                    Support::No(_) => LfsMode::Pointers,
+                    _ => LfsMode::Files {
+                        fetch_from: Some(repo.config()?.primary),
+                    },
+                },
+            },
+        )
+        .await?;
         outcome.warnings.append(&mut report.warnings);
         if report.lfs_pointers > 0 {
-            lfs_notice(d, &report, &mut outcome.warnings)?;
+            lfs_notice(d, &report)?;
         }
-        if !report.findings.is_empty() {
-            return Err(scan::secrets_error(&report).target(&dest.name));
-        }
+        scan::verdict(ctx, &report).map_err(|e| e.target(&dest.name))?;
         outcome.scan = Some(report);
     }
     if r.dry_run {
@@ -615,6 +630,19 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         atomic: r.atomic,
         push_options: r.push_options.clone(),
     };
+    let files = outcome.scan.as_ref().map_or(&[][..], |s| &s.lfs_files);
+    let server = match dest.push_arg.as_str() {
+        name if name != dest.url.as_str() => lfs::Server::Remote(name),
+        _ => lfs::Server::Url(&dest.url),
+    };
+    if let Err(e) = lfs::push(&repo.git, server, files).await {
+        journal.step("upload_lfs_files", false, Some(e.to_string()))?;
+        journal.finish(Status::Failed, Some(&e))?;
+        return Err(e.target(&dest.name));
+    }
+    if !files.is_empty() {
+        journal.step("upload_lfs_files", true, Some(format!("{} file(s)", files.len())))?;
+    }
     let result = if r.purge_sensitive {
         purge(ctx, repo, &dest, &remote, &changes, &options, &mut journal)
             .await
@@ -654,7 +682,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
     }
 }
 
-fn lfs_notice(d: &crate::provider::Descriptor, report: &ScanReport, warnings: &mut Vec<String>) -> Result<()> {
+fn lfs_notice(d: &crate::provider::Descriptor, report: &ScanReport) -> Result<()> {
     if let Support::No(reason) = d.support(Capability::Lfs) {
         return Err(GmError::new(
             ErrorCode::Unsupported,
@@ -666,10 +694,6 @@ fn lfs_notice(d: &crate::provider::Descriptor, report: &ScanReport, warnings: &m
         .cause(reason)
         .hint("clones from this service would miss the file contents; use a service with LFS support"));
     }
-    warnings.push(format!(
-        "{} Git LFS pointer(s) found: gm did not scan the LFS files. The git-lfs pre-push hook uploads them; run `git lfs push` if it is not installed",
-        report.lfs_pointers
-    ));
     Ok(())
 }
 
@@ -770,6 +794,8 @@ async fn purge(
         e
     })?;
     let (removed, files) = removed?;
+    let gone: Vec<(String, String)> = files.iter().map(|(o, p)| (o.clone(), p.clone())).collect();
+    let had_lfs = !lfs::pointers_in(&repo.git, &gone).await?.is_empty();
     journal.op.backup = Some(backup.id.clone());
     journal.step("create_encrypted_backup", true, Some(backup.verified.clone()))?;
 
@@ -826,6 +852,9 @@ async fn purge(
         actions.push(format!("The backup was not test-decrypted, because its private key is not available here. Check it now: `gm backup verify {} --identity-file <file>`.", backup.id));
     }
     actions.extend(crate::backup::key_notice(ctx));
+    if had_lfs {
+        actions.push("Removed files were stored with Git LFS. A push cannot delete them from the LFS server; delete them in the settings of the service or ask its support.".into());
+    }
     if !remaining.is_empty() {
         actions.push("Clean the refs in `remaining_remote_refs` the same way.".into());
     }

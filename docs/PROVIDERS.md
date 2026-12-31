@@ -87,8 +87,8 @@ Reasons for `partial` and `no` are listed below for each provider.
 | `iris` | partial | partial | partial | partial | partial | partial | no | no |
 | `freenet` | partial | partial | partial | partial | partial | partial | no | no |
 | `keybase` | partial | partial | partial | partial | partial | partial | partial | partial |
-| `rclone` | partial | yes | yes | yes | partial | yes | partial | no |
-| `filebase` | partial | partial | partial | partial | partial | partial | partial | no |
+| `rclone` | partial | yes | yes | yes | partial | yes | partial | yes |
+| `filebase` | partial | partial | partial | partial | partial | partial | partial | partial |
 | `gitflow` | partial | partial | partial | partial | partial | partial | partial | no |
 | `gosh` | partial | partial | partial | partial | partial | partial | no | no |
 | `ipfs` | partial | partial | partial | partial | partial | partial | no | no |
@@ -351,7 +351,6 @@ Reasons for `partial` and `no` are listed below for each provider.
 - `fetch` partial: use `gmulti restore --from-remote <url> --ref <ref>`
 - `branch_delete` partial: every bundle is a full copy; older ones keep deleted branches
 - `private_repos` partial: private only on an rclone crypt remote
-- `lfs` no: a bundle holds only Git objects
 
 ### Filebase and other hosted IPFS storage (`filebase`)
 
@@ -366,10 +365,9 @@ Reasons for `partial` and `no` are listed below for each provider.
 - `repo_list`, `repo_info` no: this is a backup target, not a Git remote; use `gmulti sync` and `gmulti restore`
 - `clone` partial: use `gmulti restore --from-remote <url> --to <directory>`
 - `fetch` partial: use `gmulti restore --from-remote <url> --ref <ref>`
-- `push`, `force_push`, `branch_create`, `tags` partial: same code as `rclone`; not tested with Filebase
+- `push`, `force_push`, `branch_create`, `tags`, `lfs` partial: same code as `rclone`; not tested with Filebase
 - `branch_delete` partial: every bundle is a full copy; older ones keep deleted branches
 - `private_repos` partial: private only on an rclone crypt remote
-- `lfs` no: a bundle holds only Git objects
 
 ### GitFlow Cloud (`gitflow`)
 

@@ -124,11 +124,139 @@ fn secrets_in_names_and_utf16_text_are_found() {
 }
 
 #[test]
-fn archives_that_cannot_be_scanned_are_named() {
-    let (s, _) = Sandbox::with_origin();
+fn data_that_nobody_can_read_is_never_sent_silently() {
+    let (s, origin) = Sandbox::with_origin();
+    let before = s.refs(&origin);
     s.commit("data.zip", "PK\u{3}\u{4}rest");
+    s.commit("keys/a.age", "age-encryption.org/v1\n-> X25519 abc\n");
+    let v = s.gm(&["push"]).fails(6, "uninspectable");
+    let list = v["error"]["details"]["uninspectable"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v:#}");
+    let find = |p: &str| list.iter().find(|u| u["path"] == p).unwrap();
+    assert_eq!(find("data.zip")["reason"], "damaged");
+    assert_eq!(find("keys/a.age")["reason"], "encrypted");
+    assert_eq!(s.refs(&origin), before);
+
+    // One file by its fingerprint, the other by its place.
+    let id = find("data.zip")["fingerprint"].as_str().unwrap();
+    s.gm(&["scan", "allow", id, "--reason", "test data, not an archive"])
+        .ok();
+    s.gm(&["push"]).fails(6, "uninspectable");
+    s.gm(&["config", "set", "uninspectable_paths", "keys/*.age"]).ok();
     let v = s.gm(&["push"]).ok();
-    assert!(v["warnings"].to_string().contains("compressed"), "{v:#}");
+    assert!(v["warnings"].to_string().contains("could not be checked"), "{v:#}");
+    // A new version of the first file needs a new decision.
+    s.commit("data.zip", "PK\u{3}\u{4}other");
+    s.gm(&["push"]).fails(6, "uninspectable");
+    s.gm(&["config", "set", "--global", "security.uninspectable", "warn"])
+        .ok();
+    assert!(
+        s.gm(&["push"]).ok()["warnings"]
+            .to_string()
+            .contains("could not be checked")
+    );
+}
+
+/// A tar archive in a gzip file, as a release script would add it.
+fn tar_gz(file: &str, content: &[u8]) -> Vec<u8> {
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::default()));
+    let mut h = tar::Header::new_gnu();
+    h.set_size(content.len() as u64);
+    b.append_data(&mut h, file, content).unwrap();
+    b.into_inner().unwrap().finish().unwrap()
+}
+
+#[test]
+fn secrets_inside_archives_stop_the_push() {
+    let (s, origin) = Sandbox::with_origin();
+    let before = s.refs(&origin);
+    let token = fake_token();
+    // The name says nothing about the format, and the archive lies in another one.
+    let inner = tar_gz("etc/app.conf", format!("a = 1\ntoken = {token}\n").as_bytes());
+    fs::write(s.work().join("photo.jpg"), tar_gz("inner", &inner)).unwrap();
+    s.commit("note.txt", "x\n");
+    let r = s.gm(&["push"]);
+    assert!(!r.stdout.contains(&token) && !r.stderr.contains(&token));
+    let v = r.fails(5, "secrets_detected");
+    let f = &v["error"]["details"]["findings"][0];
+    assert_eq!(f["path"], "photo.jpg!inner!etc/app.conf");
+    assert_eq!(f["line"], 2);
+    assert_eq!(s.refs(&origin), before);
+    s.assert_not_stored(&token);
+    // Clean archives are no obstacle.
+    s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    fs::write(s.work().join("ok.bin"), tar_gz("readme", b"nothing here\n")).unwrap();
+    s.commit("note.txt", "x\n");
+    let v = s.gm(&["push"]).ok();
+    assert_eq!(v["data"]["push"]["scan"]["compressed_files"], 1);
+}
+
+#[test]
+fn an_archive_bomb_is_refused_quickly() {
+    let (s, _) = Sandbox::with_origin();
+    s.gm(&["config", "set", "--global", "security.max_unpacked_bytes", "1000000"])
+        .ok();
+    fs::write(s.work().join("bomb"), tar_gz("zeros", &vec![0; 30_000_000])).unwrap();
+    s.commit("note.txt", "x\n");
+    let v = s.gm(&["push"]).fails(6, "uninspectable");
+    assert_eq!(v["error"]["details"]["uninspectable"][0]["reason"], "too_large");
+}
+
+#[test]
+fn the_files_behind_lfs_pointers_are_scanned_and_copied() {
+    let (s, origin) = Sandbox::with_origin();
+    let mirror = s.bare("mirror.git");
+    s.gm(&["backup", "add", "mirror", &mirror]).ok();
+    s.gm(&["backup", "add", "cloud", "rclone-bundle://enc/demo"]).ok();
+    let oid = s.commit_lfs("model.bin", b"large file\n");
+    // The repository names its own LFS server. A copy must not go there.
+    s.git(&["config", "-f", ".lfsconfig", "lfs.url", &format!("file://{origin}")]);
+    let c = s.commit("b.txt", "two\n");
+    let v = s.gm(&["push"]).ok();
+    assert_eq!(v["data"]["push"]["scan"]["lfs_files"][0]["oid"], oid.as_str(), "{v:#}");
+    for bare in [&origin, &mirror] {
+        assert_eq!(s.refs(bare)["refs/heads/main"], c);
+        assert_eq!(fs::read(Sandbox::lfs_path(bare, &oid)).unwrap(), b"large file\n");
+    }
+    // Both kinds of backup bring the file back.
+    for (from, to) in [("mirror", "copy1"), ("cloud", "copy2")] {
+        let v = s.gm(&["restore", "--from-remote", from, "--to", to]).ok();
+        assert_eq!(v["data"]["lfs_files"], 1, "{v:#}");
+        let git = s.work().join(to).join(".git");
+        let stored = Sandbox::lfs_path(&git.to_string_lossy(), &oid);
+        assert_eq!(fs::read(stored).unwrap(), b"large file\n");
+    }
+
+    // The pointer says nothing about the secret behind it.
+    let token = fake_token();
+    s.commit_lfs("dump.bin", format!("x\ntoken = {token}\n").as_bytes());
+    let v = s.gm(&["push"]).fails(5, "secrets_detected");
+    let f = &v["error"]["details"]["findings"][0];
+    assert_eq!(
+        (f["object_type"].as_str(), f["path"].as_str(), f["line"].as_u64()),
+        (Some("lfs_file"), Some("dump.bin"), Some(2))
+    );
+    assert_eq!(s.refs(&origin)["refs/heads/main"], c);
+}
+
+#[test]
+fn a_missing_or_altered_lfs_file_stops_the_push() {
+    let (s, origin) = Sandbox::with_origin();
+    let oid = s.commit_lfs("model.bin", b"large file\n");
+    let git = s.work().join(".git");
+    let local = Sandbox::lfs_path(&git.to_string_lossy(), &oid);
+    fs::write(&local, "something else\n").unwrap();
+    let v = s.gm(&["push"]).fails(6, "uninspectable");
+    assert_eq!(v["error"]["details"]["uninspectable"][0]["reason"], "damaged");
+    fs::remove_file(&local).unwrap();
+    let v = s.gm(&["push"]).fails(6, "uninspectable");
+    assert_eq!(v["error"]["details"]["uninspectable"][0]["reason"], "missing");
+    // The primary has it, so gm gets it from there.
+    let far = Sandbox::lfs_path(&origin, &oid);
+    fs::create_dir_all(far.parent().unwrap()).unwrap();
+    fs::write(&far, "large file\n").unwrap();
+    s.gm(&["push"]).ok();
+    assert!(local.exists());
 }
 
 #[test]
