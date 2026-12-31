@@ -52,6 +52,23 @@ fn non_fast_forward_is_refused_without_force() {
     assert_eq!(s.refs(&origin), before);
 }
 
+/// Git's own advice is a `git push`, which would go around the scan.
+#[test]
+fn a_push_without_a_destination_advises_gm_and_not_git() {
+    let (s, _) = Sandbox::with_origin();
+    let hint = |args: &[&str]| {
+        let v = s.gm(args).fails(1, "git_failed");
+        v["error"]["hint"].as_str().unwrap_or("").to_owned()
+    };
+    s.git(&["checkout", "-q", "-b", "new"]);
+    assert!(hint(&["push"]).contains("`gm push -u <remote> <branch>`"));
+    s.git(&["branch", "-q", "--set-upstream-to", "origin/main"]);
+    assert!(hint(&["push"]).contains("`gm push <remote> HEAD:"));
+    s.git(&["checkout", "-q", "--detach"]);
+    assert!(hint(&["push"]).contains("`gm push <remote> HEAD:"));
+    assert!(hint(&["push", "origin", "nothing"]).contains("no local branch"));
+}
+
 #[test]
 fn force_push_needs_confirmation_even_without_a_terminal_and_keeps_the_old_commits() {
     let (s, origin) = Sandbox::with_origin();

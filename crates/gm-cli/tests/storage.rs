@@ -210,6 +210,49 @@ fn an_upload_that_fails_leaves_the_storage_as_it_was() {
     assert!(after.len() == 2 && after != before, "{after:?}");
 }
 
+/// Storage has no lease, so gm looks again directly before it uploads.
+#[test]
+fn an_upload_of_another_computer_is_not_overwritten() {
+    use std::os::unix::fs::PermissionsExt;
+    for url in ["rclone://enc/demo", "rclone-bundle://enc/demo"] {
+        let (s, _) = Sandbox::with_origin();
+        s.gm(&["provider", "enable", "rclone-git"]).ok();
+        s.gm(&["provider", "enable", "rclone"]).ok();
+        s.gm(&["push", url, "main"]).ok();
+        let (demo, ours, theirs) = (s.path("home/rclone/enc/demo"), s.path("ours"), s.path("theirs"));
+        let copy = |from: &std::path::Path, to: &std::path::Path| {
+            fs::create_dir(to).unwrap();
+            for f in fs::read_dir(from).unwrap() {
+                let f = f.unwrap();
+                fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        };
+        copy(&demo, &ours);
+        s.gm(&["push", url, "main:theirs"]).ok();
+        fs::rename(&demo, &theirs).unwrap();
+        copy(&ours, &demo);
+        s.commit("b.txt", "two\n");
+        // The hook runs after gm read the storage and before it uploads.
+        let hook = s.work().join(".git/hooks/pre-push");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nrm -r '{0}' && cp -r '{1}' '{0}'\n",
+                demo.display(),
+                theirs.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        s.gm(&["push", url, "main"]).fails(7, "remote_changed");
+        let v = s.gm(&["restore", "--from-remote", url, "--to", "all"]).ok();
+        assert!(v["data"]["refs"].get("refs/heads/theirs").is_some(), "{v:#}");
+        fs::remove_file(&hook).unwrap();
+        s.gm(&["push", url, "main"]).ok();
+    }
+}
+
 #[test]
 fn a_stored_archive_cannot_run_programs_or_leave_its_directory() {
     let (s, _) = Sandbox::with_origin();

@@ -540,7 +540,28 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
 pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
     let s = stderr.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| s.contains(n));
-    if has(&["error: 429", "http 429", "rate limit", "too many requests"]) {
+    // Git advises a `git push` here, which nobody would scan.
+    if has(&["has no upstream branch"]) {
+        (
+            ErrorCode::GitFailed,
+            Some("name the destination once: `gm push -u <remote> <branch>`; a plain `git push` would skip the scan"),
+        )
+    } else if has(&[
+        "does not match\nthe name of your current branch",
+        "you are not currently on a branch",
+    ]) {
+        (
+            ErrorCode::GitFailed,
+            Some(
+                "name both sides: `gm push <remote> HEAD:<branch on the remote>`; a plain `git push` would skip the scan",
+            ),
+        )
+    } else if has(&["src refspec"]) {
+        (
+            ErrorCode::GitFailed,
+            Some("there is no local branch, tag or commit with this name; see `gm branch --all` and `gm tag`"),
+        )
+    } else if has(&["error: 429", "http 429", "rate limit", "too many requests"]) {
         (ErrorCode::RateLimited, Some("wait for the limit to reset, then retry"))
     } else if has(&[
         "error: 413",
