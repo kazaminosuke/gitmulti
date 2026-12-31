@@ -60,6 +60,39 @@ fn rename(v: &mut Value) {
     }
 }
 
+/// Texts of gm itself inside of results. Names of files, commit messages and the like stay as
+/// they are.
+fn rename_own(v: &mut Value) {
+    const OWN: &[&str] = &[
+        "hint",
+        "cause",
+        "note",
+        "notes",
+        "detail",
+        "warnings",
+        "checks",
+        "setup",
+        "steps",
+        "required_actions",
+    ];
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(rename_own),
+        Value::Object(o) => {
+            let error = o.contains_key("code") && o.contains_key("message");
+            // The reason of a user, such as for an accepted finding, has no such neighbour.
+            let feature = o.contains_key("support");
+            for (k, x) in o {
+                if OWN.contains(&k.as_str()) || (error && k == "message") || (feature && k == "reason") {
+                    rename(x);
+                } else {
+                    rename_own(x);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn finish(command: &str, json_mode: bool, result: Result<Reply, GmError>) -> u8 {
     let reply = result.unwrap_or_else(|e| Reply {
         error: Some(e),
@@ -77,12 +110,12 @@ pub fn finish(command: &str, json_mode: bool, result: Result<Reply, GmError>) ->
     if let Some(e) = &mut reply.error {
         e.message = named(&e.message);
         e.hint = e.hint.as_deref().map(named);
-    }
-    for list in ["/checks", "/setup", "/required_actions", "/push/required_actions"] {
-        if let Some(v) = reply.data.pointer_mut(list) {
-            rename(v);
+        e.cause = e.cause.as_deref().map(named);
+        if let Some(d) = &mut e.details {
+            rename_own(d);
         }
     }
+    rename_own(&mut reply.data);
     // A closed pipe is not an error worth a panic.
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();

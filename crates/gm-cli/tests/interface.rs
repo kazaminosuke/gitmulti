@@ -812,4 +812,26 @@ fn help_examples_use_the_name_of_the_program() {
             assert!(!text.contains(&format!("\n  {other} ")), "{text}");
         }
     }
+    // Agents run what the JSON advises, and another program can have the name `gm`.
+    let run = |args: &[&str]| {
+        let mut c = s.command(env!("CARGO_BIN_EXE_gmulti"), &s.work());
+        String::from_utf8(c.arg("--json").args(args).output().unwrap().stdout).unwrap()
+    };
+    let list = run(&["provider", "list"]);
+    let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&list).unwrap()["data"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut all = vec![list, run(&["doctor"]), run(&["provider", "setup"])];
+    for id in &ids {
+        all.push(run(&["provider", "info", id]));
+        all.push(run(&["auth", "logout", id]));
+        all.push(run(&["account", "export", id, "--to", "x", "--confirm-secret-export"]));
+    }
+    for text in &all {
+        assert!(!text.contains("`gm "), "{text}");
+    }
+    assert!(all.iter().any(|t| t.contains("`gmulti auth login keybase`")));
 }
