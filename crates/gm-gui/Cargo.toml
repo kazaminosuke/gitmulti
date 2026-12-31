@@ -1,0 +1,65 @@
+# A workspace of its own, with its own Cargo.lock: whoever installs only the command line needs
+# neither AntiWebUI nor its forks.
+[workspace]
+
+[package]
+name = "gm-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+authors = ["kazaminosuke"]
+repository = "https://github.com/kazaminosuke/gitmulti"
+description = "Window to manage accounts, backups and checks of GitMulti"
+
+[[bin]]
+name = "gmulti-gui"
+path = "src/main.rs"
+
+[dependencies]
+anti-webui = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6289c7501cb13982efa2d55f3791657b3e3eecc2" }
+anti-webui-md3e = { git = "https://github.com/bea4dev/AntiWebUI", rev = "6289c7501cb13982efa2d55f3791657b3e3eecc2" }
+gm-core = { version = "0.1.0", path = "../gm-core" }
+gm-providers = { version = "0.1.0", path = "../gm-providers" }
+jiff = "1.1.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync"] }
+zbus = { version = "5.19.2", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+result_large_err = "allow"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# AntiWebUI needs these forks. Cargo ignores the `[patch]` of a dependency, so it stands here again.
+[patch.crates-io]
+naga = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+naga-types = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-core = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-core-deps-apple = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-core-deps-emscripten = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-core-deps-windows-linux-android = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-hal = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-naga-bridge = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+wgpu-types = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+parley = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }
+fontique = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }
+parlance = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }
+parley_engine = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }

@@ -7,7 +7,8 @@
 - `crates/gm-providers`: one descriptor and implementation for each service.
 - `crates/gm-cli`: arguments, confirmation, text and JSON output. The program is `gmulti`; `gm` is an optional short name.
   Source text may say `` `gm push` ``: `output::named` prints the name that the user typed.
-- A future `gm-gui` would use only `gm-core` and `gm-providers`.
+- `crates/gm-gui`: the window `gmulti-gui`, made with AntiWebUI. It uses only `gm-core` and `gm-providers`, and is a
+  workspace of its own, so run Cargo inside its directory. What both programs need belongs in `gm-core`.
 
 Design decisions and their reasons: `docs/PLAN.md`. Security limits: `docs/SECURITY.md`.
 
@@ -19,12 +20,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 GM_UPDATE_DOCS=1 cargo test -p gm-cli --test docs   # after changing the CLI or a descriptor
 GM_TEST_REAL_TOOLS=/path/to/bin cargo test -p gm-cli # uses the real gitleaks in that directory
+cd crates/gm-gui && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 After a change of `Cargo.lock`, write the license texts again (needs `cargo install cargo-about --version 0.9.3 --locked`):
 
 ```sh
 cargo about generate -m crates/gm-cli/Cargo.toml --locked --fail about.hbs -o THIRD-PARTY-LICENSES.md
+cargo about generate -m crates/gm-gui/Cargo.toml -c crates/gm-gui/about.toml --locked --fail about.hbs \
+  -o crates/gm-gui/THIRD-PARTY-LICENSES.md
 ```
 
 `.github/workflows/ci.yml` runs the same checks, compares that file and makes a release build.
@@ -53,4 +57,6 @@ cargo about generate -m crates/gm-cli/Cargo.toml --locked --fail about.hbs -o TH
 - `error.code`, exit codes and JSON field names are a public contract. Add, do not rename.
 - `--json` and `--non-interactive` never skip a confirmation.
 - Scan and send the same objects. Git settings that change either one are switched off in `git.rs` or refused.
+- The window never shows a secret, and exports one only after an explicit yes. Its tests press the real buttons in a
+  process of their own (`gm-gui/tests/common`). A new remark of a provider needs Japanese in `gm-gui/src/ja.rs`.
 - Every correction of a protection needs a test that fails without it.

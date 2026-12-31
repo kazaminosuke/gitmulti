@@ -56,6 +56,24 @@ cargo install --path crates/gm-cli --bin gm --locked
 
 `gmulti doctor` は、`gm` が別のプログラムや別名を指していると警告します。
 
+### GUI `gmulti-gui`(任意)
+
+```sh
+cargo install --path crates/gm-gui --locked
+install -Dm644 crates/gm-gui/gmulti-gui.desktop ~/.local/share/applications/gmulti-gui.desktop   # アプリ一覧に出す
+```
+
+GUIは独立したワークスペースです。AntiWebUIとその依存は、CLIのビルドには入りません。
+
+- 動作を確かめたのは、CachyOS上のWayland(Hyprland 0.57.2とsway)です。拡大率は1.25倍と2倍を試しました。
+- 描画にはVulkanかOpenGLのドライバー、ビルドと実行には `libxkbcommon`、`libxkbcommon-x11`、`libxcb`、`fontconfig` が必要です。
+- フォルダーの選択とダークテーマの自動判定には、XDG Desktop Portalを使います。ない場合はパスを直接入力し、テーマを
+  設定画面で選んでください。
+- 公式クライアントが対話を必要とするログインでは、ターミナルを開きます。`TERMINAL` があればそれを、なければ
+  `xdg-terminal-exec`、foot、kittyなどを順に探します。
+- 設定と資格情報はCLIと共通です。GUIだけの項目(テーマ、言語、リポジトリの一覧)は `~/.config/gm/gui.toml` に置きます。
+- `~/.local/bin`、`~/.cargo/bin`、`~/.radicle/bin` は、`PATH` になくても公式クライアントを探します。
+
 ## 更新
 
 ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いGitMultiは自分より新しい
@@ -107,6 +125,8 @@ gmulti auth logout gerrithub       # 保存したトークンがある場合
 
    ```sh
    cargo uninstall gm-cli
+   cargo uninstall gm-gui    # GUIを入れた場合
+   rm ~/.local/share/applications/gmulti-gui.desktop
    ```
 
 4. 不要なら、上の表の場所を削除します。`~/.local/share/gm/backups/` は中身を確かめてから消してください。

@@ -10,8 +10,10 @@
 - 失われた作業を、新しいローカルブランチか新しいディレクトリへ**復元**します。
 - 安定したエラーコードと終了コードを持つ**JSON出力**で、スクリプトやAIエージェントから使えます。
 
-Rust製で、GUIはありません。Linuxを使う1人の利用者を想定しています。Windowsは設計で考慮しただけで、ビルドも
-テストもしていません。
+Rust製です。Linuxを使う1人の利用者を想定しています。Windowsは設計で考慮しただけで、ビルドもテストもしていません。
+
+人が手で行う管理のために、GUIの `gmulti-gui` もあります。ログイン、公式クライアントの導入状況、バックアップ先、復元、
+機密検査の結果、診断を扱います。処理と設定はCLIと共通で、別にインストールします。CLIだけでも全機能を使えます。
 
 ## 現在の状態
 
@@ -31,6 +33,12 @@ cargo install --path crates/gm-cli --bin gmulti --locked
 
 `--bin gm` を指定すると、同じプログラムが短い名前で入ります。`gm` が空いている場合だけ使ってください。GraphicsMagickの
 コマンドや、シェルの設定にある別名と衝突することがあります。どちらも `gmulti doctor` が知らせます。
+GUIは別のプログラムです。ビルドはCLIよりかなり大きくなります。
+
+```sh
+cargo install --path crates/gm-gui --locked
+```
+
 ほかにGit 2.36以降(確認したのは2.98.0だけ)と [gitleaks](https://github.com/gitleaks/gitleaks) 8.19以降が必要です。詳細は
 [docs/INSTALL.md](docs/INSTALL.md) にあります。
 
@@ -79,5 +87,6 @@ Copyright (c) 2026 kazaminosuke。[MIT](LICENSE-MIT) または [Apache-2.0](LICE
 
 コードはAIモデルを使って書かれています(コミットメッセージを参照)。参照した他プロジェクトのソースコードと照合し、
 コピーは見つかりませんでした。Cargoが取得するライブラリには、それぞれのライセンスがあり、文面は
-[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) にまとめています。ビルド済みのプログラムを配布する場合は、この
-ファイルを添える必要があります。CIがこのファイルを照合し、ほかのライセンスのライブラリを拒否します。
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) にまとめています。GUIには[専用の一覧](crates/gm-gui/THIRD-PARTY-LICENSES.md)と、
+内蔵フォントについて書いた [NOTICE.md](crates/gm-gui/NOTICE.md) があります。ビルド済みのプログラムを配布する場合は、
+これらを添える必要があります。CIが一覧を照合し、ほかのライセンスのライブラリを拒否します。

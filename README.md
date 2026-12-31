@@ -10,7 +10,10 @@
 - **Restores** lost work into a new local branch or a new directory.
 - **Speaks JSON** with stable error and exit codes, for scripts and AI agents.
 
-It is written in Rust, has no GUI, and is made for one user on Linux. Windows was kept in mind but never built or tested.
+It is written in Rust and made for one user on Linux. Windows was kept in mind but never built or tested.
+
+`gmulti-gui` is a window for the same work that people do by hand: logins, official programs, backup targets, restore,
+findings and checks. It uses the same code and settings, is installed separately, and the command line never needs it.
 
 ## Status
 
@@ -30,6 +33,12 @@ cargo install --path crates/gm-cli --bin gmulti --locked
 
 `--bin gm` installs the same program under a short name. Do that only if `gm` is free: GraphicsMagick has a command
 and some shell configurations have an alias with that name. `gmulti doctor` reports both.
+The window is a program of its own, and its build is much larger:
+
+```sh
+cargo install --path crates/gm-gui --locked
+```
+
 You also need Git 2.36 or later (tested only with 2.98.0) and [gitleaks](https://github.com/gitleaks/gitleaks) 8.19 or later. See
 [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -78,5 +87,6 @@ option (`MIT OR Apache-2.0`). Unless you state otherwise, a contribution that yo
 
 The code was written with an AI model (see the commit messages). It was compared with the projects whose source code was
 read for it, and no copied code was found. The libraries that Cargo downloads have their own licenses:
-[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) has their texts. Whoever distributes a finished program has to include
-that file. CI checks it and refuses libraries with other licenses.
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) has their texts, and for the window
+[its own list](crates/gm-gui/THIRD-PARTY-LICENSES.md) and [NOTICE.md](crates/gm-gui/NOTICE.md), which covers the font. Whoever
+distributes a finished program has to include them. CI checks the lists and refuses libraries with other licenses.

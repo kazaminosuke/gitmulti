@@ -43,6 +43,23 @@ jobs:
           GM_TEST_REAL_TOOLS="$RUNNER_TEMP/tools" cargo test -p gm-cli --locked
       - run: cargo build --release --locked
 
+  window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: crates/gm-gui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal --component clippy,rustfmt && rustup default 1.100
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
   licenses:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -61,5 +78,8 @@ jobs:
           echo "$RUNNER_TEMP/about" >> "$GITHUB_PATH"
       # Fails when a library offers none of the licenses that about.toml accepts.
       - run: cargo about generate -m crates/gm-cli/Cargo.toml --locked --fail about.hbs -o "$RUNNER_TEMP/licenses.md"
+      - run: cargo about generate -m crates/gm-gui/Cargo.toml -c crates/gm-gui/about.toml --locked --fail about.hbs -o "$RUNNER_TEMP/window.md"
       - name: Compare THIRD-PARTY-LICENSES.md
-        run: diff -u THIRD-PARTY-LICENSES.md "$RUNNER_TEMP/licenses.md"
+        run: |
+          diff -u THIRD-PARTY-LICENSES.md "$RUNNER_TEMP/licenses.md"
+          diff -u crates/gm-gui/THIRD-PARTY-LICENSES.md "$RUNNER_TEMP/window.md"
