@@ -66,7 +66,7 @@ gmulti sync --status
 ```sh
 gmulti clone <URL>                                              # Remoteが無事な場合
 gmulti restore --from-remote <バックアップ先のURL> --to ./project                # 通常のGit Remote
-gmulti restore --from-remote rclone-bundle://<remote>/<path> --to ./project
+gmulti restore --from-remote rclone-bundle://<remote>/<path> --to ./project    # rclone:// と ipfs:// も同じ
 gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファイル> --to ./project
 ```
 
@@ -105,8 +105,8 @@ gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファ
 4. 結果に表示される残りの作業を行います。
 
    - バックアップ先ごとに `gmulti push <名前> --purge-sensitive <ブランチ>` を実行する。
-   - rcloneの古いBundleを消す。次の `gmulti sync` が成功した後、`rclone lsf <remote>:<path>` で名前を確かめ、古い
-     `.bundle` と同名の `.bundle.json` を `rclone deletefile` で消す。次の同期が一覧を直す。
+     rcloneの保存先では、これが機密を含む古いBundleと、どこからも使われなくなったGit LFSのファイルも消す。ほかに
+     ない内容を持つ古いBundleは残し、名前を警告する。`gmulti restore --from-remote` で中身を確かめてから、`rclone` で消す。
    - 同じコミットを含む別のブランチ、タグ、`gm-rescue/` のブランチを消す。
    - サービスのサポートに、キャッシュとPull Requestに残るコミットの削除を依頼する。
 

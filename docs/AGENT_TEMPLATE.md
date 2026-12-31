@@ -20,11 +20,16 @@ Paths can differ between versions of a tool, so check its documentation.
   again with `--confirm <plan id>` only after I agree to that plan.
 - Exit code 5 means that a secret was found. Remove it from the commits. Never use `git push` to get around it, and
   use `gmulti scan allow` only after I confirm that the finding is false.
-- Exit code 11 means that the push worked and a backup failed. Run `gmulti sync --retry-failed`, and tell me if it
-  fails again.
+- Exit code 6 means that something could not be scanned, so nothing was sent. For `uninspectable`, show me the files
+  in `error.details`; only I decide whether an encrypted or damaged file may be sent.
+- Exit code 11 after a push means that the push worked and a backup failed. Run `gmulti sync --retry-failed`, and tell
+  me if it fails again.
+- If a provider does not work, `gmulti provider setup <id> --json` names what is missing and how to get it. Logins and
+  new identities are mine to make.
 - A backup with the status `deferred` was left for later on purpose. Do nothing about it, and do not run
   `gmulti sync` in a loop.
 - Exit code 8 is a network problem or a rate limit. Wait as long as `error.hint` says before you try again.
+- Never run `gmulti provider verify` or enable a provider unless I ask for it.
 - Never use `--allow-public`, `--purge-sensitive`, `gmulti history release`, `gmulti primary rebuild`,
   `gmulti archive request` or a secret export unless I ask for it.
 - Lost commits: `gmulti history`, then `gmulti restore --op <operation>`.

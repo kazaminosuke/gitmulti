@@ -26,13 +26,20 @@ GM_TEST_REAL_TOOLS=/path/to/bin cargo test -p gm-cli # uses the real gitleaks in
 ## Rules
 
 - Tests use `Sandbox` from `crates/gm-cli/tests/common`. It has its own HOME, PATH and configuration and no D-Bus
-  session. Never let a test reach real repositories, credentials or services.
+  session. Never let a test reach real repositories, credentials or services. `World` in `common/world.rs` adds
+  substitutes for the services; every provider has a test in `providers.rs` that runs `gmulti provider verify` on them.
 - Do not guess an API or a command. Use upstream source code or the real tool. If only documentation was available,
-  set `Evidence::DocsOnly` and mark the capabilities `Partial`.
-- `Support::Yes` means that it was seen to work. Everything else is `Partial` or `No` with the exact reason.
+  set `Evidence::DocsOnly`.
+- A `Feature` says two things that do not depend on each other: whether gm does it, and how that was tested.
+  `Feature::SERVICE`, `TOOL` and `MOCK` are implemented; use the strongest one that was really seen. Never call a
+  feature partial because nobody tested it, and never raise the test state because the code looks right.
+- `Feature::impossible` is only for what the service has no legitimate way to do, with the exact reason. Look for
+  another official way first. Unfinished work is `Missing` or `Partial`, and a test fails while any is left.
 - Run programs through `exec::Cmd`, never through a shell. Put `--` or a checked value before user input.
 - Secrets have the type `Secret`. They never go into arguments, logs, errors or files.
 - Anything that replaces or deletes remote commits goes through `push::run` or `transfer::apply`.
+- An official tool may send commits while it creates a repository. Keep them away from it, or call
+  `scan::before_publication` first.
 - `error.code`, exit codes and JSON field names are a public contract. Add, do not rename.
 - `--json` and `--non-interactive` never skip a confirmation.
 - Scan and send the same objects. Git settings that change either one are switched off in `git.rs` or refused.

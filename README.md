@@ -14,10 +14,12 @@ It is written in Rust, has no GUI, and is made for one user on Linux. Windows wa
 
 ## Status
 
-Version 0.1. The core, the CLI and the `generic` and `rclone` providers were tested with real tools on local
-repositories. **No provider was tested by writing to a real account.** Many providers are written from source code or
-documentation only. [docs/PROVIDERS.md](docs/PROVIDERS.md) states for each one what works, what does not and how it
-was checked.
+Version 0.1. Every feature that the 23 providers allow is implemented. **None was tested by writing to a real account.**
+Some were tested with the real programs on an isolated computer, others only against substitutes.
+[docs/PROVIDERS.md](docs/PROVIDERS.md) lists for each feature whether it exists and, separately, how it was tested.
+
+`gmulti provider setup <ID>` shows what a provider still needs. `gmulti provider verify <ID>` tests it with the real
+service, in one repository that exists only for this test.
 
 ## Install
 
@@ -40,9 +42,9 @@ gmulti backup add cloud rclone-bundle://my-crypt-remote/project
 gmulti sync --status                             # compares the real remote refs
 ```
 
-After that, `gmulti push` also updates the backup targets. Targets on networks that publish permanent data are the
-exception: they are updated only by `gmulti sync`. A push also skips a target that was updated a short time ago; the
-next push or `gmulti sync` brings it up to date.
+After that, `gmulti push` also updates every enabled backup target, whatever kind of service it is. Nothing is sent when
+nothing changed. A target that fails does not make the push fail: gmulti reports it separately (exit code 11) and the
+next push or `gmulti sync` tries again. Networks that publish permanent data are off until you enable them.
 
 ```sh
 gmulti push --force-with-lease                   # prints the plan and a plan ID, changes nothing

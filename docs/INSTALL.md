@@ -17,6 +17,14 @@
 | `rclone` | `rclone-bundle://` のバックアップ先 |
 | `ngit`、`rad` など | 各プロバイダー([PROVIDERS.md](PROVIDERS.md) を参照) |
 
+プロバイダーごとの不足は、次のコマンドで確かめられます。入れ方と次にすることも表示し、何も変更しません。
+
+```sh
+gmulti provider list
+gmulti provider setup <ID>             # サービスには接続しない
+gmulti provider setup <ID> --online    # 接続とログインも確かめる
+```
+
 gitleaksがなくても動きますが、検査はgmultiの組み込み規則だけになります。その場合、Privateと確認できない送信先への
 Pushは拒否されます。
 

@@ -5,11 +5,13 @@
 | 種類 | 保存する場所 | ログアウト |
 | --- | --- | --- |
 | GitGudなど、トークンを使うサービス | OSの資格情報ストア(gmultiが保存) | `gmulti auth logout <provider>` |
-| GitHub | `gh` | `gh auth logout` |
-| ngit、Radicle、Tangled、Keybaseなど | それぞれの公式ツール | 公式ツールで行う |
+| GitHub、Tangled、Keybase、ngit | それぞれの公式ツール | `gmulti auth logout <provider>`(公式ツールのログアウトを実行) |
+| rclone | rclone.conf | `gmulti account use rclone <remote>` の後に `gmulti auth logout rclone`。対応するストレージだけ |
+| Radicle、Hashtree、Freenet、Gitopiaなど | それぞれの公式ツール | ない。鍵そのものがアカウントのため |
 | SSH鍵、Gitのcredential helper | これまでどおり | gmultiは関与しない |
 
-gmultiは、ほかのツールの認証情報を変更も削除もしません。
+gmultiが、頼まれていないのにほかのツールの認証情報を変更・削除することはありません。既存のIdentityがある場合、
+作成とインポートは上書きせずに停止します。
 
 ## ログイン
 
@@ -44,13 +46,19 @@ Gitへは、対象のホストに限って応答するcredential helper経由で
 | --- | --- | --- |
 | gmultiのバックアップ鍵 | `gmulti backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
 | rclone cryptのパスワード | `rclone config file` が示すファイルを保管 | クラウド上のBundleを読めない |
-| Nostr(ngit) | `ngit account export-keys` を自分で実行 | そのnpubでは二度と更新できない |
-| Radicle | `rad self --home` の `keys` とパスフレーズ | そのDIDのリポジトリを更新できない |
-| Hashtree | `~/.hashtree/keys`(平文のnsec) | 同上 |
-| Twigpine | `~/.twigpine/identity.pem`(暗号化されていない) | 同上 |
+| Nostr(ngit) | `gmulti account export nostr` | そのnpubでは二度と更新できない |
+| Radicle | `gmulti account export radicle` とパスフレーズ | そのDIDのリポジトリを更新できない |
+| Hashtree(Iris)、Twigpine、Freenet、Gitopia、GOSH、Reticulum、IPFS | `gmulti account export <provider>` | 同上 |
+| rclone | `gmulti account export rclone` | 上の「rclone crypt」と同じ |
 | Keybase | `keybase paperkey` で紙の鍵を追加 | 全端末を失うと暗号化リポジトリを読めない |
 
-ngit、Radicle以外の行は、公式の文書かソースコードで確認しただけで、実際には試していません。
+```sh
+gmulti account export nostr --to nostr-key.txt --confirm-secret-export
+gmulti account import nostr --from nostr-key.txt        # 新しい端末で
+```
+
+どれを実物のツールで確認し、どれが代役でのテストだけかは、[PROVIDERS.md](PROVIDERS.md) の `identity_export` と
+`identity_import` の欄にあります。Keybaseの行は公式の文書で確認しただけです。
 
 書き出したファイルは秘密そのものです。リポジトリやクラウドに平文で置かず、暗号化した外部媒体や紙で保管して
 ください。復元できることも一度確かめてください。
@@ -89,7 +97,7 @@ AIエージェントに任せず、自分の端末で行ってください。
 `~/.gitconfig` をdotfilesのリポジトリやバックアップに入れていた場合、鍵は漏れたと考えてください。nsecは作り直しが
 できないため、新しいIdentityへ移る必要があります。
 
-この手順は、ngit 3.3.1と使い捨ての鍵を使い、隔離した環境で確認しました。確認できたのは、`nostr.nsec` が設定から
+この手順は、ngit 3.3.0と使い捨ての鍵を使い、隔離した環境で確認しました。確認できたのは、`nostr.nsec` が設定から
 消えて `credentials.json` に移るところまでです。OSの資格情報ストアへの保存は試していません。
 
 ## ログアウトとIdentityの削除は別のもの
