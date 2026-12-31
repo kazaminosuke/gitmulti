@@ -2,6 +2,8 @@
 //! Nothing here can reach the user's configuration, credentials or network services.
 #![allow(dead_code)]
 
+pub mod world;
+
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
@@ -210,6 +212,11 @@ impl Sandbox {
             .env("GIT_CEILING_DIRECTORIES", self.root())
             // Without a session bus there is no way to the real credential store.
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            // Nothing listens there, so an address of a real service leads nowhere.
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("no_proxy", "127.0.0.1,localhost")
             .env("LANG", "C.UTF-8")
             .current_dir(cwd)
             .stdin(Stdio::null());

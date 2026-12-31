@@ -17,6 +17,17 @@ fn status(v: &serde_json::Value, target: &str) -> String {
         .to_owned()
 }
 
+/// A busy computer needs time, so only a program that hangs reaches the limit.
+fn wait_for(file: &Path) {
+    for _ in 0..2400 {
+        if file.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("{} did not appear", file.display());
+}
+
 #[test]
 fn one_broken_target_does_not_stop_the_others() {
     let (s, origin) = Sandbox::with_origin();
@@ -122,14 +133,7 @@ fn a_held_lock_refuses_a_second_operation() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let started = Path::new(&origin).join("started");
-    for _ in 0..400 {
-        if started.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(started.exists());
+    wait_for(&Path::new(&origin).join("started"));
     s.gm(&["push"]).fails(7, "locked");
     s.gm(&["sync"]).fails(7, "locked");
     fs::write(Path::new(&origin).join("go"), "").unwrap();
@@ -142,7 +146,11 @@ fn a_killed_process_is_detected_and_the_work_can_be_repeated() {
     let (s, _) = Sandbox::with_origin();
     let mirror = s.bare("mirror.git");
     s.gm(&["backup", "add", "mirror", &mirror]).ok();
-    s.hook(&mirror, "pre-receive", "#!/bin/sh\ntouch started\nsleep 2\nexit 1\n");
+    s.hook(
+        &mirror,
+        "pre-receive",
+        "#!/bin/sh\ntouch started\nwhile [ ! -e go ]; do sleep 0.05; done\ntouch ended\nexit 1\n",
+    );
     let c = s.commit("b.txt", "two\n");
     let mut child = s
         .command(env!("CARGO_BIN_EXE_gm"), &s.work())
@@ -150,19 +158,14 @@ fn a_killed_process_is_detected_and_the_work_can_be_repeated() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let started = Path::new(&mirror).join("started");
-    for _ in 0..400 {
-        if started.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    wait_for(&Path::new(&mirror).join("started"));
     child.kill().unwrap();
     child.wait().unwrap();
     let list = s.gm(&["backup", "list"]).ok();
     assert_eq!(list["data"]["targets"][0]["state"]["status"], "running");
     fs::remove_file(Path::new(&mirror).join("hooks/pre-receive")).unwrap();
-    std::thread::sleep(Duration::from_millis(2200));
+    fs::write(Path::new(&mirror).join("go"), "").unwrap();
+    wait_for(&Path::new(&mirror).join("ended"));
     let v = s.gm(&["sync", "--retry-failed"]).ok();
     assert!(v["warnings"][0].as_str().unwrap().contains("interrupted"), "{v:#}");
     assert_eq!(s.refs(&mirror)["refs/heads/main"], c);

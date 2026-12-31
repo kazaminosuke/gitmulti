@@ -239,7 +239,7 @@ fn plaintext_of_an_interrupted_scan_is_removed_by_the_next_command() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if s.path("home/started").exists() {
             break;
         }
