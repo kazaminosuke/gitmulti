@@ -55,7 +55,7 @@ static D: Descriptor = Descriptor {
         "The service calls itself a preview; do not keep the only copy there.",
         "Unlisted repositories can be read by anyone who has the URL.",
         "Git gets its credential from `sf`, for this one service and only while gm runs Git. `sf` makes one for each repository when it is needed; it is valid for 7 days.",
-        "It runs the workflows in `.github/workflows` of a copy too, and a push cannot switch that off. A job with `if: github.server_url == 'https://github.com'` runs only at GitHub.",
+        "It runs the workflows in `.github/workflows` of a copy too, and a push to the default branch cannot switch that off. When a repository has a directory `.forge/workflows`, SmolForge reads only that one.",
         "Addresses must end in `.git`: `sf` gives no credential for others.",
     ],
 };
