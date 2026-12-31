@@ -306,8 +306,6 @@ fn nostr_identities_show_only_public_keys() {
     assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "npub1abc");
     s.gm(&["account", "export", "nostr", "--to", "x"])
         .fails(4, "confirmation_required");
-    s.gm(&["repo", "create", "x", "--provider", "nostr"])
-        .fails(12, "visibility_policy");
 }
 
 #[test]

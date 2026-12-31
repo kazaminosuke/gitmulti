@@ -121,8 +121,8 @@ pub async fn inspect(ctx: &Ctx, p: &dyn Provider, online: bool) -> Setup {
     if enabled {
         steps.push(Step::ok("enabled", "yes"));
     } else {
-        let why = if d.public_only {
-            "no, because everything sent there is public and may be permanent"
+        let why = if d.permanent {
+            "no, because nobody can withdraw what was sent there"
         } else {
             "no, because it is experimental or was not tested with the service"
         };

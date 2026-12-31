@@ -122,6 +122,26 @@ impl Api {
         }
     }
 
+    /// One question without a second attempt. Every answer counts, also a refusal.
+    pub async fn ask(&self, path: &str, accept: &str) -> Result<(u16, Vec<u8>)> {
+        let network = |e: reqwest::Error| {
+            GmError::new(ErrorCode::Network, "the service did not answer")
+                .cause(e.without_url())
+                .target(&self.base)
+        };
+        let url = format!("{}{path}", self.base);
+        let request = self.client.get(url).header(header::ACCEPT, accept);
+        let mut response = request.send().await.map_err(network)?;
+        let mut body = vec![];
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_BODY {
+                break;
+            }
+        }
+        Ok((response.status().as_u16(), body))
+    }
+
     /// Streams a file to disk. Follows one redirect, without credentials.
     pub async fn download(&self, path: &str, to: &std::path::Path) -> Result<()> {
         use std::io::Write;

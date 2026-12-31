@@ -17,6 +17,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::SourceRead,
     default_enabled: false,
     public_only: true,
+    permanent: true,
     hosts: &[],
     schemes: &["gosh"],
     homepage: "https://gosh.sh",

@@ -15,6 +15,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::ToolRun,
     default_enabled: false,
     public_only: false,
+    permanent: false,
     hosts: &[],
     schemes: &["twigpine", "gitlawb"],
     homepage: "https://twigpine.com",

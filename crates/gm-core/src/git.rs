@@ -41,6 +41,15 @@ impl Git {
         })
     }
 
+    /// An empty repository for questions to a remote from outside of one. Git itself does not
+    /// need it, but some remote helpers stop without `GIT_DIR`.
+    pub async fn scratch(ctx: &Ctx) -> Result<(crate::fsutil::WorkDir, Self)> {
+        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
+        let git = Self::new(ctx, work.path())?.with_env("GIT_DIR", &work.path().to_string_lossy());
+        git.ok(["init", "--quiet", "--bare", "--template="]).await?;
+        Ok((work, git))
+    }
+
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }

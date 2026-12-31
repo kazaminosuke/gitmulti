@@ -389,7 +389,8 @@ pub async fn remote_to_dir(ctx: &Ctx, url: &RemoteUrl, dir: &Path) -> Result<Res
     let outer = Git::new(ctx, std::env::current_dir()?)?;
     let stage = stage_for(ctx, &outer, None, url).await?;
     let (at, files) = source_of(stage.as_ref(), url);
-    let refs = outer.ls_remote(at.as_str()).await?;
+    let (_work, nowhere) = Git::scratch(ctx).await?;
+    let refs = nowhere.ls_remote(at.as_str()).await?;
     if refs.is_empty() {
         return Err(GmError::new(ErrorCode::NotFound, "the remote has no branches or tags").target(url.display()));
     }

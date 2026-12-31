@@ -500,6 +500,8 @@ fn info(app: &App, p: &dyn Provider) -> Reply {
     );
     if d.public_only {
         s.push_str("Everything sent here is public and may be permanent.\n");
+    } else if d.permanent {
+        s.push_str("Nobody can withdraw what was sent here.\n");
     }
     s.push_str(match p.pacing().after_push {
         true => "after a push: synchronised when it is enabled as a backup\n",
@@ -734,6 +736,10 @@ fn switch(app: &App, id: &str, on: bool) -> Result<Reply> {
             reply
                 .warnings
                 .push("everything sent to this provider is public and may be permanent".into());
+        } else if d.permanent {
+            reply
+                .warnings
+                .push("nobody can withdraw what was sent to this provider".into());
         }
         reply.warnings.extend(d.notes.iter().map(|n| (*n).to_owned()));
         reply

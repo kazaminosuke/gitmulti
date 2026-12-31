@@ -22,16 +22,16 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 
 | Implementation | Features |
 | --- | --- |
-| implemented | 407 |
+| implemented | 411 |
 | partial | 0 |
 | missing | 0 |
-| impossible | 76 |
+| impossible | 72 |
 
 | Implemented and checked with | Features |
 | --- | --- |
-| service | 27 |
-| tool | 173 |
-| mock | 207 |
+| service | 26 |
+| tool | 185 |
+| mock | 200 |
 | untested | 0 |
 
 ## Overview
@@ -46,10 +46,10 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 | `gerrithub` | [GerritHub](https://www.gerrithub.io) | hosted | no | experimental | no | the real program or public API |
 | `gitly` | [Gitly](https://gitly.org) | hosted | no | experimental | no | the source code |
 | `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | the real program or public API |
-| `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | yes | the real program or public API |
+| `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | no | the real program or public API |
 | `radicle` | [Radicle](https://radicle.dev) | decentralised | no | experimental | no | a round trip with the real programs |
 | `twigpine` | [Twigpine (formerly Gitlawb)](https://twigpine.com) | decentralised | no | experimental | no | the real program or public API |
-| `iris` | [Iris Git / Hashtree](https://git.iris.to) | decentralised | no | experimental | yes | a round trip with the real programs |
+| `iris` | [Iris Git / Hashtree](https://git.iris.to) | decentralised | no | experimental | no | a round trip with the real programs |
 | `freenet` | [Freenet Git](https://freenet.org) | decentralised | no | experimental | yes | a round trip with the real programs |
 | `keybase` | [Keybase Git](https://keybase.io) | hosted | no | experimental | no | the source code |
 | `rclone` | [rclone storage (crypt)](https://rclone.org/crypt/) | storage | yes | stable | no | a round trip with the real programs |
@@ -82,8 +82,8 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `iris` | tool | - | - | tool | tool | tool | tool |
 | `freenet` | tool | - | - | tool | tool | tool | tool |
 | `keybase` | mock | mock | mock | mock | mock | - | - |
-| `rclone` | tool | mock | - | tool | mock | tool | tool |
-| `rclone-git` | tool | mock | - | tool | mock | tool | tool |
+| `rclone` | tool | mock | mock | tool | mock | tool | tool |
+| `rclone-git` | tool | mock | mock | tool | mock | tool | tool |
 | `filebase` | tool | mock | - | tool | mock | tool | tool |
 | `gitflow` | mock | mock | mock | mock | - | - | - |
 | `gosh` | mock | - | - | mock | - | mock | mock |
@@ -102,7 +102,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `gerrithub` | mock | mock | service | service | service | service | mock |
 | `gitly` | - | mock | mock | mock | mock | mock | mock |
 | `tangled` | mock | service | service | service | service | service | mock |
-| `nostr` | mock | service | service | service | mock | mock | mock |
+| `nostr` | tool | service | service | tool | tool | tool | tool |
 | `radicle` | tool | tool | tool | tool | tool | tool | tool |
 | `twigpine` | mock | mock | mock | mock | mock | mock | mock |
 | `iris` | tool | tool | tool | tool | tool | tool | tool |
@@ -128,10 +128,10 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `gerrithub` | mock | mock | mock | mock | mock | mock | mock |
 | `gitly` | mock | mock | mock | mock | mock | mock | mock |
 | `tangled` | mock | mock | mock | mock | mock | mock | mock |
-| `nostr` | mock | mock | mock | mock | - | - | mock |
+| `nostr` | tool | tool | tool | tool | tool | - | tool |
 | `radicle` | tool | tool | tool | tool | - | - | tool |
 | `twigpine` | mock | mock | mock | mock | mock | - | mock |
-| `iris` | tool | tool | tool | tool | - | - | tool |
+| `iris` | tool | tool | tool | tool | tool | - | tool |
 | `freenet` | tool | tool | - | tool | - | - | tool |
 | `keybase` | mock | mock | mock | mock | mock | mock | mock |
 | `rclone` | tool | tool | tool | tool | tool | tool | tool |
@@ -265,13 +265,15 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `ngit` 3.0.0 or later (tested: 3.3.0): cargo install ngit, or https://ngit.dev/install
 - Needs `git-remote-nostr` 3.0.0 or later (tested: 3.3.0): installed together with ngit
 - Limits: depends on the GRASP servers that store the repository
+- Tested with ngit 3.3.0 and an ngit-grasp server on this computer, with and without GRASP-08.
 - Events cannot be withdrawn: relays may keep and forward them.
 - Your npub is public. The nsec is the identity itself; whoever has it is you, and nobody can reset it.
 - gittr and other NIP-34 clients use the same repositories.
 - `login`: starts `ngit account login -i`
-- `repo_create`: publishes events with `ngit init`
-- `repo_list`, `repo_info`: asks the relays of ngit, or those in the Git setting nostr.relay-default-set
-- `private_repos` impossible: relays and GRASP servers belong to strangers and events cannot be withdrawn, so gm treats all of them as public
+- `repo_create`: publishes the announcement with `ngit init`, but no commits
+- `repo_list`, `repo_info`: asks the relays of ngit, or those in the Git settings nostr.relay-default-set and nostr.grasp-default-set
+- `visibility`: a repository is private when its announcement says so and its servers refuse strangers
+- `private_repos`: needs a server with GRASP-08 in the Git setting nostr.grasp-default-set; whoever runs it can read everything
 - `lfs` impossible: Git LFS needs an HTTPS, SSH or file server next to the repository, and this network carries only Git objects
 
 ### Radicle (`radicle`)
@@ -311,11 +313,13 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `git-remote-htree` (tested: 0.4.27): cargo install git-remote-htree
 - Limits: depends on the Blossom servers that store the data
 - Identities are Nostr keys: the npub is public, the nsec is secret.
+- Encrypted data of a #private repository stays on public servers. Whoever gets your key later can read all of it.
+- The list shows the names of private repositories too, but the service does not say which ones are private.
 - The creation of a repository waits about 30 seconds, while the helper looks for an existing one.
 - `repo_create`: publishes a repository without branches
+- `private_repos`: an address that ends in #private: everybody can download the encrypted data, and only your key opens it
 - `login` impossible: there is no session: a key is the account; use `gmulti account create iris` or `gmulti account import iris`
 - `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
-- `private_repos` impossible: the #private option only encrypts data on public servers, where the ciphertext can never be withdrawn, so gm treats it as public
 - `lfs` impossible: Git LFS needs an HTTPS, SSH or file server next to the repository, and this network carries only Git objects
 
 ### Freenet Git (`freenet`)
@@ -355,14 +359,15 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Tested with a crypt remote on a local directory.
 - URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.
 - Back up rclone.conf separately with `gmulti account export rclone`: its passwords are the only way to read the data.
-- `login`, `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
+- `login`: starts `rclone config`, or `rclone config reconnect` for the remote that `gmulti account use` chose
+- `logout`: `rclone config disconnect` for the remote that `gmulti account use` chose; only some services can do it, and the settings stay
 - `identities`: the configured rclone remotes
+- `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
 - `identity_export`: copies rclone.conf, without which nobody can read a crypt remote
 - `identity_import`: only when this computer has no rclone.conf yet
 - `repo_list`: looks up to four directories deep
 - `branch_delete`: older bundles keep the branch until they are replaced
 - `private_repos`: only a crypt remote counts as private
-- `logout` impossible: the login is a part of rclone.conf, next to the passwords of the encryption; deleting it could make the backups unreadable, so only `rclone config` does that
 
 ### git-remote-rclone format (`rclone-git`)
 
@@ -371,15 +376,16 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: depends on the storage behind the rclone remote; each push uploads the whole repository again
 - URL: rclone://<rclone remote>/<path>. gm reads and writes the files itself, so git-remote-rclone is not needed, but it can read them.
 - Prefer the `rclone` provider: this format keeps only the newest state and has no protection against two computers that upload at the same time.
-- `login`, `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
+- `login`: starts `rclone config`, or `rclone config reconnect` for the remote that `gmulti account use` chose
+- `logout`: `rclone config disconnect` for the remote that `gmulti account use` chose; only some services can do it, and the settings stay
 - `identities`: the configured rclone remotes
+- `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
 - `identity_export`: copies rclone.conf, without which nobody can read a crypt remote
 - `identity_import`: only when this computer has no rclone.conf yet
 - `repo_list`: looks up to four directories deep
 - `tags`: git-remote-rclone itself fails to clone a repository with annotated tags, also one that it wrote; gm reads both
 - `private_repos`: only a crypt remote counts as private
 - `lfs`: in a directory of their own, which git-remote-rclone deletes when it pushes; gm uploads them again when it notices
-- `logout` impossible: the login is a part of rclone.conf, next to the passwords of the encryption; deleting it could make the backups unreadable, so only `rclone config` does that
 
 ### Filebase and other hosted IPFS storage (`filebase`)
 
@@ -388,14 +394,15 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Configure an rclone S3 remote for the service and a crypt remote on top of it, then use the crypt remote.
 - Without crypt, content pinned to IPFS is public and cannot be withdrawn.
 - Tested with rclone's S3 client against an S3 server on this computer, not with Filebase.
-- `login`, `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
+- `login`: starts `rclone config`, where you enter the S3 keys
 - `identities`: the configured rclone remotes
+- `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
 - `identity_export`: copies rclone.conf, without which nobody can read a crypt remote
 - `identity_import`: only when this computer has no rclone.conf yet
 - `repo_list`: looks into crypt remotes on top of S3 storage
 - `branch_delete`: older bundles keep the branch until they are replaced
 - `private_repos`: only a crypt remote counts as private
-- `logout` impossible: the login is a part of rclone.conf, next to the passwords of the encryption; deleting it could make the backups unreadable, so only `rclone config` does that
+- `logout` impossible: S3 keys are settings that rclone sends with every request, not a session that could end; withdraw them on the website of the service
 
 ### GitFlow Cloud (`gitflow`)
 

@@ -19,6 +19,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::ToolRun,
     default_enabled: true,
     public_only: false,
+    permanent: false,
     hosts: &["github.com", "ssh.github.com"],
     schemes: &[],
     homepage: "https://github.com",

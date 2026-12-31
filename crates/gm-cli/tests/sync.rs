@@ -279,10 +279,10 @@ fn nothing_private_goes_to_a_public_target() {
     s.gm(&["sync"]).ok();
     // A public-only network is refused without looking at any declaration.
     s.gm(&["config", "set", "primary_visibility", "private"]).ok();
-    s.gm(&["provider", "enable", "nostr"]).ok();
-    s.gm(&["push", "nostr://npub1x/relay.example/demo", "main"])
+    s.gm(&["provider", "enable", "gitopia"]).ok();
+    s.gm(&["push", "gitopia://alice/demo", "main"])
         .fails(13, "dependency_missing");
-    s.gm(&["backup", "add", "n", "nostr://npub1x/relay.example/demo"])
+    s.gm(&["backup", "add", "n", "gitopia://alice/demo"])
         .fails(12, "visibility_policy");
 }
 

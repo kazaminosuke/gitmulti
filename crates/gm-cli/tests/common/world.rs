@@ -20,6 +20,8 @@ mk() { git init -q --bare "$(at "$1")" && git --git-dir="$(at "$1")" config rece
 
 /// A transport such as HTTPS, SSH bridges or most Git helpers: Git's own protocol goes through it.
 const CONNECT: &str = r#"
+# Some real helpers refuse to work outside of a repository. Git sets this only inside of one.
+case "$2" in https:*) ;; *) [ -n "$GIT_DIR" ] || { echo 'Error: git should set GIT_DIR when remote helper is called' >&2; exit 1; };; esac
 d=$(at "$2")
 while read -r cmd rest; do case "$cmd" in
   capabilities) printf 'connect\n\n';;

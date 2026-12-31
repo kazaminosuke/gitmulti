@@ -205,6 +205,8 @@ pub struct Descriptor {
     pub default_enabled: bool,
     /// Everything pushed can be read by anyone, whatever the user asks for.
     pub public_only: bool,
+    /// Whether strangers keep copies of everything that was sent, so that nobody can withdraw it.
+    pub permanent: bool,
     pub hosts: &'static [&'static str],
     pub schemes: &'static [&'static str],
     pub homepage: &'static str,
@@ -517,8 +519,8 @@ pub fn require_enabled(ctx: &Ctx, d: &Descriptor) -> Result<()> {
     if is_enabled(ctx, d) {
         return Ok(());
     }
-    let why = if d.public_only {
-        "it publishes everything irrevocably"
+    let why = if d.permanent {
+        "nobody can withdraw what was sent there"
     } else if d.maturity == Maturity::Experimental {
         "it is experimental"
     } else {

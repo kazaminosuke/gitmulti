@@ -43,6 +43,14 @@ impl RemoteUrl {
             return Err(bad("a remote URL cannot contain control characters or outer spaces"));
         }
 
+        // Hashtree puts the key of a shared repository into its address, or creates one there.
+        if raw.starts_with("htree:") && (raw.contains("#k=") || raw.contains("#link-visible")) {
+            return Err(
+                bad("the URL contains the key that opens the repository, or asks for one")
+                    .hint("use an address without a fragment for a public repository, or one that ends in #private"),
+            );
+        }
+
         // `transport::address` selects a remote helper. `ext::` would run a command.
         if let Some((scheme, rest)) = raw.split_once("::")
             && scheme.starts_with(|c: char| c.is_ascii_alphanumeric())

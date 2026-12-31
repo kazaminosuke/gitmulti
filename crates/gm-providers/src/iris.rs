@@ -3,6 +3,9 @@ use async_trait::async_trait;
 
 pub struct Iris;
 
+/// The end of an address whose content only the owner's key opens.
+const PRIVATE: &str = "#private";
+
 static D: Descriptor = Descriptor {
     id: "iris",
     name: "Iris Git / Hashtree",
@@ -10,7 +13,8 @@ static D: Descriptor = Descriptor {
     maturity: Maturity::Experimental,
     evidence: Evidence::LocalRoundTrip,
     default_enabled: false,
-    public_only: true,
+    public_only: false,
+    permanent: true,
     hosts: &[],
     schemes: &["htree"],
     homepage: "https://git.iris.to",
@@ -43,13 +47,15 @@ static D: Descriptor = Descriptor {
             "there is no session: a key is the account; use `gm account create iris` or `gm account import iris`",
         ),
         Capability::Logout => KEY_IS_ACCOUNT,
-        Capability::PrivateRepos => Feature::impossible(
-            "the #private option only encrypts data on public servers, where the ciphertext can never be withdrawn, so gm treats it as public",
+        Capability::PrivateRepos => Feature::TOOL.note(
+            "an address that ends in #private: everybody can download the encrypted data, and only your key opens it",
         ),
         Capability::Lfs => NO_LFS,
     },
     notes: &[
         "Identities are Nostr keys: the npub is public, the nsec is secret.",
+        "Encrypted data of a #private repository stays on public servers. Whoever gets your key later can read all of it.",
+        "The list shows the names of private repositories too, but the service does not say which ones are private.",
         "The creation of a repository waits about 30 seconds, while the helper looks for an existing one.",
     ],
 };
@@ -133,31 +139,29 @@ impl Provider for Iris {
 
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
         let (_, name) = check_repo_name(&r.name)?;
-        need_public(&D, r)?;
+        let mark = if is_private(&D, r)? { PRIVATE } else { "" };
         let status = self.auth_status(ctx).await?;
         let me = status.account.ok_or_else(|| {
             GmError::new(ErrorCode::AuthRequired, "there is no Hashtree key").hint("run `gm account create iris`")
         })?;
-        let url = format!("htree://{me}/{name}");
+        let address = format!("htree://{me}/{name}");
+        let url = format!("{address}{mark}");
         if self
             .list_repos(ctx, usize::MAX)
             .await?
             .iter()
-            .any(|x| x.clone_url.as_deref() == Some(&url))
+            .any(|x| x.clone_url.as_deref() == Some(&address))
         {
             return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
         }
         // Git cannot read an address before something was published there. A branch that goes
         // away again leaves an empty repository.
-        let work = gm_core::fsutil::WorkDir::new(&ctx.paths.cache)?;
-        let path = work.path().to_string_lossy().into_owned();
-        let mut git = gm_core::git::Git::new(ctx, work.path())?.with_env("GIT_DIR", &path);
+        let (_work, mut git) = gm_core::git::Git::scratch(ctx).await?;
         for who in ["AUTHOR", "COMMITTER"] {
             git = git
                 .with_env(&format!("GIT_{who}_NAME"), "gmulti")
                 .with_env(&format!("GIT_{who}_EMAIL"), "gmulti@example.invalid");
         }
-        git.ok(["init", "--quiet", "--bare", "--template="]).await?;
         if git.ls_remote(&url).await.is_ok() {
             return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
         }
@@ -177,7 +181,7 @@ impl Provider for Iris {
                 return Err(gm_core::git::git_error("git push", &out.stderr).target(url));
             }
         }
-        Ok(repo(&r.name, Some(url), Visibility::Public))
+        Ok(repo(&r.name, Some(url), r.visibility))
     }
 
     async fn list_repos(&self, ctx: &Ctx, limit: usize) -> Result<Vec<RepoInfo>> {
@@ -185,6 +189,12 @@ impl Provider for Iris {
     }
 
     async fn repo_info(&self, ctx: &Ctx, name: &str) -> Result<RepoInfo> {
+        // A complete address says how the helper reads and writes there. A name says nothing.
+        let (name, visibility) = match name.strip_suffix(PRIVATE) {
+            Some(n) => (n, Visibility::Private),
+            None if name.starts_with("htree://") => (name, Visibility::Public),
+            None => (name, Visibility::Unknown),
+        };
         let name = name.trim_start_matches("htree://").trim_start_matches("self/");
         let (owner, short) = match name.split_once('/') {
             Some((o, n)) => (Some(o), n),
@@ -194,11 +204,25 @@ impl Provider for Iris {
         if owner.is_some_and(|o| !o.starts_with("npub1") || !o.bytes().all(|b| b.is_ascii_alphanumeric())) {
             return Err(GmError::new(ErrorCode::Usage, "use NAME or NPUB/NAME").target(name));
         }
-        list(ctx, owner, usize::MAX)
+        let mut info = list(ctx, owner, usize::MAX)
             .await?
             .into_iter()
             .find(|r| r.name.rsplit_once('/').is_some_and(|(_, n)| n == short))
-            .ok_or_else(|| no_such_repo(&D, name))
+            .ok_or_else(|| no_such_repo(&D, name))?;
+        info.visibility = visibility;
+        if visibility == Visibility::Private {
+            info.clone_url = info.clone_url.map(|u| u + PRIVATE);
+        }
+        Ok(info)
+    }
+
+    /// The address decides how the helper encrypts, so nobody has to be asked.
+    async fn visibility(&self, _ctx: &Ctx, url: &RemoteUrl) -> Result<Visibility> {
+        Ok(if url.as_str().ends_with(PRIVATE) {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        })
     }
 
     fn repo_name(&self, url: &RemoteUrl) -> String {
@@ -220,6 +244,6 @@ async fn list(ctx: &Ctx, owner: Option<&str>, limit: usize) -> Result<Vec<RepoIn
         .lines()
         .filter_map(|l| l.trim().strip_prefix("htree://"))
         .take(limit)
-        .map(|path| repo(path, Some(format!("htree://{path}")), Visibility::Public))
+        .map(|path| repo(path, Some(format!("htree://{path}")), Visibility::Unknown))
         .collect())
 }

@@ -13,6 +13,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::LocalRoundTrip,
     default_enabled: false,
     public_only: false,
+    permanent: false,
     hosts: &[],
     schemes: &["rad"],
     homepage: "https://radicle.dev",
@@ -189,6 +190,9 @@ impl Provider for Radicle {
         let git = gm_core::git::Git::new(ctx, &dir)?;
         let branch = git.ok(["symbolic-ref", "--short", "HEAD"]).await?;
         let description = r.description.as_deref().unwrap_or("");
+        // `rad init` copies this branch into the storage from which other nodes read.
+        let local = gm_core::git::Repo::discover(ctx, &dir).await?;
+        gm_core::scan::before_publication(ctx, &local, &format!("refs/heads/{branch}")).await?;
         let cmd = tool_cmd(ctx, &D)?
             .args(["init", "--name", name, "--description", description])
             .args(["--default-branch", &branch, "--public", "--no-confirm", "--no-seed"])

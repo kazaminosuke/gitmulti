@@ -12,6 +12,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::LocalRoundTrip,
     default_enabled: false,
     public_only: true,
+    permanent: true,
     hosts: &[],
     schemes: &["ipfs"],
     homepage: "https://github.com/ElettraSciComp/Git-IPFS-Remote-Bridge",

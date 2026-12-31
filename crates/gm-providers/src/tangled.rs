@@ -18,6 +18,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::ToolRun,
     default_enabled: false,
     public_only: false,
+    permanent: false,
     hosts: &["tangled.org", "tangled.sh"],
     schemes: &[],
     homepage: "https://tangled.org",

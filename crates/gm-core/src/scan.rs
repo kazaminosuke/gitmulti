@@ -937,6 +937,33 @@ pub fn fingerprint(oid: &str, line: u64) -> String {
     hex::encode(&Sha256::digest(format!("{oid}\0{line}"))[..12])
 }
 
+/// For official tools that publish the commits of a local repository by themselves, while they
+/// create a remote one. Later pushes would find the commits there already and not scan them.
+pub async fn before_publication(ctx: &Ctx, repo: &Repo, rev: &str) -> Result<ScanReport> {
+    let tip = repo
+        .git
+        .ok([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ])
+        .await?;
+    let refs = crate::git::Refs::from([(rev.to_owned(), tip.clone())]);
+    crate::policy::Taint::load(ctx, repo)?
+        .refuse(repo, &refs, "the new repository")
+        .await?;
+    let request = ScanRequest {
+        include: &[tip],
+        ref_names: &[rev.to_owned()],
+        exposes: true,
+        ..Default::default()
+    };
+    let report = scan(ctx, repo, &request).await?;
+    verdict(ctx, &report)?;
+    Ok(report)
+}
+
 pub fn secrets_error(report: &ScanReport) -> GmError {
     GmError::new(
         ErrorCode::SecretsDetected,

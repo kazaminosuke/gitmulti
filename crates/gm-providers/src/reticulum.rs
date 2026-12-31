@@ -11,6 +11,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::LocalRoundTrip,
     default_enabled: false,
     public_only: false,
+    permanent: false,
     hosts: &[],
     schemes: &["rns"],
     homepage: "https://reticulum.network",

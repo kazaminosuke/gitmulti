@@ -11,6 +11,7 @@ static D: Descriptor = Descriptor {
     evidence: Evidence::SourceRead,
     default_enabled: false,
     public_only: false,
+    permanent: false,
     hosts: &[],
     schemes: &["keybase"],
     homepage: "https://keybase.io",

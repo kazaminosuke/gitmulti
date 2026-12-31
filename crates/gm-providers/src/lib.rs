@@ -260,6 +260,19 @@ fn need_public(d: &Descriptor, r: &CreateRepo) -> Result<()> {
     .hint("pass --public if everything in the repository may be published permanently"))
 }
 
+/// Whether the new repository is private. For services that know only these two kinds.
+fn is_private(d: &Descriptor, r: &CreateRepo) -> Result<bool> {
+    match r.visibility {
+        Visibility::Public => Ok(false),
+        Visibility::Private => Ok(true),
+        v => Err(GmError::new(
+            ErrorCode::Unsupported,
+            format!("{} has no repositories of the kind `{}`", d.name, v.as_str()),
+        )
+        .hint("use --private or --public")),
+    }
+}
+
 fn need_dir(d: &Descriptor, r: &CreateRepo) -> Result<std::path::PathBuf> {
     r.repo_dir.clone().ok_or_else(|| {
         GmError::new(
@@ -302,7 +315,7 @@ fn home() -> Result<PathBuf> {
 
 /// What Git itself can say about a repository on any server.
 async fn git_info(ctx: &Ctx, d: &'static Descriptor, url: &RemoteUrl) -> Result<RepoInfo> {
-    let git = gm_core::git::Git::new(ctx, std::env::temp_dir())?;
+    let (_work, git) = gm_core::git::Git::scratch(ctx).await?;
     let out = git
         .output(["ls-remote", "--symref", "--", url.as_str(), "HEAD"])
         .await?;

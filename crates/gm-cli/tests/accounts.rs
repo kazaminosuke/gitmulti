@@ -146,6 +146,34 @@ fn a_logout_uses_the_command_of_the_official_tool() {
     }
 }
 
+/// rclone holds many logins, and a crypt remote only stands on top of the one that matters.
+#[test]
+fn rclone_connects_and_disconnects_the_chosen_storage() {
+    let s = with_tool(
+        "rclone",
+        "rclone",
+        r#"case "$*" in
+  'config dump') echo '{"enc":{"type":"crypt","remote":"drive:x"},"drive":{"type":"drive"},"disk":{"type":"alias","remote":"/srv"}}';;
+  'config disconnect drive:') ;;
+  *) echo "NOTICE: Fatal error: S3 root doesn't support Disconnect" >&2; exit 2;;
+esac"#,
+    );
+    s.gm(&["auth", "logout", "rclone"]).fails(2, "usage");
+    s.gm(&["account", "use", "rclone", "nobody"]).fails(14, "not_found");
+    s.gm(&["account", "use", "rclone", "enc"]).ok();
+    s.gm(&["auth", "logout", "rclone"]).ok();
+    assert!(log(&s).ends_with("config disconnect drive:\n"), "{}", log(&s));
+    let v = s.gm(&["auth", "login", "rclone"]).fails(3, "auth_required");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("rclone config reconnect drive:")
+    );
+    s.gm(&["account", "use", "rclone", "disk"]).ok();
+    s.gm(&["auth", "logout", "rclone"]).fails(9, "unsupported");
+}
+
 /// A new identity, its copy in a file, and the same identity on a new computer.
 #[test]
 fn identities_move_to_another_computer() {

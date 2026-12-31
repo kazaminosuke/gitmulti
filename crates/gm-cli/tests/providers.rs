@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::fake_token;
 use common::world::{NAME, World};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -229,8 +230,7 @@ fn tangled() {
     complete(&w, "tangled", &["--create", NAME, "--public"], &[]);
 }
 
-#[test]
-fn radicle() {
+fn radicle_world() -> World {
     let w = World::new("radicle");
     w.helper("rad");
     std::fs::create_dir_all(w.s.path("home/.radicle/keys")).unwrap();
@@ -250,6 +250,12 @@ case "$1 $2" in
 esac"#
         ),
     );
+    w
+}
+
+#[test]
+fn radicle() {
+    let w = radicle_world();
     complete(&w, "radicle", &["--create", NAME, "--public"], &[]);
 }
 
@@ -261,7 +267,7 @@ fn iris() {
     // The first push makes the repository; before it an address is an error.
     w.s.tool(
         "git-remote-htree",
-        "#!/bin/sh\nd=$FAKE_SRV/${2#htree://}\nwhile read -r cmd rest; do case \"$cmd\" in\n  capabilities) printf 'connect\\n\\n';;\n  connect) [ -d \"$d\" ] || [ \"$rest\" = git-upload-pack ] || git init -q --bare \"$d\" >&2\n    [ -d \"$d\" ] || { echo 'Error: No repository root observed' >&2; exit 1; }\n    echo; exec git \"${rest#git-}\" \"$d\";;\n  '') exit;;\nesac; done\n",
+        "#!/bin/sh\nd=${2#htree://}; m=${d#*#}; d=$FAKE_SRV/${d%#*}\n[ \"$m\" = private ] || [ ! -e \"$d/private\" ] || { echo 'Error: This repo is private (author-only).' >&2; exit 1; }\nwhile read -r cmd rest; do case \"$cmd\" in\n  capabilities) printf 'connect\\n\\n';;\n  connect) [ -d \"$d\" ] || [ \"$rest\" = git-upload-pack ] || { git init -q --bare \"$d\" >&2; [ \"$m\" != private ] || touch \"$d/private\"; }\n    [ -d \"$d\" ] || { echo 'Error: No repository root observed' >&2; exit 1; }\n    echo; exec git \"${rest#git-}\" \"$d\";;\n  '') exit;;\nesac; done\n",
     );
     w.script(
         "htree",
@@ -270,7 +276,21 @@ fn iris() {
   repos*) echo 'Repositories:'; for d in "$FAKE_SRV"/npub1abc/*; do [ -d "$d" ] && echo "  htree://npub1abc/$(basename "$d")"; done; exit 0;;
   *) echo "unexpected $*" >&2; exit 9;; esac"#,
     );
-    complete(&w, "iris", &["--create", NAME], &[]);
+    complete(&w, "iris", &["--create", NAME, "--public"], &[]);
+    let secret = "gmulti-verify-private";
+    let record = complete(&w, "iris", &["--create", secret, "--private"], &[]);
+    let url = format!("htree://npub1abc/{secret}#private");
+    assert_eq!(record["url"], url);
+    let v = w.s.gm(&["repo", "info", &url, "--provider", "iris"]).ok();
+    assert_eq!(v["data"]["repository"]["visibility"], "private");
+    // Without the mark nobody can know, so gm does not claim anything.
+    let v = w.s.gm(&["repo", "info", secret, "--provider", "iris"]).ok();
+    assert_eq!(v["data"]["repository"]["visibility"], "unknown");
+    // The key of a shared repository would end in the settings of Git and in messages.
+    let shared = format!("htree://npub1abc/x#k={}", "a1".repeat(32));
+    let r = w.s.gm(&["backup", "add", "shared", &shared]);
+    assert!(!r.stdout.contains("a1a1a1") && !r.stderr.contains("a1a1a1"));
+    r.fails(2, "invalid_url");
     // A second repository with the name would replace the first one.
     w.s.gm(&["repo", "create", NAME, "--provider", "iris", "--public"])
         .fails(1, "rejected");
@@ -414,58 +434,186 @@ esac"#
     complete(&w, "gosh", &["--create", &format!("team/{NAME}")], &[]);
 }
 
-#[test]
-fn nostr() {
-    use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
+/// A relay and a GRASP server at one address, as in reality.
+struct Nostr {
+    w: World,
+    npub: String,
+    /// Files whose existence changes what the server does.
+    open: std::path::PathBuf,
+    asked: std::path::PathBuf,
+}
+
+/// `private` makes a server with GRASP-08: it talks only to those who prove who they are.
+fn nostr_world(private: bool) -> Nostr {
+    use k256::schnorr::{Signature, SigningKey, VerifyingKey, signature::hazmat::*};
     use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
     use tokio_tungstenite::tungstenite::{Message, accept};
     let mut w = World::new("nostr");
     w.helper("nostr");
     let key = SigningKey::from_bytes(&[7; 32]).unwrap();
     let author = key.verifying_key().to_bytes();
-    let npub = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("npub").unwrap(), &author).unwrap();
+    let text = |hrp: &str, b: &[u8]| bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp).unwrap(), b).unwrap();
+    let (npub, nsec) = (text("npub", &author), text("nsec", &[7; 32]));
     let author = hex::encode(author);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let (open, asked) = (w.s.path("open"), w.s.path("asked"));
+    let clone = format!("http://{host}/{npub}/{NAME}.git");
     let event = move |name: &str, signed: bool| {
-        let tags = json!([["d", name], ["name", name]]);
+        let mut tags = json!([["d", name], ["name", name], ["clone", clone]]);
+        if private {
+            tags.as_array_mut().unwrap().push(json!(["private", "true"]));
+        }
         let id = Sha256::digest(json!([0, author, 1_700_000_000, 30617, tags, ""]).to_string());
-        let sig: k256::schnorr::Signature = key.sign_prehash(if signed { &id } else { &[1; 32] }).unwrap();
+        let sig: Signature = key.sign_prehash(if signed { &id } else { &[1; 32] }).unwrap();
         json!({ "id": hex::encode(id), "pubkey": author, "created_at": 1_700_000_000, "kind": 30617,
             "tags": tags, "content": "", "sig": hex::encode(sig.to_bytes()) })
     };
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let relay = format!("ws://{}", listener.local_addr().unwrap());
+    // The answer to the challenge must be a signed event for this relay.
+    let proves = |e: &Value, relay: &str| {
+        let id = Sha256::digest(json!([0, e["pubkey"], e["created_at"], 22242, e["tags"], ""]).to_string());
+        let bytes = |v: &Value| hex::decode(v.as_str().unwrap()).unwrap();
+        let sig = Signature::try_from(bytes(&e["sig"]).as_slice()).unwrap();
+        let key = VerifyingKey::from_bytes(&bytes(&e["pubkey"])).unwrap();
+        e["tags"] == json!([["relay", relay], ["challenge", "c1"]]) && key.verify_prehash(&id, &sig).is_ok()
+    };
     let made = w.srv.join(&npub).join(NAME);
+    let (open2, asked2, relay) = (open.clone(), asked.clone(), format!("ws://{host}"));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut socket) = accept(stream.unwrap()) else {
-                continue;
-            };
-            let Ok(Message::Text(question)) = socket.read() else {
-                continue;
-            };
-            assert!(question.contains("30617"));
-            // Whoever runs a relay can invent events, but not signatures.
-            let _ = socket.send(Message::text(
-                json!(["EVENT", "gm", event("forged", false)]).to_string(),
-            ));
-            if made.exists() {
-                let _ = socket.send(Message::text(json!(["EVENT", "gm", event(NAME, true)]).to_string()));
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let mut n = 0;
+            while !head[..n].windows(4).any(|x| x == b"\r\n\r\n") {
+                n = stream.peek(&mut head).unwrap();
             }
-            let _ = socket.send(Message::text(json!(["EOSE", "gm"]).to_string()));
+            let request = String::from_utf8_lossy(&head[..n]).to_lowercase();
+            if !request.contains("upgrade: websocket") {
+                let _ = stream.read(&mut head);
+                let (status, body) = match request.split(' ').nth(1).unwrap() {
+                    "/" if private => (200, r#"{"supported_grasps":["GRASP-01","GRASP-08"]}"#),
+                    "/" => (200, r#"{"supported_grasps":["GRASP-01"]}"#),
+                    _ if private && !open2.exists() => (401, ""),
+                    _ => (200, "refs"),
+                };
+                let size = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-length: {size}\r\nconnection: close\r\n\r\n{body}"
+                );
+                continue;
+            }
+            let Ok(mut socket) = accept(stream) else { continue };
+            let say = |v: Value| Message::text(v.to_string());
+            let mut known = !private;
+            if private {
+                let _ = socket.send(say(json!(["AUTH", "c1"])));
+            }
+            while let Ok(Message::Text(question)) = socket.read() {
+                let q: Value = serde_json::from_str(&question).unwrap();
+                if q[0] == "AUTH" {
+                    known = proves(&q[1], &relay);
+                    std::fs::write(&asked2, "").unwrap();
+                    let _ = socket.send(say(json!(["OK", q[1]["id"], known, ""])));
+                    continue;
+                }
+                assert_eq!(q[2]["kinds"], json!([30617]));
+                if !known {
+                    let _ = socket.send(say(json!(["CLOSED", "gm", "auth-required: who are you?"])));
+                    continue;
+                }
+                // Whoever runs a relay can invent events, but not signatures.
+                let _ = socket.send(say(json!(["EVENT", "gm", event("forged", false)])));
+                if made.exists() {
+                    let _ = socket.send(say(json!(["EVENT", "gm", event(NAME, true)])));
+                }
+                let _ = socket.send(say(json!(["EOSE", "gm"])));
+            }
         }
     });
-    w.s.git(&["config", "--global", "nostr.relay-default-set", &relay]);
-    w.s.env.push(("FAKE_NPUB".into(), npub));
+    w.s.git(&["config", "--global", "nostr.relay-default-set", &format!("ws://{host}")]);
+    w.s.git(&[
+        "config",
+        "--global",
+        "nostr.grasp-default-set",
+        &format!("http://{host}"),
+    ]);
+    w.s.env.push(("FAKE_NPUB".into(), npub.clone()));
+    w.s.env.push(("FAKE_NSEC".into(), nsec));
+    // The real one ends with this error when there is no branch that it could push.
     w.script(
         "ngit",
         r#"case "$*" in
   'account whoami --json --offline') echo "{\"accounts\":[{\"npub\":\"$FAKE_NPUB\",\"name\":\"alice\",\"active\":true}]}";;
-  'init --name '*) mk "nostr://$FAKE_NPUB/$3"; echo "{\"repository\":{\"nostr_url\":\"nostr://$FAKE_NPUB/$3\"}}";;
+  'account export-keys --secret') echo "$FAKE_NSEC";;
+  "--signer $FAKE_NPUB init --name "*) [ "$5" = "$7" ] || exit 9
+    git rev-parse -q --verify 'HEAD^{commit}' >/dev/null || exit 9
+    u=nostr://$FAKE_NPUB/$5; mk "$u"; git config remote.origin.url "$u"
+    for b in main master; do git push -q "$(at "$u")" "$b" 2>/dev/null && { echo '{}'; exit 0; }; done
+    echo '{"command_status":"error","error":"set remote origin to nostr url and tried to push main or master branch but they dont exist yet"}'; exit 1;;
   *) echo "unexpected $*" >&2; exit 9;; esac"#,
     );
-    complete(&w, "nostr", &["--create", NAME], &[]);
-    let v = w.s.gm(&["repo", "list", "--provider", "nostr"]).ok();
+    Nostr { w, npub, open, asked }
+}
+
+#[test]
+fn nostr() {
+    let n = nostr_world(false);
+    complete(&n.w, "nostr", &["--create", NAME, "--public"], &[]);
+    let v = n.w.s.gm(&["repo", "list", "--provider", "nostr"]).ok();
     assert_eq!(v["data"]["repositories"].as_array().unwrap().len(), 1, "{v:#}");
+    assert_eq!(v["data"]["repositories"][0]["visibility"], "public");
+    assert!(!n.asked.exists(), "gm said who it is although nobody asked");
+    // `ngit init` would replace the announcement of the first one.
+    n.w.s
+        .gm(&["repo", "create", NAME, "--provider", "nostr", "--public"])
+        .fails(1, "rejected");
+}
+
+#[test]
+fn nostr_keeps_a_private_repository_only_on_servers_that_refuse_strangers() {
+    let n = nostr_world(true);
+    complete(&n.w, "nostr", &["--create", NAME, "--private"], &[]);
+    let url = format!("nostr://{}/{NAME}", n.npub);
+    let info = |name: &str| {
+        let v = n.w.s.gm(&["repo", "info", name, "--provider", "nostr"]).ok();
+        v["data"]["repository"]["visibility"].clone()
+    };
+    assert_eq!(info(NAME), "private");
+    assert!(n.asked.exists());
+    // The announcement still says "private", but now everybody can read the repository.
+    std::fs::write(&n.open, "").unwrap();
+    assert_eq!(info(&url), "public");
+
+    // The usual servers are public, whatever the announcement says.
+    let n = nostr_world(false);
+    let create = ["repo", "create", NAME, "--provider", "nostr", "--private"];
+    n.w.s.gm(&create).fails(12, "visibility_policy");
+    n.w.s.git(&["config", "--global", "--unset", "nostr.grasp-default-set"]);
+    n.w.s.gm(&create).fails(2, "invalid_config");
+    // Private is also what gm makes when nothing is said.
+    n.w.s.gm(&create[..5]).fails(2, "invalid_config");
+    assert_eq!(count(&n.w.srv), 0);
+}
+
+/// Some official tools send commits while they create a repository.
+#[test]
+fn creating_a_repository_sends_nothing_that_was_not_scanned() {
+    let n = nostr_world(false);
+    let s = &n.w.s;
+    s.commit("key.txt", &format!("TOKEN={}\n", fake_token()));
+    s.gm(&["repo", "create", NAME, "--provider", "nostr", "--public"]).ok();
+    let there = n.w.srv.join(&n.npub).join(NAME);
+    assert_eq!(s.git(&["ls-remote", &there.to_string_lossy()]), "");
+    assert_eq!(s.git(&["config", "--default", "none", "nostr.repo"]), "none");
+
+    // `rad init` has no such way out, so the branch is scanned before.
+    let w = radicle_world();
+    w.s.commit("key.txt", &format!("TOKEN={}\n", fake_token()));
+    w.s.gm(&["repo", "create", NAME, "--provider", "radicle", "--public"])
+        .fails(5, "secrets_detected");
+    assert_eq!(count(&w.srv), 0);
 }
 
 /// A new provider must not be forgotten here.
