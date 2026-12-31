@@ -110,6 +110,36 @@ fn a_public_destination_needs_an_external_scanner() {
     s.gm(&["push"]).fails(6, "scanner_missing");
 }
 
+/// Some distributions build gitleaks without its version number, for example Arch Linux.
+#[test]
+fn a_scanner_without_a_version_number_is_used() {
+    let (s, _) = Sandbox::with_origin();
+    s.gm(&["config", "set", "primary_visibility", "public"]).ok();
+    let real = fs::read_to_string(s.path("bin/gitleaks")).unwrap();
+    let with = |help: &str| {
+        real.replacen(
+            "if [ \"$1\" = version ]; then echo 8.30.1; exit 0; fi",
+            &format!(
+                "case \"$1 $2\" in 'version ') echo 'version is set by build process'; exit;; 'dir --help') {help}; exit;; esac"
+            ),
+            1,
+        )
+    };
+    s.commit("b.txt", "two\n");
+    // Before 8.19 there was no such command.
+    s.tool("gitleaks", &with("echo 'gitleaks detect [flags]'"));
+    s.gm(&["push"]).fails(6, "scanner_missing");
+    let v = s.gm(&["doctor"]);
+    assert!(v.stdout.contains("does not tell its version"), "{}", v.stdout);
+
+    s.tool("gitleaks", &with("echo '  gitleaks dir [flags] [path]'"));
+    let v = s.gm(&["push"]).ok();
+    let engine = v["data"]["push"]["scan"]["engine"].as_str().unwrap();
+    assert!(engine.starts_with("gitleaks build "), "{engine}");
+    s.commit("c.txt", &format!("{}\n", fake_token()));
+    s.gm(&["push"]).fails(5, "secrets_detected");
+}
+
 #[test]
 fn hostile_urls_names_and_refs_never_run_anything() {
     let (s, _) = Sandbox::with_origin();

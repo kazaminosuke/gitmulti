@@ -238,9 +238,9 @@ impl Engine {
         }
     }
 
-    async fn detect(ctx: &Ctx, exposes: bool) -> Result<Self> {
+    /// The scanner to use, and what is wrong with the others.
+    async fn find(ctx: &Ctx) -> Result<(Self, Vec<String>)> {
         let choice = ctx.config.security.scanner;
-        let install = "install gitleaks (`pacman -S gitleaks`) or betterleaks 2 or later";
         let mut problems = vec![];
         for (tool, wanted, minimum) in [
             ("gitleaks", ScannerChoice::Gitleaks, (8, 19)),
@@ -261,15 +261,51 @@ impl Engine {
             let version = out.text().trim().trim_start_matches('v').to_owned();
             let mut n = version.split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
             let found = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+            // Some distributions build gitleaks without its version number.
+            if tool == "gitleaks" && out.ok() && !version.starts_with(|c: char| c.is_ascii_digit()) {
+                if let Some(build) = Self::unnumbered(&path).await? {
+                    return Ok((Self::Gitleaks(path, build), problems));
+                }
+                problems.push(format!(
+                    "{tool} does not tell its version ({version:?}) and has no command `dir`"
+                ));
+                continue;
+            }
             if !out.ok() || found < minimum {
                 problems.push(format!("{tool} {version:?} is older than {}.{}", minimum.0, minimum.1));
                 continue;
             }
-            return Ok(if tool == "gitleaks" {
+            let engine = if tool == "gitleaks" {
                 Self::Gitleaks(path, version)
             } else {
                 Self::Betterleaks(path, version)
-            });
+            };
+            return Ok((engine, problems));
+        }
+        Ok((Self::Builtin, problems))
+    }
+
+    /// Accepts a gitleaks without a version number if it has the command that came with 8.19. The
+    /// checksum of the program takes the place of the version, so that an update discards the
+    /// cached results.
+    async fn unnumbered(path: &Path) -> Result<Option<String>> {
+        let out = Cmd::new(path)
+            .args(["dir", "--help"])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .await?;
+        if !out.ok() || !out.text().contains("gitleaks dir ") {
+            return Ok(None);
+        }
+        let sum = hex::encode(Sha256::digest(std::fs::read(path)?));
+        Ok(Some(format!("build {}", &sum[..12])))
+    }
+
+    async fn detect(ctx: &Ctx, exposes: bool) -> Result<(Self, Vec<String>)> {
+        let choice = ctx.config.security.scanner;
+        let (engine, problems) = Self::find(ctx).await?;
+        if !matches!(engine, Self::Builtin) {
+            return Ok((engine, problems));
         }
         let required = match ctx.config.security.require_external_scanner {
             RequireExternal::Always => true,
@@ -282,9 +318,9 @@ impl Engine {
                 "an external secret scanner is required before sending data to a target that is not private",
             )
             .cause(problems.join("; "))
-            .hint(install));
+            .hint("install gitleaks (`pacman -S gitleaks`) or betterleaks 2 or later"));
         }
-        Ok(Self::Builtin)
+        Ok((engine, problems))
     }
 
     /// Scans a directory and returns `(file, rule, line)`.
@@ -585,18 +621,34 @@ fn matches_pattern(pattern: &str, path: &str) -> bool {
     rest.ends_with(last)
 }
 
+/// The external scanner that gm would use, or why there is none.
+pub async fn external_scanner(ctx: &Ctx) -> Result<std::result::Result<String, String>> {
+    let (engine, problems) = Engine::find(ctx).await?;
+    Ok(match engine {
+        Engine::Gitleaks(_, v) => Ok(format!("gitleaks {v}")),
+        Engine::Betterleaks(_, v) => Ok(format!("betterleaks {v}")),
+        Engine::Builtin if problems.is_empty() => Err("switched off in security.scanner".into()),
+        Engine::Builtin => Err(problems.join("; ")),
+    })
+}
+
 /// Scans everything reachable from `include` that is not reachable from `exclude`, the names of
 /// the files, `ref_names`, the insides of compressed files and the files of Git LFS.
 pub async fn scan(ctx: &Ctx, repo: &Repo, r: &ScanRequest<'_>) -> Result<ScanReport> {
-    let engine = Engine::detect(ctx, r.exposes).await?;
+    let (engine, problems) = Engine::detect(ctx, r.exposes).await?;
     let mut report = ScanReport {
         engine: engine.name(),
         ..Default::default()
     };
     if matches!(engine, Engine::Builtin) {
-        report.warnings.push(
-            "no external secret scanner is installed, so only gm's own rules were applied; install gitleaks for full coverage".into(),
-        );
+        let why = if problems.is_empty() {
+            "the settings switch the external secret scanner off".into()
+        } else {
+            format!("no external secret scanner can be used ({})", problems.join("; "))
+        };
+        report.warnings.push(format!(
+            "{why}, so only gm's own rules were applied; install gitleaks for full coverage"
+        ));
     }
     if r.include.is_empty() {
         return Ok(report);

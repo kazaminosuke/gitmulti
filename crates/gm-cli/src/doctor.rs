@@ -136,19 +136,15 @@ pub async fn run(app: &App, online: bool) -> Result<Reply> {
         Err(e) => r.failed("error", "git", &e),
     }
 
-    let scanners: Vec<&str> = ["gitleaks", "betterleaks"]
-        .into_iter()
-        .filter(|t| which(t).is_some())
-        .collect();
-    if scanners.is_empty() {
-        r.add(
+    match gm_core::scan::external_scanner(ctx).await {
+        Ok(Ok(name)) => r.add("ok", "secret scanner", name, None),
+        Ok(Err(why)) => r.add(
             "warning",
             "secret scanner",
-            "neither gitleaks nor betterleaks is installed; pushes to targets that are not private are refused",
+            format!("{why}; pushes to targets that are not private are refused"),
             Some("pacman -S gitleaks"),
-        );
-    } else {
-        r.add("ok", "secret scanner", scanners.join(", "), None);
+        ),
+        Err(e) => r.failed("warning", "secret scanner", &e),
     }
 
     match ctx.secrets.available() {
