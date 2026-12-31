@@ -1,6 +1,6 @@
 # 復旧ガイド
 
-gmultiの復元は、必ず新しいローカルブランチか新しいディレクトリに作られます。プライマリを書き換えることはありません。
+GitMultiの復元は、必ず新しいローカルブランチか新しいディレクトリに作られます。プライマリを書き換えることはありません。
 
 ## どれに当てはまるか
 
@@ -39,12 +39,12 @@ gmulti history show <操作ID>      # 何が成功し、何が失敗したか
 gmulti sync --status             # 記録ではなく、実際のRemote Refと比較
 ```
 
-終了コード7(`locked`)は、別のgmultiが同じリポジトリを操作中という意味です。ロックはプロセスが終わると自動で外れる
+終了コード7(`locked`)は、別のGitMultiが同じリポジトリを操作中という意味です。ロックはプロセスが終わると自動で外れる
 ため、ファイルを消す必要はありません。
 
 ## 3. プライマリを失った
 
-gmultiは、プライマリが見つからない場合や空になった場合、バックアップ先を一切変更しません。
+GitMultiは、プライマリが見つからない場合や空になった場合、バックアップ先を一切変更しません。
 
 新しい空のリポジトリを作り、Remoteの向き先を変えてから、バックアップの全ブランチと全タグを複製します。
 
@@ -71,7 +71,7 @@ gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファ
 ```
 
 暗号化バックアップには鍵が必要です。資格情報ストアも失った場合は、書き出しておいた鍵を `--identity-file` で
-指定します。gmultiがなくても、`age -d -i <鍵> <ファイル> > project.bundle` と `git clone project.bundle` で取り出せます
+指定します。GitMultiがなくても、`age -d -i <鍵> <ファイル> > project.bundle` と `git clone project.bundle` で取り出せます
 (量子耐性のある鍵なので、対応する版のageが必要です。age 1.4.0で確認しました)。この方法で戻るのは、ブランチとタグ
 だけです。stashとnotesも必要なら `gmulti restore` を使ってください。古いstashは `refs/gm/stash/` に復元されます。
 
@@ -87,7 +87,7 @@ gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファ
    gmulti backup key init
    ```
 
-2. 履歴から値を取り除きます。`git rebase` や `git filter-repo` を使います。gmultiは履歴を書き換えません。
+2. 履歴から値を取り除きます。`git rebase` や `git filter-repo` を使います。GitMultiは履歴を書き換えません。
 3. 書き換えたブランチを送ります。
 
    ```sh
@@ -95,7 +95,7 @@ gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファ
    gmulti push --purge-sensitive --confirm <ID>
    ```
 
-   gmultiは手元に暗号化バックアップを作ってから置き換えます。救済ブランチは作らず、バックアップ先への同期も
+   GitMultiは手元に暗号化バックアップを作ってから置き換えます。救済ブランチは作らず、バックアップ先への同期も
    しません。取り除いたコミットとファイルを記録し、以後はそれを含むPushと同期を拒否します。cherry-pickなどで別の
    コミットに入ったファイルも対象です。
 
@@ -129,7 +129,7 @@ gmulti restore --from-remote <バックアップ名> --at-version <ファイル�
 
 ## バックアップが端末の外にあるか
 
-Radicleなどの分散型では、Pushの成功は「この端末に保存した」という意味しか持たないことがあります。gmultiは、公式ツールや
+Radicleなどの分散型では、Pushの成功は「この端末に保存した」という意味しか持たないことがあります。GitMultiは、公式ツールや
 ネットワークの答えを次の状態に分けます。`gmulti sync --status` で確認できます。
 
 | 状態 | 意味 | 同期の結果 |

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Protected pushes, synchronisation, backups and scanning for gmulti"
+description = "Protected pushes, synchronisation, backups and scanning for GitMulti"
 
 [dependencies]
 age = "0.13.0"

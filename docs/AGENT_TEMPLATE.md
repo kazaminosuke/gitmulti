@@ -1,6 +1,6 @@
 # Text for the instruction files of AI agents
 
-gmulti never writes these files. Copy the block below yourself and add it to the end of the file; do not replace the file.
+GitMulti never writes these files. Copy the block below yourself and add it to the end of the file; do not replace the file.
 Paths can differ between versions of a tool, so check its documentation.
 
 | Tool | User-level file |

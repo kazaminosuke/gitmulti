@@ -1,4 +1,4 @@
-# gmulti
+# GitMulti
 
 [English](README.md)
 
@@ -74,10 +74,10 @@ gmulti primary rebuild --from <バックアップ名>     # 新しい空のプ�
 
 ## ライセンス
 
-Copyright (c) 2026 gmulti contributors。[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のどちらかを選べます
+Copyright (c) 2026 kazaminosuke。[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のどちらかを選べます
 (`MIT OR Apache-2.0`)。特に断りがなければ、提供された変更にも同じライセンスを適用します。
 
 コードはAIモデルを使って書かれています(コミットメッセージを参照)。参照した他プロジェクトのソースコードと照合し、
-コピーは見つかりませんでした。Cargoが取得するライブラリには、それぞれのライセンスがあります。
-ビルド済みのプログラムを配布する場合は、その文面を添える必要があります。
-`cargo about generate about.hbs -o THIRD-PARTY-LICENSES.md` で生成できます。
+コピーは見つかりませんでした。Cargoが取得するライブラリには、それぞれのライセンスがあり、文面は
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) にまとめています。ビルド済みのプログラムを配布する場合は、この
+ファイルを添える必要があります。CIがこのファイルを照合し、ほかのライセンスのライブラリを拒否します。

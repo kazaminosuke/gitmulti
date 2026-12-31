@@ -16,7 +16,7 @@ Coreは標準入出力・確認プロンプトを扱わない。確認が必要�
 
 ## 主な設計判断
 
-1. **Gitを再実装しない。** Pushの計画は `git push --dry-run --porcelain` の結果から作る。gmultiが追加処理を
+1. **Gitを再実装しない。** Pushの計画は `git push --dry-run --porcelain` の結果から作る。GitMultiが追加処理を
    しないコマンドは、引数をそのままシステムのGitへ渡す。
 2. **確認は計画に紐づける。** 破壊的操作には `--confirm <計画ID>` が必要。計画IDは対象URL・Ref・新旧コミット・
    モードのハッシュで、状態が変わると無効になる。非対話モードでも省略できない。
@@ -26,13 +26,13 @@ Coreは標準入出力・確認プロンプトを扱わない。確認が必要�
    実機で確認したため、組み込み規則を常に併用する。
 5. **gitleaksには専用の終了コードを指定する。** 既定では「検出」と「実行失敗」がどちらも1になる。
 6. **rcloneはGit bundleを標準にする。** `git-remote-rclone` は fast-export/import を使うため、タグ・履歴の
-   書き換え・ブランチ削除を扱えず、署名付きコミットのIDも変わり得る。gmultiは `git bundle` をrclone(crypt)へ
+   書き換え・ブランチ削除を扱えず、署名付きコミットのIDも変わり得る。GitMultiは `git bundle` をrclone(crypt)へ
    版管理付きで保存する。ほかの方式との比較は [BACKUP_COMPARISON.md](BACKUP_COMPARISON.md) にある。
 7. **漏えいした履歴を記録する。** 機密情報を除去したPushの後は、除去したコミットかファイルを含むRefの送信と、
    救済Refの作成を拒否する。通常の同期やcherry-pickによる再流出を防ぐため。
 8. **バックアップ先のRefは削除しない。** 余分なRefは報告だけを行う。
 9. **リポジトリ別設定は `.git/gm/` に置く。** 作業ツリーに置くと、Cloneした第三者のリポジトリが
-   gmultiの設定を変更できてしまうため。
+   GitMultiの設定を変更できてしまうため。
 
 10. **検査した内容だけを送る。** Gitの設定で送信対象や内容が変わる経路(`push.followTags`、`refs/replace`、graft、
     サブモジュール、`pushInsteadOf`)は、無効にするか拒否する。
@@ -43,12 +43,12 @@ Coreは標準入出力・確認プロンプトを扱わない。確認が必要�
     Software Heritageはバックアップ先ではなく、手動のアーカイブとしてだけ使う。
     分散型では、端末の外に写しがあるかを別に判定する(`copies.rs`)。相手の答えがなければ成功とせず、確かめる手段が
     なければ `unknown` と表示する。状態の意味は [RECOVERY.md](RECOVERY.md) にある。
-13. **正式名は `gmulti`。** `gm` はGraphicsMagickやシェルの別名と衝突するため、任意の短縮名にする。設定やRefにある
-    `gm` という名前は、既存の環境を壊さないよう変えない。
+13. **プロジェクト名はGitMulti、コマンド名は `gmulti`。** `gm` はGraphicsMagickやシェルの別名と衝突するため、
+    任意の短縮名にする。設定やRefにある `gm` という名前は、既存の環境を壊さないよう変えない。
 
 14. **Gitサーバーではない保存先は「Stage」で扱う。** 保存されている状態を一時的なbareリポジトリに再現し、Gitにはそこへ
     Pushさせる(`gm-core/src/stage.rs`)。保護、検査、照合のコードが1つで済む。KeybaseのHelperも同じ方法で
-    使う。Ref名でしか送れず、gmultiはコミットIDで送るため。
+    使う。Ref名でしか送れず、GitMultiはコミットIDで送るため。
 15. **廃止したプロバイダーは `gm-core/src/retired.rs` に名前だけを残す。** 古い設定は読め、該当する送信先だけが理由つきで
     失敗する。設定の掃除は `gmulti config migrate` を実行したときだけ行い、写しを残す。リポジトリ、鍵、トークンは消さない。
     GerritHubのURLは普通のGitサーバーとしても扱わない。同名のGitHubリポジトリを上書きするサービスのため。

@@ -9,7 +9,7 @@ use std::path::PathBuf;
     name = "gmulti",
     version,
     about = "One Git workflow for many hosting services, with protected pushes and independent backups",
-    long_about = "gmulti runs the system's Git and adds what Git does not do: it scans everything a push would \
+    long_about = "GitMulti runs the system's Git and adds what Git does not do: it scans everything a push would \
 send for secrets, saves commits before they are replaced, copies the primary repository to independent backup targets, \
 and restores from them. `gm` is an optional short name for the same program.\n\nCommands with the same name as a Git command accept Git's options.",
     after_long_help = EXIT_CODES,
@@ -41,7 +41,7 @@ const EXIT_CODES: &str = "Exit codes:
  14  not found, or not a Git repository
 
 With --json, standard output holds one document: {schema, command, ok, data, warnings, error}.
-`error.code` is stable; messages may change. gmulti never asks questions with --json or --non-interactive.
+`error.code` is stable; messages may change. GitMulti never asks questions with --json or --non-interactive.
 Without --json, the commands init, clone, add, commit, pull, fetch, status, branch, remote and log end with Git's own
 exit code when Git was started.";
 

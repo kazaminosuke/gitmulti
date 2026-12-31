@@ -1,5 +1,5 @@
-# For `cargo about generate about.hbs -o THIRD-PARTY-LICENSES.md`, before a finished program is distributed.
-# A dependency that offers none of these licenses makes the command fail: look at its terms first.
+# For `cargo about generate -m crates/gm-cli/Cargo.toml --locked --fail about.hbs -o THIRD-PARTY-LICENSES.md`.
+# CI runs it too. A library that offers none of these licenses makes it fail: look at its terms first.
 accepted = [
     "MIT",
     "Apache-2.0",

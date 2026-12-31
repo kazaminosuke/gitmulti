@@ -7,7 +7,7 @@
 ## `gmulti`
 
 ```text
-gmulti runs the system's Git and adds what Git does not do: it scans everything a push would send
+GitMulti runs the system's Git and adds what Git does not do: it scans everything a push would send
 for secrets, saves commits before they are replaced, copies the primary repository to independent
 backup targets, and restores from them. `gm` is an optional short name for the same program.
 
@@ -84,7 +84,7 @@ Exit codes:
  14  not found, or not a Git repository
 
 With --json, standard output holds one document: {schema, command, ok, data, warnings, error}.
-`error.code` is stable; messages may change. gmulti never asks questions with --json or
+`error.code` is stable; messages may change. GitMulti never asks questions with --json or
 --non-interactive.
 Without --json, the commands init, clone, add, commit, pull, fetch, status, branch, remote and log
 end with Git's own

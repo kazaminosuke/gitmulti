@@ -1,4 +1,4 @@
-# Working on gmulti
+# Working on GitMulti
 
 ## Layout
 
@@ -21,7 +21,13 @@ GM_UPDATE_DOCS=1 cargo test -p gm-cli --test docs   # after changing the CLI or 
 GM_TEST_REAL_TOOLS=/path/to/bin cargo test -p gm-cli # uses the real gitleaks in that directory
 ```
 
-`.github/workflows/ci.yml` runs the same checks and a release build.
+After a change of `Cargo.lock`, write the license texts again (needs `cargo install cargo-about --version 0.9.3 --locked`):
+
+```sh
+cargo about generate -m crates/gm-cli/Cargo.toml --locked --fail about.hbs -o THIRD-PARTY-LICENSES.md
+```
+
+`.github/workflows/ci.yml` runs the same checks, compares that file and makes a release build.
 
 ## Rules
 

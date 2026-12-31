@@ -4,13 +4,13 @@
 
 | 種類 | 保存する場所 | ログアウト |
 | --- | --- | --- |
-| GitGudなど、トークンを使うサービス | OSの資格情報ストア(gmultiが保存) | `gmulti auth logout <provider>` |
+| GitGudなど、トークンを使うサービス | OSの資格情報ストア(GitMultiが保存) | `gmulti auth logout <provider>` |
 | GitHub、SmolForge、Tangled、Keybase、ngit | それぞれの公式ツール(`gh`、`sf` など) | `gmulti auth logout <provider>`(公式ツールのログアウトを実行) |
 | rclone | rclone.conf | `gmulti account use rclone <remote>` の後に `gmulti auth logout rclone`。対応するストレージだけ |
 | Radicle、Hashtree、Freenet、Twigpine | それぞれの公式ツール | ない。鍵そのものがアカウントのため |
-| SSH鍵、Gitのcredential helper | これまでどおり | gmultiは関与しない |
+| SSH鍵、Gitのcredential helper | これまでどおり | GitMultiは関与しない |
 
-gmultiが、頼まれていないのにほかのツールの認証情報を変更・削除することはありません。既存のIdentityがある場合、
+GitMultiが、頼まれていないのにほかのツールの認証情報を変更・削除することはありません。既存のIdentityがある場合、
 作成とインポートは上書きせずに停止します。
 
 ## ログイン
@@ -38,13 +38,13 @@ Gitへは、対象のホストに限って応答するcredential helper経由で
 
 ### SmolForge
 
-`sf` のログインをそのまま使います。gmultiはトークンを受け取らず、保存もしません。Gitの認証には `sf` 自身の
-credential helperを使い、gmultiがGitを動かす間だけ、`forge.smol.ai` に限って指定します。グローバルのGit設定は
+`sf` のログインをそのまま使います。GitMultiはトークンを受け取らず、保存もしません。Gitの認証には `sf` 自身の
+credential helperを使い、GitMultiがGitを動かす間だけ、`forge.smol.ai` に限って指定します。グローバルのGit設定は
 変わりません。`sf` は、必要になったときにリポジトリごとの資格情報(有効期間は7日)を作ります。
 
 `gmulti auth logout smolforge` は `sf auth logout` を実行します。`sf` が作ったGitの資格情報もすべて失効します。
 
-以前のgmultiに個人アクセストークンを保存した場合、そのトークンはもう使われません。`gmulti auth logout smolforge` が
+以前のGitMultiに個人アクセストークンを保存した場合、そのトークンはもう使われません。`gmulti auth logout smolforge` が
 一緒に取り除きます。環境変数 `GM_SMOLFORGE_TOKEN` も読みません。
 
 ## 公開IDと秘密鍵
@@ -62,7 +62,7 @@ credential helperを使い、gmultiがGitを動かす間だけ、`forge.smol.ai`
 
 | 対象 | 方法 | なくした場合 |
 | --- | --- | --- |
-| gmultiのバックアップ鍵 | `gmulti backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
+| GitMultiのバックアップ鍵 | `gmulti backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
 | rclone cryptのパスワード | `rclone config file` が示すファイルを保管 | クラウド上のBundleを読めない |
 | Nostr(ngit) | `gmulti account export nostr`(※) | そのnpubでは二度と更新できない |
 | Radicle | `gmulti account export radicle`(※)とパスフレーズ | そのDIDのリポジトリを更新できない |
@@ -136,5 +136,5 @@ AIエージェントに任せず、自分の端末で行ってください。
 
 ## ログアウトとIdentityの削除は別のもの
 
-`gmulti auth logout` は、この端末にあるgmultiのトークンを消すだけです。サービス側のトークンは有効なままなので、不要なら
-サービスの画面で失効させてください。gmultiにはIdentity(秘密鍵)を削除する機能がありません。
+`gmulti auth logout` は、この端末にあるGitMultiのトークンを消すだけです。サービス側のトークンは有効なままなので、不要なら
+サービスの画面で失効させてください。GitMultiにはIdentity(秘密鍵)を削除する機能がありません。

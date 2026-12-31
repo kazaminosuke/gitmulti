@@ -1,4 +1,4 @@
-# gmulti
+# GitMulti
 
 [日本語](README_JA.md)
 
@@ -45,7 +45,7 @@ gmulti sync --verify                             # reads every backup back from 
 ```
 
 After that, `gmulti push` also updates every enabled backup target, whatever kind of service it is. Nothing is sent when
-nothing changed. A target that fails does not make the push fail: gmulti reports it separately (exit code 11) and the
+nothing changed. A target that fails does not make the push fail: GitMulti reports it separately (exit code 11) and the
 next push or `gmulti sync` tries again. Networks that publish permanent data are off until you enable them.
 
 ```sh
@@ -73,10 +73,10 @@ gmulti primary rebuild --from <BACKUP>           # copies a backup to a new, emp
 
 ## License
 
-Copyright (c) 2026 gmulti contributors. Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+Copyright (c) 2026 kazaminosuke. Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option (`MIT OR Apache-2.0`). Unless you state otherwise, a contribution that you submit is licensed the same way.
 
 The code was written with an AI model (see the commit messages). It was compared with the projects whose source code was
-read for it, and no copied code was found. The libraries that Cargo downloads have their own licenses. Whoever
-distributes a finished program has to include their texts: `cargo about generate about.hbs -o THIRD-PARTY-LICENSES.md`
-makes that file.
+read for it, and no copied code was found. The libraries that Cargo downloads have their own licenses:
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) has their texts. Whoever distributes a finished program has to include
+that file. CI checks it and refuses libraries with other licenses.

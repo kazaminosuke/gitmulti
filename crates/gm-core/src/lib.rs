@@ -1,4 +1,4 @@
-//! Core of gmulti: safe pushes, backups and synchronisation on top of the system's Git.
+//! Core of GitMulti: safe pushes, backups and synchronisation on top of the system's Git.
 //!
 //! The core never prints and never asks. Operations that need a decision return
 //! `confirmation_required` together with the plan.

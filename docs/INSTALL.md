@@ -28,7 +28,7 @@ gmulti provider setup <ID>             # サービスには接続しない
 gmulti provider setup <ID> --online    # 接続とログインも確かめる
 ```
 
-gitleaksがなくても動きますが、検査はgmultiの組み込み規則だけになります。その場合、Privateと確認できない送信先への
+gitleaksがなくても動きますが、検査はGitMultiの組み込み規則だけになります。その場合、Privateと確認できない送信先への
 Pushは拒否されます。
 
 ## インストール
@@ -58,7 +58,7 @@ cargo install --path crates/gm-cli --bin gm --locked
 
 ## 更新
 
-ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いgmultiは自分より新しい
+ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いGitMultiは自分より新しい
 形式のファイルを読まずに停止します。上書きはしません。
 
 ### 廃止したプロバイダーを使っていた場合
@@ -72,7 +72,7 @@ gmulti config migrate              # 古い設定の写しを残して掃除す�
 gmulti auth logout gerrithub       # 保存したトークンがある場合
 ```
 
-リポジトリ、鍵、トークンを勝手に消すことはありません。昔のデータをgmultiなしで取り出す方法は、`gmulti provider list` の
+リポジトリ、鍵、トークンを勝手に消すことはありません。昔のデータをGitMultiなしで取り出す方法は、`gmulti provider list` の
 末尾と [PROVIDERS.md](PROVIDERS.md#no-longer-supported) にあります。
 
 ## ファイルの場所
@@ -96,7 +96,7 @@ gmulti auth logout gerrithub       # 保存したトークンがある場合
    gmulti backup key export --to gm-backup-key.txt --confirm-secret-export
    ```
 
-2. gmultiが保存したトークンを消します。サービス側でも失効させてください。
+2. GitMultiが保存したトークンを消します。サービス側でも失効させてください。
 
    ```sh
    gmulti auth status
