@@ -20,6 +20,7 @@ const ANNOUNCEMENT: u64 = 30617;
 const WHO: u64 = 22242;
 /// The part of GRASP that describes servers for private repositories.
 const PRIVATE_SERVER: &str = "GRASP-08";
+const MAX_SERVERS: usize = 10;
 /// How `ngit init` ends in a repository without the branches that it pushes.
 const NOTHING_TO_PUSH: &str = "tried to push main or master branch but they dont exist yet";
 /// Git and environment settings of ngit.
@@ -320,8 +321,9 @@ impl Announced {
 }
 
 async fn seen_by_strangers(servers: &[String]) -> Visibility {
-    let mut all_refused = !servers.is_empty();
-    for s in servers {
+    // The list comes from whoever wrote the announcement, so it cannot make gm ask any number.
+    let mut all_refused = (1..=MAX_SERVERS).contains(&servers.len());
+    for s in servers.iter().take(MAX_SERVERS) {
         let answer = match Api::new(s, Auth::None) {
             Ok(a) => a.ask("/info/refs?service=git-upload-pack", "*/*").await.ok(),
             Err(_) => None,

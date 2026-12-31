@@ -597,6 +597,25 @@ fn nostr_keeps_a_private_repository_only_on_servers_that_refuse_strangers() {
     assert_eq!(count(&n.w.srv), 0);
 }
 
+/// Outside of a repository Git does not set `GIT_DIR`, and some helpers stop without it.
+#[test]
+fn a_helper_works_outside_of_a_repository() {
+    let n = nostr_world(false);
+    let s = &n.w.s;
+    s.gm(&["repo", "create", NAME, "--provider", "nostr", "--public"]).ok();
+    let url = format!("nostr://{}/{NAME}", n.npub);
+    s.gm(&["push", &url, "HEAD:refs/heads/main"]).ok();
+    let elsewhere = s.path("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let out = s
+        .command(env!("CARGO_BIN_EXE_gm"), &elsewhere)
+        .args(["restore", "--from-remote", &url, "--to", "copy"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(elsewhere.join("copy/a").exists());
+}
+
 /// Some official tools send commits while they create a repository.
 #[test]
 fn creating_a_repository_sends_nothing_that_was_not_scanned() {
