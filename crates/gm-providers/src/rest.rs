@@ -81,6 +81,7 @@ static GITGUD: Descriptor = Descriptor {
     default_enabled: true,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["gitgud.io", "ssh.gitgud.io"],
     schemes: &[],
     homepage: "https://gitgud.io",
@@ -112,6 +113,7 @@ static GITMOAP: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["git.gitmoap.com"],
     schemes: &[],
     homepage: "https://gitmoap.com",
@@ -136,7 +138,9 @@ static GITMOAP: Descriptor = Descriptor {
     notes: &[
         "Repository names must include the group: GROUP/NAME.",
         "No SSH access.",
-        "Its terms forbid the use as a backup target for something unrelated to a project there. Whether a copy of a project counts is not clear, so ask the service first; no repository was created there for a test.",
+        "A public repository needs a public group; gm does not change the group.",
+        "It refuses push options. It runs only pipelines in `.gitmoap/pipelines`, so a copy starts none of the original's jobs.",
+        "gm pushes to it like to any other target. Its own mirror fetches from the original, overwrites refs and deletes branches there, which gm's protection cannot prevent.",
     ],
 };
 
@@ -149,6 +153,7 @@ static REBASELY: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["rebasely.com"],
     schemes: &[],
     homepage: "https://rebasely.com",
@@ -193,6 +198,7 @@ static GITLY: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["gitly.org"],
     schemes: &[],
     homepage: "https://gitly.org",
@@ -458,6 +464,18 @@ impl Provider for Rest {
                 let found = api.get(&format!("/groups/by-path/{}", segment(group))).await?.body;
                 let id = text(&found, "group_id")
                     .ok_or_else(|| GmError::new(ErrorCode::NotFound, format!("no such group: {group}")))?;
+                // Nothing in a group can be more open than the group. gm does not open the group itself,
+                // because that shows more than the new repository.
+                if r.visibility == Visibility::Public
+                    && let Some(open) = text(&found, "visibility").filter(|v| v != "public")
+                {
+                    return Err(GmError::new(
+                        ErrorCode::VisibilityPolicy,
+                        format!("the group {group} is {open}, so it cannot hold a public repository"),
+                    )
+                    .target(self.d.id)
+                    .hint("an owner can open the group on the website, under Settings > General; or pass --private"));
+                }
                 let request =
                     json!({ "repository_name": name, "group_id": id, "visibility": vis, "description": r.description });
                 api.post("/repositories", request).await?.body

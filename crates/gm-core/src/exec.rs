@@ -104,6 +104,15 @@ impl Cmd {
         self
     }
 
+    /// The same command in the window of a terminal program, which gets `before` and then the
+    /// whole command line as separate arguments.
+    pub fn inside(mut self, terminal: impl Into<PathBuf>, before: &[&str]) -> Self {
+        let command = std::iter::once(self.program.into_os_string()).chain(self.args);
+        self.args = before.iter().map(OsString::from).chain(command).collect();
+        self.program = terminal.into();
+        self
+    }
+
     /// Redacted command line for messages and logs.
     pub fn display(&self) -> String {
         let mut parts = vec![
@@ -140,6 +149,10 @@ impl Cmd {
 
     fn spawn_error(&self, e: std::io::Error) -> GmError {
         let name = self.program.display().to_string();
+        // The system reports a missing working directory in the same way.
+        if let Some(dir) = self.cwd.as_ref().filter(|d| !d.is_dir()) {
+            return GmError::new(ErrorCode::NotFound, format!("there is no directory {}", dir.display()));
+        }
         if e.kind() == std::io::ErrorKind::NotFound {
             GmError::new(ErrorCode::DependencyMissing, format!("{name} was not found"))
                 .hint("run `gm doctor` to see what is installed and how to install it")
@@ -160,7 +173,9 @@ impl Cmd {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| self.spawn_error(e))?;
-        let pid = child.id();
+        // Git's own children, such as ssh, would otherwise go on with a transfer that ran out of
+        // time or that somebody stopped.
+        let mut tree = Tree(child.id());
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
@@ -198,6 +213,8 @@ impl Cmd {
                 ));
             }
             let status = child.wait().await?;
+            // What the program left running on purpose, such as a credential cache, may stay.
+            tree.0 = None;
             Ok::<_, GmError>((status.code(), out, errs))
         };
         match tokio::time::timeout(self.timeout, work).await {
@@ -210,17 +227,11 @@ impl Cmd {
                 tracing::debug!(command = %self.display(), ?code, "done");
                 Ok(Output { code, stdout, stderr })
             }
-            Err(_) => {
-                // Git's own children, such as ssh, would otherwise go on with the transfer.
-                if let Some(pid) = pid {
-                    kill_tree(pid);
-                }
-                Err(GmError::new(
-                    ErrorCode::Timeout,
-                    format!("{} did not finish in {}s", self.display(), self.timeout.as_secs()),
-                )
-                .hint("raise network.timeout_secs, or check the service and the connection"))
-            }
+            Err(_) => Err(GmError::new(
+                ErrorCode::Timeout,
+                format!("{} did not finish in {}s", self.display(), self.timeout.as_secs()),
+            )
+            .hint("raise network.timeout_secs, or check the service and the connection")),
         }
     }
 
@@ -237,6 +248,17 @@ impl Cmd {
             }
         };
         Ok(status.code().unwrap_or(128))
+    }
+}
+
+/// Ends the process and its children when the future that waits for them is dropped.
+struct Tree(Option<u32>);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_tree(pid);
+        }
     }
 }
 
@@ -357,6 +379,25 @@ mod tests {
         assert_eq!(slow.output().await.unwrap_err().code, ErrorCode::Timeout);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_command_also_ends_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, late) = (dir.path().join("started"), dir.path().join("late"));
+        let script = format!(
+            "(echo x > '{}'; sleep 1; echo x > '{}') & wait",
+            started.display(),
+            late.display()
+        );
+        let running = tokio::spawn(Cmd::new("sh").args(["-c", &script]).output());
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!late.exists());
     }
 
     #[tokio::test]

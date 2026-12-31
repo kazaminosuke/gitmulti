@@ -195,10 +195,93 @@ pub fn load_allowed(repo: &Repo) -> Result<BTreeMap<String, Allowed>> {
     Ok(fsutil::read_json(&allow_path(repo))?.unwrap_or_default())
 }
 
+/// The commits that `revisions` name. Without any: those of all local branches and tags.
+pub async fn tips(repo: &Repo, revisions: &[String]) -> Result<Vec<String>> {
+    if revisions.is_empty() {
+        let mut all = repo.git.local_refs("refs/heads/").await?;
+        all.extend(repo.git.local_refs("refs/tags/").await?);
+        return Ok(all.into_values().collect());
+    }
+    let mut out = vec![];
+    for r in revisions {
+        out.push(
+            repo.git
+                .rev_parse(r)
+                .await?
+                .ok_or_else(|| GmError::new(ErrorCode::NotFound, format!("no such commit: {r}")))?,
+        );
+    }
+    Ok(out)
+}
+
+/// Accepts one finding of the user as a false positive, and returns it with its place. Only
+/// something that a scan reports can be accepted.
+pub async fn allow(
+    ctx: &Ctx,
+    repo: &Repo,
+    fingerprint: &str,
+    reason: &str,
+    dry_run: bool,
+) -> Result<(Allowed, String)> {
+    if reason.trim().len() < 5 || contains_secret(reason) {
+        return Err(GmError::new(
+            ErrorCode::Usage,
+            "give a short reason that explains the false positive and does not contain the value",
+        ));
+    }
+    let mut all = tips(repo, &[]).await?;
+    // `gm sync` also scans refs that exist only on the primary.
+    let primary = repo.git.local_refs("refs/gm/primary/").await?;
+    all.extend(primary.values().cloned());
+    let mut names: Vec<String> = vec![];
+    for prefix in ["refs/heads/", "refs/tags/"] {
+        names.extend(repo.git.local_refs(prefix).await?.into_keys());
+    }
+    names.extend(primary.keys().map(|n| n.replacen("refs/gm/primary/", "refs/", 1)));
+    let request = ScanRequest {
+        include: &all,
+        ref_names: &names,
+        lfs: LfsMode::Files { fetch_from: None },
+        ..Default::default()
+    };
+    let report = scan(ctx, repo, &request).await?;
+    let finding = report
+        .findings
+        .iter()
+        .chain(&report.allowed)
+        .find(|f| f.fingerprint == fingerprint)
+        .map(|f| (f.rules.clone(), f.path.clone(), format!("{}:{}", f.path, f.line)));
+    let closed = report
+        .uninspectable
+        .iter()
+        .chain(&report.uninspectable_allowed)
+        .find(|u| u.fingerprint == fingerprint)
+        .map(|u| {
+            let why = serde_json::to_value(u.reason).ok();
+            let why = why.as_ref().and_then(|v| v.as_str()).unwrap_or_default();
+            (vec![format!("uninspectable:{why}")], u.path.clone(), u.path.clone())
+        });
+    let Some((rules, path, place)) = finding.or(closed) else {
+        return Err(GmError::new(ErrorCode::NotFound, "no finding has this fingerprint")
+            .hint("run `gm scan` and copy the fingerprint"));
+    };
+    let entry = Allowed {
+        fingerprint: fingerprint.into(),
+        reason: reason.into(),
+        added_at: crate::journal::now(),
+        rules,
+        path,
+    };
+    if !dry_run {
+        set_allowed(repo, fingerprint, Some(entry.clone()))?;
+    }
+    Ok((entry, place))
+}
+
 /// Adds or removes an accepted finding. Every change is appended to an audit log.
 pub fn set_allowed(repo: &Repo, fingerprint: &str, entry: Option<Allowed>) -> Result<bool> {
     let path = allow_path(repo);
-    let _lock = fsutil::Lock::acquire(&path.with_extension("lock"), "the accepted findings")?;
+    let _lock = fsutil::Lock::wait(&path.with_extension("lock"), "the accepted findings")?;
     let mut all = load_allowed(repo)?;
     let line = serde_json::json!({
         "at": crate::journal::now(),

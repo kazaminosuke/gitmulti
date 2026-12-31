@@ -4,7 +4,8 @@ use crate::App;
 use crate::args::*;
 use crate::commands::{selected, word};
 use crate::output::{Reply, row, table};
-use gm_core::config::{self, GlobalConfig, Visibility};
+use gm_core::accounts;
+use gm_core::config::Visibility;
 use gm_core::error::{ErrorCode, GmError, Result, err};
 use gm_core::provider::{
     Capability, CreateRepo, Descriptor, Implementation, LoginOutcome, NewIdentity, Provider, StepStatus, Support,
@@ -12,7 +13,7 @@ use gm_core::provider::{
 };
 use gm_core::remote_url::RemoteUrl;
 use gm_core::retired::{self, RETIRED};
-use gm_core::secretstore::{Secret, token_key};
+use gm_core::secretstore::Secret;
 use gm_core::setup::{self, Setup};
 use gm_core::verify::{self, Record, Verdict, VerifyRequest};
 use serde_json::{Value, json};
@@ -20,13 +21,6 @@ use std::io::Read;
 
 fn supports(d: &Descriptor, c: Capability) -> bool {
     !matches!(d.support(c), Support::No(_))
-}
-
-fn save_account(app: &App, provider: &str, account: Option<String>) -> Result<()> {
-    config::update::<GlobalConfig, _>(&app.ctx.paths.global_config(), |c| {
-        c.providers.entry(provider.into()).or_default().account = account;
-        Ok(())
-    })
 }
 
 /// A secret is never an argument, because other programs can read those.
@@ -99,15 +93,26 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
         AuthCommand::Login {
             provider,
             token_stdin,
+            passphrase_stdin,
             account,
         } => {
             let p = app.registry.get(&provider)?;
             let d = p.descriptor();
-            d.require(Capability::Login)?;
-            let mut ctx = app.ctx.clone();
-            if let Some(a) = &account {
-                ctx.config.providers.entry(d.id.into()).or_default().account = Some(a.clone());
+            if passphrase_stdin && p.unlocks() {
+                if app.global.dry_run {
+                    return Ok(Reply::planned(format!("unlock the key of {}", d.name)));
+                }
+                let status = p.unlock(&app.ctx, &secret_from_stdin()?).await?;
+                return finish(app, d, "unlocking of the key", LoginOutcome::Done(status)).await;
             }
+            d.require(Capability::Login)?;
+            if passphrase_stdin {
+                return err(
+                    ErrorCode::Usage,
+                    format!("{} has no key that gm can unlock with a passphrase", d.name),
+                );
+            }
+            let ctx = accounts::for_account(&app.ctx, d, account.as_deref());
             p.check_login(&ctx, token_stdin)?;
             if app.global.dry_run {
                 if let Some(t) = d.token.filter(|_| !token_stdin && !app.can_ask()) {
@@ -127,10 +132,7 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
                 Some(t) => return Err(no_token(t.help)),
                 None => None,
             };
-            let outcome = p.login(&ctx, token).await?;
-            if d.token.is_some() {
-                save_account(app, d.id, Some(ctx.account(d.id)))?;
-            }
+            let outcome = accounts::login(&app.ctx, p.as_ref(), account.as_deref(), token).await?;
             Ok(finish(app, d, "login", outcome).await?.warn(still_off(app, d)))
         }
         AuthCommand::Logout { provider } if let Some(r) = retired::by_id(&provider).filter(|r| r.had_token) => {
@@ -138,14 +140,10 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
             if app.global.dry_run {
                 return Ok(Reply::planned(format!("remove gm's token for {} ({account})", r.name)));
             }
-            let removed = app.ctx.secrets.delete(&token_key(r.id, &account))?;
-            config::update::<GlobalConfig, _>(&app.ctx.paths.global_config(), |c| {
-                c.providers.remove(r.id);
-                Ok(())
-            })?;
+            let out = accounts::logout_retired(&app.ctx, r)?;
             Ok(Reply::new(
-                json!({ "provider": r.id, "account": account, "removed": removed }),
-                if removed {
+                json!({ "provider": r.id, "account": out.account, "removed": out.removed }),
+                if out.removed {
                     format!("Removed gm's token for {}. Revoke it on the website too.", r.name)
                 } else {
                     "gm had no token for this account.".into()
@@ -157,21 +155,19 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
             let d = p.descriptor();
             d.require(Capability::Logout)?;
             let account = app.ctx.account(d.id);
-            let Some(t) = d.token else {
-                if app.global.dry_run {
-                    return Ok(Reply::planned(format!("log out of {}", d.name)));
-                }
-                let text = p.logout(&app.ctx).await?;
-                return Ok(Reply::new(json!({ "provider": d.id, "removed": true }), text));
-            };
             if app.global.dry_run {
-                return Ok(Reply::planned(format!("remove gm's token for {} ({account})", d.name)));
+                return Ok(Reply::planned(match d.token {
+                    None => format!("log out of {}", d.name),
+                    Some(_) => format!("remove gm's token for {} ({account})", d.name),
+                }));
             }
-            let removed = app.ctx.secrets.delete(&token_key(d.id, &account))?;
-            save_account(app, d.id, None)?;
+            let out = accounts::logout(&app.ctx, p.as_ref()).await?;
+            if let Some(text) = out.detail {
+                return Ok(Reply::new(json!({ "provider": d.id, "removed": true }), text));
+            }
             let mut reply = Reply::new(
-                json!({ "provider": d.id, "account": account, "removed": removed }),
-                if removed {
+                json!({ "provider": d.id, "account": out.account, "removed": out.removed }),
+                if out.removed {
                     format!(
                         "Removed gm's token for {}. Revoke it on the website if it is no longer needed.",
                         d.name
@@ -180,10 +176,8 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
                     "gm had no token for this account.".into()
                 },
             );
-            if std::env::var_os(t.env).is_some() {
-                reply
-                    .warnings
-                    .push(format!("{} is still set in the environment", t.env));
+            if let Some(v) = out.still_in {
+                reply.warnings.push(format!("{v} is still set in the environment"));
             }
             Ok(reply)
         }
@@ -287,31 +281,10 @@ pub async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
         AccountCommand::Use { provider, account } => {
             let p = app.registry.get(&provider)?;
             let d = p.descriptor();
-            if !p.selects_accounts() {
-                return Err(GmError::new(
-                    ErrorCode::Unsupported,
-                    format!("gm does not select accounts for {}", d.name),
-                )
-                .hint("use the official tool to switch the account"));
-            }
-            if d.token.is_none() {
-                if !p.identities(&app.ctx).await?.iter().any(|i| i.id == account) {
-                    return Err(
-                        GmError::new(ErrorCode::NotFound, format!("{} has no account {account}", d.name))
-                            .hint(format!("`gm account list {provider}` shows them")),
-                    );
-                }
-            } else if app.ctx.secrets.get(&token_key(d.id, &account))?.is_none() {
-                return Err(
-                    GmError::new(ErrorCode::NotFound, format!("no token is stored for {account}")).hint(format!(
-                        "run `gm auth login {provider} --account {account} --token-stdin`"
-                    )),
-                );
-            }
+            accounts::choose(&app.ctx, p.as_ref(), &account, app.global.dry_run).await?;
             if app.global.dry_run {
                 return Ok(Reply::planned(format!("use {account} for {}", d.name)));
             }
-            save_account(app, d.id, Some(account.clone()))?;
             Ok(Reply::new(
                 json!({ "provider": d.id, "account": account }),
                 format!("gm now uses {account} for {}.", d.name),
@@ -384,30 +357,12 @@ pub async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
             p.descriptor().require(Capability::IdentityExport)?;
             need_flag(confirm_secret_export, "a private identity key")?;
             let to = app.cwd.join(to);
-            if to.exists() {
-                return err(ErrorCode::Rejected, format!("{} already exists", to.display()));
-            }
+            accounts::check_export(p.as_ref(), &to)?;
             if app.global.dry_run {
                 return Ok(Reply::planned(format!("write the identity to {}", to.display())));
             }
             let phrase = passphrase_stdin.then(secret_from_stdin).transpose()?;
-            // The tool writes the file. In a private directory nobody can read it in between.
-            let work = gm_core::fsutil::WorkDir::new(&app.ctx.paths.cache)?;
-            let draft = work.path().join("identity");
-            p.export_identity(&app.ctx, &draft, phrase.as_ref()).await?;
-            let mut files = vec![];
-            // Some tools put more files next to the first one, with a longer name.
-            for entry in std::fs::read_dir(work.path())? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let mut target = to.clone().into_os_string();
-                target.push(name.strip_prefix("identity").unwrap_or(&name));
-                let mut file = gm_core::fsutil::create_private(target.as_ref())?;
-                std::io::Write::write_all(&mut file, &std::fs::read(entry.path())?)?;
-                file.sync_all()?;
-                files.push(target.to_string_lossy().into_owned());
-            }
-            files.sort();
+            let files = accounts::export(&app.ctx, p.as_ref(), &to, phrase.as_ref()).await?;
             Ok(Reply::new(
                 json!({ "file": to, "files": files, "secret": true }),
                 format!(
@@ -790,25 +745,13 @@ fn switch(app: &App, id: &str, on: bool) -> Result<Reply> {
             d.name
         )));
     }
-    config::update::<GlobalConfig, _>(&app.ctx.paths.global_config(), |c| {
-        c.providers.entry(d.id.into()).or_default().enabled = Some(on);
-        Ok(())
-    })?;
+    let warnings = accounts::switch(&app.ctx, d, on)?;
     let mut reply = Reply::new(
         json!({ "provider": d.id, "enabled": on }),
         format!("{} is now {}.", d.name, if on { "enabled" } else { "disabled" }),
     );
     if on {
-        if d.public_only {
-            reply
-                .warnings
-                .push("everything sent to this provider is public and may be permanent".into());
-        } else if d.permanent {
-            reply
-                .warnings
-                .push("nobody can withdraw what was sent to this provider".into());
-        }
-        reply.warnings.extend(d.notes.iter().map(|n| (*n).to_owned()));
+        reply.warnings = warnings;
         reply
             .warnings
             .push(format!("`gm provider setup {}` shows what else it needs", d.id));

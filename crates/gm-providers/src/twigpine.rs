@@ -16,6 +16,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &[],
     schemes: &["twigpine", "gitlawb"],
     homepage: "https://twigpine.com",

@@ -417,7 +417,7 @@ mod tests {
             .unwrap();
         let e = failure(d, "create the repository", format!("{warning}\n{error}"));
         assert_eq!(e.code, ErrorCode::AuthRequired);
-        assert!(e.hint.unwrap().contains("rad auth"));
+        assert!(e.hint.unwrap().contains("auth login radicle"));
     }
 
     #[test]

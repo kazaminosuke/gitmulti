@@ -45,7 +45,7 @@ fn numbers(v: &str) -> Vec<u64> {
     v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
-fn older(a: &str, b: &str) -> bool {
+pub fn older(a: &str, b: &str) -> bool {
     let (mut a, mut b) = (numbers(a), numbers(b));
     let n = a.len().max(b.len());
     a.resize(n, 0);

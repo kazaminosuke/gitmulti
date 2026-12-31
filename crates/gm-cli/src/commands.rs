@@ -7,11 +7,11 @@ use crate::providers::{self, need_flag};
 use crate::{delegate, doctor};
 use gm_core::archive;
 use gm_core::backup;
-use gm_core::config::{self, BackupTarget, GlobalConfig, RepoConfig, Versioned, Visibility};
+use gm_core::config::{self, GlobalConfig, RepoConfig, Versioned, Visibility};
 use gm_core::copies::CopyState;
 use gm_core::error::{ErrorCode, GmError, Result, err};
 use gm_core::fsutil;
-use gm_core::git::{Git, Repo};
+use gm_core::git::Repo;
 use gm_core::journal::{self, Operation};
 use gm_core::paths::validate_name;
 use gm_core::policy;
@@ -22,7 +22,9 @@ use gm_core::remote_url::RemoteUrl;
 use gm_core::restore;
 use gm_core::retired;
 use gm_core::scan;
+use gm_core::session;
 use gm_core::sync::{self, CompareRequest, SyncReport, SyncRequest, TargetStatus};
+use gm_core::targets::{self, NewTarget};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -125,7 +127,7 @@ async fn push(app: &App, a: PushArgs) -> Result<Reply> {
                 after_push: true,
                 ..Default::default()
             };
-            match sync::run(&app.ctx, &app.registry, &repo, &after_push).await {
+            match synchronise(app, &repo, &after_push).await {
                 Ok(report) => {
                     text.push_str(&sync_text(&report));
                     error = sync_error(&report).map(|mut e| {
@@ -227,6 +229,19 @@ fn push_text(o: &PushOutcome) -> String {
         }
     }
     s
+}
+
+/// Ctrl-C ends the transfers and still writes down which targets were not finished.
+async fn synchronise(app: &App, repo: &Repo, request: &SyncRequest) -> Result<sync::SyncReport> {
+    let mut ctx = app.ctx.clone();
+    ctx.watch = gm_core::watch::Watch::new(|_| {});
+    let mut run = std::pin::pin!(sync::run(&ctx, &app.registry, repo, request));
+    loop {
+        tokio::select! {
+            report = &mut run => return report,
+            Ok(()) = tokio::signal::ctrl_c() => ctx.watch.stop(),
+        }
+    }
 }
 
 fn sync_text(r: &SyncReport) -> String {
@@ -351,6 +366,9 @@ async fn sync_command(app: &App, a: SyncArgs) -> Result<Reply> {
             ]));
             if let Some(r) = copy {
                 notes.push_str(&format!("{}: {}\n", c.target, r.detail));
+                if r.may_vanish {
+                    notes.push_str("  not permanent: the network may drop data that nobody asks for\n");
+                }
                 if let Some(t) = c.state.as_ref().and_then(|s| s.last_confirmed.as_deref()) {
                     notes.push_str(&format!("  last read back from outside: {t}\n"));
                 }
@@ -387,7 +405,7 @@ async fn sync_command(app: &App, a: SyncArgs) -> Result<Reply> {
         after_push: false,
         dry_run: app.global.dry_run,
     };
-    let report = sync::run(&app.ctx, &app.registry, &repo, &request).await?;
+    let report = synchronise(app, &repo, &request).await?;
     let mut warnings = sync_warnings(&report);
     if report.targets.is_empty() {
         warnings.push(if request.retry_failed {
@@ -402,38 +420,8 @@ async fn sync_command(app: &App, a: SyncArgs) -> Result<Reply> {
     Ok(reply)
 }
 
-/// A remote name, backup target or URL.
 async fn any_url(app: &App, repo: Option<&Repo>, name: &str) -> Result<(RemoteUrl, Arc<dyn Provider>)> {
-    let mut chosen = None;
-    let raw = match repo {
-        Some(r) => {
-            let config = r.config()?;
-            if let Some(b) = config.backups.iter().find(|b| b.name == name) {
-                chosen = Some(b.provider.clone());
-                b.url.clone()
-            } else if !name.contains(['/', ':']) {
-                r.remote_url(name).await?
-            } else {
-                name.to_owned()
-            }
-        }
-        None => name.to_owned(),
-    };
-    let schemes = &app.ctx.config.security.allowed_schemes;
-    let mut url = RemoteUrl::parse(&raw, schemes)?;
-    if !gm_core::stage::is_stored(&url) {
-        let git = match repo {
-            Some(r) => r.git.clone(),
-            None => Git::new(&app.ctx, &app.cwd)?,
-        };
-        url = RemoteUrl::parse(&git.resolve_url(&raw).await?, schemes)?;
-    }
-    let provider = match chosen {
-        Some(id) => app.registry.get(&id)?,
-        None => app.registry.for_url(&url)?,
-    };
-    require_enabled(&app.ctx, provider.descriptor())?;
-    Ok((url, provider))
+    targets::locate(&app.ctx, &app.registry, repo, &app.cwd, name).await
 }
 
 fn restored(r: &restore::Restored) -> Reply {
@@ -915,38 +903,29 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
             let mut reply = Reply::new(json!({ "provider": d.id, "repository": info }), text);
             if remote.is_some() || backup.is_some() {
                 let attach = async {
-                    let url = info.clone_url.clone().ok_or_else(|| {
-                        GmError::new(ErrorCode::ExternalToolFailed, "the service did not report a clone URL")
-                            .hint("add the remote by hand")
-                    })?;
                     match (&local, remote, backup) {
-                        (Some(l), Some(n), _) => l.git.ok(["remote", "add", "--", &n, &url]).await.map(drop),
-                        (Some(l), _, Some(n)) => {
-                            let new = NewTarget {
-                                name: n,
-                                url,
-                                provider: Some(d.id.into()),
-                                visibility: info.visibility,
-                                allow_public: false,
-                                after_push: None,
-                                lfs: None,
-                            };
-                            add_target(app, l, new)
+                        (Some(l), Some(n), _) => {
+                            let url = targets::clone_url(&info)?;
+                            l.git.ok(["remote", "add", "--", &n, &url]).await.map(|_| vec![])
                         }
-                        .await
-                        .map(drop),
-                        _ => Ok(()),
+                        (Some(l), _, Some(n)) => targets::add_created(&app.ctx, &app.registry, l, &n, d.id, &info)
+                            .await
+                            .map(|(_, warnings)| warnings),
+                        _ => Ok(vec![]),
                     }
                 };
-                if let Err(e) = attach.await {
-                    reply.error = Some(
-                        GmError::new(
-                            ErrorCode::PartialFailure,
-                            "the repository was created, but it could not be added here",
+                match attach.await {
+                    Ok(warnings) => reply = reply.warn(warnings),
+                    Err(e) => {
+                        reply.error = Some(
+                            GmError::new(
+                                ErrorCode::PartialFailure,
+                                "the repository was created, but it could not be added here",
+                            )
+                            .cause(&e)
+                            .hint(e.hint.unwrap_or_default()),
                         )
-                        .cause(&e)
-                        .hint(e.hint.unwrap_or_default()),
-                    );
+                    }
                 }
             }
             Ok(reply)
@@ -1000,79 +979,6 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
     }
 }
 
-struct NewTarget {
-    name: String,
-    url: String,
-    provider: Option<String>,
-    visibility: Visibility,
-    allow_public: bool,
-    after_push: Option<bool>,
-    lfs: Option<bool>,
-}
-
-async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTarget, Vec<String>)> {
-    let NewTarget {
-        name,
-        url: raw,
-        provider,
-        visibility,
-        allow_public,
-        after_push,
-        lfs,
-    } = new;
-    validate_name("backup", &name)?;
-    let url = RemoteUrl::parse(&raw, &app.ctx.config.security.allowed_schemes)?;
-    let p = match provider {
-        Some(id) => app.registry.get(&id)?,
-        None => app.registry.for_url(&url)?,
-    };
-    let d = p.descriptor();
-    require_enabled(&app.ctx, d)?;
-    d.require(Capability::Push)?;
-    let config = repo.config()?;
-    let mut warnings = vec![];
-    if repo.remote_url(&config.primary).await.is_ok_and(|p| p == raw) {
-        return err(
-            ErrorCode::Rejected,
-            "this is the primary repository itself, not a backup",
-        );
-    }
-    if let Some(b) = config.backups.iter().find(|b| b.url == raw) {
-        return err(
-            ErrorCode::Rejected,
-            format!("the backup target {} already uses this URL", b.name),
-        );
-    }
-    let actual = policy::visibility(&app.ctx, p.as_ref(), &url, visibility, &mut warnings).await;
-    let primary = policy::primary_visibility(&app.ctx, &app.registry, repo, &config, &mut warnings).await?;
-    policy::refuse_private(d, actual.visibility, &name)?;
-    policy::check_exposure(primary, actual, allow_public, &name)?;
-    let target = BackupTarget {
-        name,
-        url: raw,
-        provider: d.id.into(),
-        visibility,
-        enabled: true,
-        allow_public,
-        after_push,
-        lfs,
-    };
-    if !app.global.dry_run {
-        let _lock = repo.lock(&app.ctx.paths).await?;
-        config::update::<RepoConfig, _>(&repo.config_path(), |c| {
-            if c.backups.iter().any(|b| b.name == target.name) {
-                return Err(GmError::new(
-                    ErrorCode::Rejected,
-                    format!("the backup target {} already exists", target.name),
-                ));
-            }
-            c.backups.push(target.clone());
-            Ok(())
-        })?;
-    }
-    Ok((target, warnings))
-}
-
 async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
     let ctx = &app.ctx;
     match c {
@@ -1095,7 +1001,7 @@ async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
                 after_push,
                 lfs,
             };
-            let (t, warnings) = add_target(app, &repo, new).await?;
+            let (t, warnings) = targets::add(ctx, &app.registry, &repo, new, app.global.dry_run).await?;
             if app.global.dry_run {
                 return Ok(Reply::planned(format!("add the backup target {}", t.name)).warn(warnings));
             }
@@ -1113,8 +1019,7 @@ async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
             lfs,
         } => {
             let repo = repo(app).await?;
-            edit_target(app, &repo, &name, |c, i| {
-                let b = &mut c.backups[i];
+            targets::edit(ctx, &repo, &name, app.global.dry_run, |b| {
                 b.visibility = visibility.map_or(b.visibility, Into::into);
                 b.allow_public = allow_public.unwrap_or(b.allow_public);
                 b.after_push = after_push.or(b.after_push);
@@ -1159,13 +1064,7 @@ async fn backup_command(app: &App, c: BackupCommand) -> Result<Reply> {
         }
         BackupCommand::Remove { name } => {
             let repo = repo(app).await?;
-            edit_target(app, &repo, &name, |c, i| {
-                c.backups.remove(i);
-            })
-            .await?;
-            if !app.global.dry_run {
-                sync::forget_state(ctx, &repo, &name);
-            }
+            targets::remove(ctx, &repo, &name, app.global.dry_run).await?;
             Ok(Reply::new(
                 json!({ "target": name, "dry_run": app.global.dry_run, "remote_data_deleted": false }),
                 format!("{name} is no longer a backup target. Its data was not deleted."),
@@ -1289,26 +1188,9 @@ async fn primary_command(app: &App, c: PrimaryCommand) -> Result<Reply> {
     Ok(reply)
 }
 
-async fn edit_target(app: &App, repo: &Repo, name: &str, change: impl FnOnce(&mut RepoConfig, usize)) -> Result<()> {
-    let missing = || GmError::new(ErrorCode::NotFound, format!("no such backup target: {name}"));
-    if app.global.dry_run {
-        return if repo.config()?.backups.iter().any(|b| b.name == name) {
-            Ok(())
-        } else {
-            Err(missing())
-        };
-    }
-    let _lock = repo.lock(&app.ctx.paths).await?;
-    config::update::<RepoConfig, _>(&repo.config_path(), |c| {
-        let i = c.backups.iter().position(|b| b.name == name).ok_or_else(missing)?;
-        change(c, i);
-        Ok(())
-    })
-}
-
 async fn toggle(app: &App, name: String, on: bool) -> Result<Reply> {
     let repo = repo(app).await?;
-    edit_target(app, &repo, &name, |c, i| c.backups[i].enabled = on).await?;
+    targets::edit(&app.ctx, &repo, &name, app.global.dry_run, |b| b.enabled = on).await?;
     Ok(Reply::new(
         json!({ "target": name, "enabled": on, "dry_run": app.global.dry_run }),
         format!("{name} is now {}.", if on { "enabled" } else { "disabled" }),
@@ -1329,61 +1211,14 @@ async fn scan_command(app: &App, a: ScanArgs) -> Result<Reply> {
             Ok(Reply::new(json!({ "allowed": list }), table(&rows)))
         }
         Some(ScanCommand::Allow { fingerprint, reason }) => {
-            if reason.trim().len() < 5 || scan::contains_secret(&reason) {
-                return err(
-                    ErrorCode::Usage,
-                    "give a short reason that explains the false positive and does not contain the value",
-                );
-            }
-            // Only something that a scan really reported can be accepted.
-            let mut all = tips(&repo, &[]).await?;
-            // `gm sync` also scans refs that exist only on the primary.
-            all.extend(repo.git.local_refs("refs/gm/primary/").await?.into_values());
-            let mut names: Vec<String> = vec![];
-            for prefix in ["refs/heads/", "refs/tags/"] {
-                names.extend(repo.git.local_refs(prefix).await?.into_keys());
-            }
-            for n in repo.git.local_refs("refs/gm/primary/").await?.into_keys() {
-                names.push(n.replacen("refs/gm/primary/", "refs/", 1));
-            }
-            let request = scan::ScanRequest {
-                include: &all,
-                ref_names: &names,
-                lfs: scan::LfsMode::Files { fetch_from: None },
-                ..Default::default()
-            };
-            let report = scan::scan(ctx, &repo, &request).await?;
-            let finding = report
-                .findings
-                .iter()
-                .chain(&report.allowed)
-                .find(|f| f.fingerprint == fingerprint)
-                .map(|f| (f.rules.clone(), f.path.clone(), format!("{}:{}", f.path, f.line)));
-            let closed = report
-                .uninspectable
-                .iter()
-                .chain(&report.uninspectable_allowed)
-                .find(|u| u.fingerprint == fingerprint)
-                .map(|u| {
-                    let rule = format!("uninspectable:{}", word(&u.reason));
-                    (vec![rule], u.path.clone(), u.path.clone())
-                });
-            let Some((rules, path, place)) = finding.or(closed) else {
-                return Err(GmError::new(ErrorCode::NotFound, "no finding has this fingerprint")
-                    .hint("run `gm scan` and copy the fingerprint"));
-            };
+            let (entry, place) = scan::allow(ctx, &repo, &fingerprint, &reason, app.global.dry_run).await?;
             if app.global.dry_run {
-                return Ok(Reply::planned(format!("accept {} in {place}", rules.join(","))));
+                return Ok(Reply::planned(format!("accept {} in {place}", entry.rules.join(","))));
             }
-            let entry = scan::Allowed {
-                fingerprint: fingerprint.clone(),
-                reason,
-                added_at: journal::now(),
-                rules: rules.clone(),
-                path,
-            };
-            scan::set_allowed(&repo, &fingerprint, Some(entry.clone()))?;
-            Ok(Reply::new(&entry, format!("Accepted {} in {place}.", rules.join(","))))
+            Ok(Reply::new(
+                &entry,
+                format!("Accepted {} in {place}.", entry.rules.join(",")),
+            ))
         }
         Some(ScanCommand::Disallow { fingerprint }) => {
             if app.global.dry_run {
@@ -1401,7 +1236,7 @@ async fn scan_command(app: &App, a: ScanArgs) -> Result<Reply> {
         }
         None => {
             let request = scan::ScanRequest {
-                include: &tips(&repo, &a.revisions).await?,
+                include: &scan::tips(&repo, &a.revisions).await?,
                 lfs: scan::LfsMode::Local,
                 ..Default::default()
             };
@@ -1432,24 +1267,6 @@ async fn scan_command(app: &App, a: ScanArgs) -> Result<Reply> {
             Ok(reply)
         }
     }
-}
-
-async fn tips(repo: &Repo, revisions: &[String]) -> Result<Vec<String>> {
-    if revisions.is_empty() {
-        let mut all = repo.git.local_refs("refs/heads/").await?;
-        all.extend(repo.git.local_refs("refs/tags/").await?);
-        return Ok(all.into_values().collect());
-    }
-    let mut out = vec![];
-    for r in revisions {
-        out.push(
-            repo.git
-                .rev_parse(r)
-                .await?
-                .ok_or_else(|| GmError::new(ErrorCode::NotFound, format!("no such commit: {r}")))?,
-        );
-    }
-    Ok(out)
 }
 
 async fn archive_command(app: &App, c: ArchiveCommand) -> Result<Reply> {
@@ -1570,18 +1387,10 @@ fn git_credential(app: &App, id: &str, action: &str) -> Result<Reply> {
     }
     let mut input = String::new();
     std::io::stdin().take(64 << 10).read_to_string(&mut input)?;
-    let field = |k: &str| input.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
-    let p = app.registry.get(id)?;
-    let d = p.descriptor();
-    let Some(t) = d.token else { return Ok(Reply::default()) };
-    if field("protocol") != Some("https") || field("host") != Some(t.git_host) {
-        return Ok(Reply::default());
-    }
-    if let Some((token, _)) = app.ctx.token(d)? {
-        let user = t.git_user.map_or_else(|| app.ctx.account(d.id), str::to_owned);
+    if let Some(answer) = session::credential(&app.ctx, &app.registry, id, action, &input)? {
         // Written directly: the normal output path would redact the token.
         let mut out = std::io::stdout().lock();
-        write!(out, "username={user}\npassword={}\n\n", token.expose())?;
+        write!(out, "{}\n\n", answer.expose())?;
         out.flush()?;
     }
     Ok(Reply::default())

@@ -41,6 +41,7 @@ esac; done
 
 /// A helper that sends only refs which exist under their name, as the one of Keybase does.
 const BY_NAME: &str = r#"
+case "$1" in -disk-cache-mode=*) shift;; esac
 d=$(at "$2")
 [ -d "$d" ] || { echo "fatal: repository '$2' not found" >&2; exit 128; }
 while read -r cmd rest; do case "$cmd" in

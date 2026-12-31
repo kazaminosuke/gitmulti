@@ -4,6 +4,7 @@ use crate::error::{ErrorCode, GmError, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Creates a directory tree whose last component only the user can enter.
 pub fn private_dir(path: &Path) -> Result<()> {
@@ -151,6 +152,20 @@ pub struct Lock {
 }
 
 impl Lock {
+    /// For a change of settings, which takes a moment: waits for the other process instead of
+    /// giving up at once.
+    pub fn wait(path: &Path, what: &str) -> Result<Self> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Self::acquire(path, what) {
+                Err(e) if e.code == ErrorCode::Locked && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                done => return done,
+            }
+        }
+    }
+
     pub fn acquire(path: &Path, what: &str) -> Result<Self> {
         if let Some(dir) = path.parent() {
             private_dir(dir)?;

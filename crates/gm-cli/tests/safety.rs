@@ -190,6 +190,32 @@ fn a_repository_cannot_supply_programs_or_settings() {
     assert!(!s.work().join("pwned").exists());
 }
 
+/// The window, an agent and a person may change settings at the same moment.
+#[test]
+fn settings_changed_at_the_same_time_are_all_kept() {
+    let s = Sandbox::new();
+    let ids = [
+        "gitmoap", "iris", "keybase", "nostr", "radicle", "tangled", "twigpine", "freenet",
+    ];
+    let running: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            s.command(env!("CARGO_BIN_EXE_gm"), &s.work())
+                .args(["provider", "enable", id, "--json"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut r in running {
+        assert!(r.wait().unwrap().success());
+    }
+    let config = fs::read_to_string(s.path("home/.config/gm/config.toml")).unwrap();
+    for id in ids {
+        assert!(config.contains(&format!("[providers.{id}]")), "{id}: {config}");
+    }
+}
+
 #[test]
 fn settings_are_checked_private_and_portable() {
     let s = Sandbox::new();

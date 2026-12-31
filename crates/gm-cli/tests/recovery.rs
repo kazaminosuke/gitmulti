@@ -506,3 +506,52 @@ fn two_clones_can_use_the_same_storage_at_once() {
         assert!(!m["bundles"].as_array().unwrap().is_empty());
     }
 }
+
+#[test]
+fn an_interrupted_synchronisation_is_written_down_and_goes_on_later() {
+    use std::time::Duration;
+    let (s, _) = Sandbox::with_origin();
+    let (fast, slow) = (s.bare("fast.git"), s.bare("slow.git"));
+    let (started, late) = (s.path("started"), s.path("late"));
+    s.hook(
+        &slow,
+        "pre-receive",
+        &format!(
+            "#!/bin/sh\n[ ! -e '{0}' ] || exit 0\necho x > '{0}'\nsleep 3\necho x > '{1}'\n",
+            started.display(),
+            late.display()
+        ),
+    );
+    s.gm(&["backup", "add", "fast", &fast]).ok();
+    s.gm(&["backup", "add", "slow", &slow]).ok();
+    let child = s
+        .command(env!("CARGO_BIN_EXE_gm"), &s.work())
+        .args(["--json", "sync"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    while !started.exists() || s.refs(&fast).is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let kill = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    assert!(kill.unwrap().success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(11));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let [a, b] = [0, 1].map(|i| &v["data"]["targets"][i]);
+    assert_eq!(
+        (&a["status"], &b["status"]),
+        (&"synced".into(), &"failed".into()),
+        "{v}"
+    );
+    assert_eq!(b["error"]["code"], "cancelled");
+    // The transfer ended with gm.
+    std::thread::sleep(Duration::from_millis(3200));
+    assert!(!late.exists() && s.refs(&slow).is_empty());
+    let v = s.gm(&["sync", "--retry-failed"]).ok();
+    assert_eq!(v["data"]["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(s.refs(&slow), s.refs(&fast));
+}

@@ -400,7 +400,7 @@ pub fn to_text<T: Versioned>(config: &T) -> Result<String> {
 
 /// Reads, changes and writes a file while holding its lock.
 pub fn update<T: Versioned, R>(path: &Path, change: impl FnOnce(&mut T) -> Result<R>) -> Result<R> {
-    let _lock = Lock::acquire(&path.with_extension("lock"), "the configuration")?;
+    let _lock = Lock::wait(&path.with_extension("lock"), "the configuration")?;
     let mut config: T = load(path)?;
     let result = change(&mut config)?;
     save(path, &config)?;
@@ -409,7 +409,7 @@ pub fn update<T: Versioned, R>(path: &Path, change: impl FnOnce(&mut T) -> Resul
 
 /// Replaces a file, even when the old one cannot be read any more.
 pub fn replace<T: Versioned>(path: &Path, config: &T) -> Result<()> {
-    let _lock = Lock::acquire(&path.with_extension("lock"), "the configuration")?;
+    let _lock = Lock::wait(&path.with_extension("lock"), "the configuration")?;
     save(path, config)
 }
 

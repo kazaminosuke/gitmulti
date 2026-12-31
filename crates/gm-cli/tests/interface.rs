@@ -491,6 +491,23 @@ fn gitmoap_looks_up_the_group_and_follows_pages() {
 }
 
 #[test]
+fn gitmoap_does_not_open_a_private_group_for_a_public_repository() {
+    let (s, mock) = hosted("gitmoap", |l, _| match l {
+        "GET /user" => (200, "", r#"{"username":"alice"}"#.into()),
+        "GET /groups/by-path/team" => (
+            200,
+            "",
+            r#"{"group_id":"g1","full_path":"team","visibility":"private"}"#.into(),
+        ),
+        _ => (400, "", "{}".into()),
+    });
+    s.gm(&["repo", "create", "team/demo", "--provider", "gitmoap", "--public"])
+        .fails(12, "visibility_policy");
+    let all = mock.requests.lock().unwrap();
+    assert!(all.iter().all(|r| r.starts_with("GET ")), "{all:?}");
+}
+
+#[test]
 fn rebasely_asks_for_the_publication_of_a_new_repository() {
     let (s, mock) = hosted("rebasely", |l, _| match l {
         "GET /user" => (200, "", r#"{"username":"alice"}"#.into()),

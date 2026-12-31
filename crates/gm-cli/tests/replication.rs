@@ -191,22 +191,33 @@ fn network(id: &str, scheme: &str, repo: &str) -> World {
 
 #[test]
 fn what_a_local_program_answers_is_never_called_confirmed() {
-    for (id, scheme, url, repo) in [
-        ("freenet", "freenet", "freenet::P/demo", "P/demo"),
-        (
-            "keybase",
-            "keybase",
-            "keybase://private/alice/demo",
-            "private/alice/demo",
-        ),
-    ] {
-        let w = network(id, scheme, repo);
-        let [pushed, checked] = both(&w, url, [0, 0]);
-        assert_eq!(pushed["state"], "unknown", "{id}: {pushed}");
-        assert_eq!(checked["state"], "unknown", "{id}: {checked}");
-        let detail = checked["detail"].as_str().unwrap();
-        assert!(detail.contains("could not read it back"), "{id}: {detail}");
-    }
+    let w = network("freenet", "freenet", "P/demo");
+    let [pushed, checked] = both(&w, "freenet::P/demo", [0, 0]);
+    assert_eq!(pushed["state"], "unknown", "{pushed}");
+    assert_eq!(checked["state"], "unknown", "{checked}");
+    let detail = checked["detail"].as_str().unwrap();
+    assert!(detail.contains("could not read it back"), "{detail}");
+    // Whether it is there and whether it stays are two answers.
+    assert_eq!(
+        (&pushed["may_vanish"], &checked["may_vanish"]),
+        (&true.into(), &true.into())
+    );
+    let doctor = w.s.gm(&["doctor"]).ok().to_string();
+    assert!(doctor.contains("must not be the only backup"), "{doctor}");
+}
+
+#[test]
+fn keybase_is_read_back_without_the_cache_of_the_local_program() {
+    let w = network("keybase", "keybase", "private/alice/demo");
+    let plain = std::fs::read_to_string(w.s.path("bin/git-remote-keybase")).unwrap();
+    let noting = "\nif [ \"$1\" = -disk-cache-mode=off ]; then shift; echo off >> \"$HOME/cache\"; else echo on >> \"$HOME/cache\"; fi\n";
+    w.s.tool("git-remote-keybase", &plain.replacen('\n', noting, 1));
+    let [pushed, checked] = both(&w, "keybase://private/alice/demo", [0, 0]);
+    assert_eq!(pushed["state"], "sent", "{pushed}");
+    assert_eq!(checked["state"], "confirmed", "{checked}");
+    assert_eq!(checked["may_vanish"], false);
+    let used = std::fs::read_to_string(w.s.path("home/cache")).unwrap();
+    assert!(used.contains("on\noff\n") && used.ends_with("off\n"), "{used}");
 }
 
 #[test]

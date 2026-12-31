@@ -36,6 +36,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: true,
+    evicts: false,
     hosts: &[],
     schemes: &["nostr", "grasp"],
     homepage: "https://ngit.dev",
@@ -106,7 +107,7 @@ fn event_id(author: &str, at: &Value, kind: &Value, tags: &Value, content: &Valu
 fn genuine(e: &Value, author: &str) -> bool {
     let id = event_id(author, &e["created_at"], &e["kind"], &e["tags"], &e["content"]);
     let check = || {
-        let key = VerifyingKey::from_bytes(&hex::decode(author).ok()?).ok()?;
+        let key = VerifyingKey::from_bytes(hex::decode(author).ok()?.as_slice().try_into().ok()?).ok()?;
         let sig = Signature::try_from(hex::decode(e["sig"].as_str()?).ok()?.as_slice()).ok()?;
         key.verify_prehash(&id, &sig).ok()
     };
@@ -461,7 +462,7 @@ impl Nostr {
             let Ok(secret) = self.nsec(ctx).await else { break };
             key = bech32::decode(secret.expose())
                 .ok()
-                .and_then(|(_, b)| SigningKey::from_bytes(&b).ok());
+                .and_then(|(_, b)| SigningKey::from_bytes(b.as_slice().try_into().ok()?).ok());
             todo = std::mem::take(&mut closed);
         }
         if !answered {
@@ -737,6 +738,31 @@ impl Provider for Nostr {
         let detail = format!("{have} of {} Git server(s) show all branches and tags", servers.len());
         let state = if have > 0 { CopyState::Sent } else { CopyState::Waiting };
         Ok(Replication::new(state, detail).copies(have))
+    }
+
+    /// Older logins of ngit left the private key in the settings of Git. Only names are read.
+    async fn diagnose(&self, ctx: &Ctx, _online: bool) -> Result<Vec<Step>> {
+        let git = gm_core::git::Git::new(ctx, std::env::current_dir()?)?;
+        let out = git
+            .output([
+                "config",
+                "--show-scope",
+                "--name-only",
+                "--get-regexp",
+                r"^nostr\..*(nsec|nbunksec)$",
+            ])
+            .await?;
+        Ok(match out.text().lines().next() {
+            Some(found) => vec![Step::note(
+                "key",
+                format!(
+                    "the Git settings hold a private key in plain text ({})",
+                    found.replace('\t', ": ")
+                ),
+                "docs/AUTH.md explains how to move it into the credential store without showing it",
+            )],
+            None => vec![],
+        })
     }
 
     async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, work: &Path) -> Result<ReadBack> {

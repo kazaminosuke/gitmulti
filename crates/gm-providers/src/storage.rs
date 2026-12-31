@@ -50,6 +50,7 @@ static RCLONE: Descriptor = Descriptor {
     default_enabled: true,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &[],
     schemes: &[SCHEME],
     homepage: "https://rclone.org/crypt/",
@@ -76,6 +77,7 @@ static FILEBASE: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &[],
     // Chosen by name when a target is added, because the URL looks like any rclone remote.
     schemes: &[],

@@ -210,6 +210,8 @@ pub struct Descriptor {
     pub public_only: bool,
     /// Whether strangers keep copies of everything that was sent, so that nobody can withdraw it.
     pub permanent: bool,
+    /// The network drops data that nobody asks for. A copy that came back today may be gone later.
+    pub evicts: bool,
     pub hosts: &'static [&'static str],
     pub schemes: &'static [&'static str],
     pub homepage: &'static str,
@@ -330,6 +332,12 @@ pub trait Provider: Send + Sync {
         }
     }
 
+    /// Directories of a repository whose workflows the service runs after a push, although they
+    /// may be made for another service. It reads the first one that exists.
+    fn shared_jobs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn matches(&self, url: &RemoteUrl) -> bool {
         let d = self.descriptor();
         d.schemes.contains(&url.scheme.as_str())
@@ -351,6 +359,18 @@ pub trait Provider: Send + Sync {
     /// `token` is present when the user supplied one on standard input.
     async fn login(&self, _ctx: &Ctx, _token: Option<Secret>) -> Result<LoginOutcome> {
         Err(self.descriptor().unsupported(Capability::Login))
+    }
+    /// Whether [`Self::unlock`] exists.
+    fn unlocks(&self) -> bool {
+        false
+    }
+    /// Opens a key that a passphrase protects, for as long as the agent of the system keeps it.
+    async fn unlock(&self, _ctx: &Ctx, _phrase: &Secret) -> Result<AuthStatus> {
+        let name = self.descriptor().name;
+        Err(GmError::new(
+            ErrorCode::Unsupported,
+            format!("{name} has no key that gm can unlock"),
+        ))
     }
     /// Ends the session of the official tool. Never deletes a key that is the identity itself.
     /// Returns what happened. Tokens that gm holds are removed by the caller.

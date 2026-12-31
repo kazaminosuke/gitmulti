@@ -155,7 +155,9 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: the Free plan includes 5 GiB in total and 60 pushes per minute, according to the documentation
 - Repository names must include the group: GROUP/NAME.
 - No SSH access.
-- Its terms forbid the use as a backup target for something unrelated to a project there. Whether a copy of a project counts is not clear, so ask the service first; no repository was created there for a test.
+- A public repository needs a public group; gm does not change the group.
+- It refuses push options. It runs only pipelines in `.gitmoap/pipelines`, so a copy starts none of the original's jobs.
+- gm pushes to it like to any other target. Its own mirror fetches from the original, overwrites refs and deletes branches there, which gm's protection cannot prevent.
 - `logout`: removes the token from this computer; revoke it on the website too
 - `repo_info`, `visibility`, `clone`, `fetch`: checked with public repositories
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
@@ -292,7 +294,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: nodes drop data that nobody requests, so a repository can disappear
 - Needs a local Freenet node.
 - Nobody can tell whether other nodes have the data: the local node answers for the network.
-- Not a safe only backup: unused data is evicted from the network.
+- Not a safe only backup: unused data is evicted from the network. A restore that works today says nothing about later; `freenet-git rescue` offers the data again from a computer that has it.
 - The Git helper reads the passphrase of the key from FREENET_GIT_PASSPHRASE.
 - `login` impossible: there is no session: a key is the account; use `gmulti account create freenet` or `gmulti account import freenet`
 - `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
@@ -306,7 +308,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `keybase` 6.0.0 or later: the official packages from https://keybase.io/download
 - Needs `git-remote-keybase`: installed together with keybase
 - Limits: the announcement from 2017 names 100 GB in total; the current value was not confirmed
-- gm cannot tell whether the servers have the data: the local Keybase program answers for them.
+- `git-remote-keybase` ends a push only after the servers took everything, and keeps no copy. `gmulti sync --verify` also switches off the cache of the local Keybase program and reads everything from the servers.
 - Losing every device and paper key makes the repositories unreadable.
 - Keybase has only private and team repositories; its tools cannot create public ones.
 - `login`: starts `keybase login`; there you can also use a paper key to recover the account on a new computer

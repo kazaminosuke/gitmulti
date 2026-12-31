@@ -287,14 +287,25 @@ fn iris() {
     // A second repository with the name would replace the first one.
     let create = ["repo", "create", NAME, "--provider", "iris", "--public"];
     w.s.gm(&create).fails(1, "rejected");
-    // What an interrupted run leaves there is finished.
-    let left = w.srv.join("npub1abc/started");
-    w.s.git(&["init", "-q", "--bare", &left.to_string_lossy()]);
-    w.s.git(&["push", "-q", &left.to_string_lossy(), "HEAD:refs/heads/gmulti-create"]);
-    let create = ["repo", "create", "started", "--provider", "iris", "--public"];
+    // The servers keep everything, so the creation must not send a commit of an invented author.
+    let create = ["repo", "create", "clean", "--provider", "iris", "--public"];
     w.s.gm(&create).ok();
-    assert_eq!(w.s.git(&["ls-remote", &left.to_string_lossy()]), "");
-    w.s.gm(&create).fails(1, "rejected");
+    let all = ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"];
+    assert_eq!(w.s.git_at(&w.srv.join("npub1abc/clean"), &all), "tree");
+    // What an interrupted run leaves there is finished, also that of an older version.
+    let tree = w.s.git(&["rev-parse", "HEAD^{tree}"]);
+    for (name, spec) in [
+        ("started", format!("{tree}:refs/tags/gmulti-create")),
+        ("older", "HEAD:refs/heads/gmulti-create".into()),
+    ] {
+        let left = w.srv.join("npub1abc").join(name);
+        w.s.git(&["init", "-q", "--bare", &left.to_string_lossy()]);
+        w.s.git(&["push", "-q", &left.to_string_lossy(), &spec]);
+        let create = ["repo", "create", name, "--provider", "iris", "--public"];
+        w.s.gm(&create).ok();
+        assert_eq!(w.s.git(&["ls-remote", &left.to_string_lossy()]), "");
+        w.s.gm(&create).fails(1, "rejected");
+    }
 }
 
 #[test]
@@ -375,7 +386,7 @@ fn nostr_world(private: bool) -> Nostr {
     use tokio_tungstenite::tungstenite::{Message, accept};
     let mut w = World::new("nostr");
     w.helper("nostr");
-    let key = SigningKey::from_bytes(&[7; 32]).unwrap();
+    let key = SigningKey::from_bytes(&[7; 32].into()).unwrap();
     let author = key.verifying_key().to_bytes();
     let text = |hrp: &str, b: &[u8]| bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp).unwrap(), b).unwrap();
     let (npub, nsec) = (text("npub", &author), text("nsec", &[7; 32]));
@@ -402,7 +413,7 @@ fn nostr_world(private: bool) -> Nostr {
         let id = Sha256::digest(json!([0, e["pubkey"], e["created_at"], 22242, e["tags"], ""]).to_string());
         let bytes = |v: &Value| hex::decode(v.as_str().unwrap()).unwrap();
         let sig = Signature::try_from(bytes(&e["sig"]).as_slice()).unwrap();
-        let key = VerifyingKey::from_bytes(&bytes(&e["pubkey"])).unwrap();
+        let key = VerifyingKey::from_bytes(bytes(&e["pubkey"]).as_slice().try_into().unwrap()).unwrap();
         e["tags"] == json!([["relay", relay], ["challenge", "c1"]]) && key.verify_prehash(&id, &sig).is_ok()
     };
     let made = w.srv.join(&npub).join(NAME);

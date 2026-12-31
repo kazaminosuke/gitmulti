@@ -3,8 +3,11 @@ use async_trait::async_trait;
 
 pub struct Iris;
 
-/// Exists only while gm creates a repository.
-const MARK: &str = "refs/heads/gmulti-create";
+/// Exists only while gm creates a repository. It names an empty directory and no commit, because
+/// the servers keep whatever they got, and a commit would show an author that nobody chose.
+const MARK: &str = "refs/tags/gmulti-create";
+/// What earlier versions of gm used.
+const OLD_MARK: &str = "refs/heads/gmulti-create";
 
 /// The end of an address whose content only the owner's key opens.
 const PRIVATE: &str = "#private";
@@ -20,6 +23,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: true,
+    evicts: false,
     hosts: &[],
     schemes: &["htree"],
     homepage: "https://git.iris.to",
@@ -209,26 +213,22 @@ impl Provider for Iris {
             .await?
             .iter()
             .any(|x| x.clone_url.as_deref() == Some(&address));
-        // Git cannot read an address before something was published there. A branch that goes
-        // away again leaves an empty repository.
-        let (_work, mut git) = gm_core::git::Git::scratch(ctx).await?;
-        for who in ["AUTHOR", "COMMITTER"] {
-            git = git
-                .with_env(&format!("GIT_{who}_NAME"), "gmulti")
-                .with_env(&format!("GIT_{who}_EMAIL"), "gmulti@example.invalid");
-        }
+        // Git cannot read an address before something was published there. A tag that goes away
+        // again leaves an empty repository.
+        let (_work, git) = gm_core::git::Git::scratch(ctx).await?;
         let there = git.ls_remote(&url).await.ok();
-        // An interrupted run leaves only its own branch, and this run finishes the work.
-        let started = there.as_ref().is_some_and(|r| r.len() == 1 && r.contains_key(MARK));
-        if !started && (listed || there.is_some()) {
+        // An interrupted run leaves only its own mark, and this run finishes the work.
+        let left = [MARK, OLD_MARK]
+            .into_iter()
+            .find(|m| there.as_ref().is_some_and(|r| r.len() == 1 && r.contains_key(*m)));
+        if left.is_none() && (listed || there.is_some()) {
             return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
         }
         let tree = git.ok(["hash-object", "-t", "tree", "-w", "--stdin"]).await?;
-        let commit = git.ok(["commit-tree", "-m", "Create the repository", &tree]).await?;
-        let mut specs = vec![format!("{commit}:{MARK}"), format!(":{MARK}")];
-        if started {
-            specs.remove(0);
-        }
+        let specs = match left {
+            Some(m) => vec![format!(":{m}")],
+            None => vec![format!("{tree}:{MARK}"), format!(":{MARK}")],
+        };
         for spec in specs {
             let out = git
                 .push()

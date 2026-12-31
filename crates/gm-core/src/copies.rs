@@ -50,6 +50,9 @@ pub struct Replication {
     /// How many others have the present state. `None`: nobody counts them.
     pub copies: Option<usize>,
     pub checked_at: String,
+    /// The network may drop the copy later, whatever the state says now.
+    #[serde(default)]
+    pub may_vanish: bool,
 }
 
 impl Replication {
@@ -59,10 +62,16 @@ impl Replication {
             detail: detail.into(),
             copies: None,
             checked_at: jiff::Timestamp::now().to_string(),
+            may_vanish: false,
         }
     }
     pub fn copies(mut self, n: usize) -> Self {
         self.copies = Some(n);
+        self
+    }
+    /// Whether a copy is there and whether it stays are two questions.
+    fn of(mut self, provider: &dyn Provider) -> Self {
+        self.may_vanish = provider.descriptor().evicts;
         self
     }
     pub fn failed(e: &GmError) -> Self {
@@ -104,15 +113,26 @@ pub(crate) fn usual(kind: Kind, url: &RemoteUrl) -> Replication {
 
 /// The state after a push. A problem is part of the answer, because the push itself succeeded.
 pub async fn after_push(ctx: &Ctx, provider: &dyn Provider, url: &RemoteUrl) -> Replication {
-    match provider.replication(ctx, url, true).await {
+    ask(ctx, provider, url, true).await
+}
+
+/// What the provider says without a read of the whole repository. `announce` also offers the
+/// commits to others.
+pub async fn ask(ctx: &Ctx, provider: &dyn Provider, url: &RemoteUrl, announce: bool) -> Replication {
+    match provider.replication(ctx, url, announce).await {
         Ok(r) => r,
         Err(e) => Replication::failed(&e),
     }
+    .of(provider)
 }
 
 /// Gets the whole repository from outside of this computer into an empty directory, and compares
 /// it with the branches and tags in `expected`.
 pub async fn confirm(ctx: &Ctx, provider: &dyn Provider, url: &RemoteUrl, expected: &Refs) -> Replication {
+    compare(ctx, provider, url, expected).await.of(provider)
+}
+
+async fn compare(ctx: &Ctx, provider: &dyn Provider, url: &RemoteUrl, expected: &Refs) -> Replication {
     if expected.is_empty() {
         return Replication::new(CopyState::Unknown, "there is nothing to compare");
     }

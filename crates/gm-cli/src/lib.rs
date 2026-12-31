@@ -11,9 +11,9 @@ mod providers;
 use args::{Cli, Command};
 use clap::CommandFactory;
 use gm_core::paths::Paths;
-use gm_core::provider::{Registry, is_enabled};
-use gm_core::relay;
-use gm_core::secretstore::{OsStore, Secret};
+use gm_core::provider::Registry;
+use gm_core::secretstore::OsStore;
+use gm_core::session;
 use gm_core::{Ctx, ErrorCode, GmError, Result};
 use output::Reply;
 use std::io::IsTerminal;
@@ -184,33 +184,7 @@ async fn run(cli: Cli) -> Result<Reply> {
         Err(e) => return Err(e),
     };
     ctx.non_interactive = cli.global.non_interactive;
-    ctx.helper_exe = std::env::current_exe().ok();
-    let mut from_environment = vec![];
-    for p in &registry.0 {
-        let d = p.descriptor();
-        if is_enabled(&ctx, d) {
-            let more = p.environment(&ctx);
-            ctx.tool_env.extend(more);
-            let settings = p.git_config(&ctx);
-            ctx.git_config.extend(settings);
-        }
-        if let Some(t) = d.token
-            && is_enabled(&ctx, d)
-        {
-            let own = std::env::var(t.env).ok().filter(|v| !v.trim().is_empty());
-            // Asking the credential store here could open an unlock dialog for every Git command.
-            let has_token = own.is_some()
-                || relay::offers(d.id)
-                || ctx.config.providers.get(d.id).is_some_and(|c| c.account.is_some());
-            if has_token {
-                ctx.token_hosts.push((t.git_host.into(), d.id.into()));
-            }
-            if let Some(token) = own {
-                from_environment.push((d.id.to_owned(), Secret::new(token)));
-            }
-        }
-    }
-    ctx.token_relay = relay::Relay::serve(from_environment)?.map(Arc::new);
+    session::prepare(&mut ctx, &registry, std::env::current_exe().ok())?;
     let app = App {
         ctx,
         registry,

@@ -20,6 +20,7 @@ static D: Descriptor = Descriptor {
     default_enabled: true,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["github.com", "ssh.github.com"],
     schemes: &[],
     homepage: "https://github.com",
@@ -112,6 +113,10 @@ impl GitHub {
 impl Provider for GitHub {
     fn descriptor(&self) -> &'static Descriptor {
         &D
+    }
+
+    fn shared_jobs(&self) -> &'static [&'static str] {
+        &[".github/workflows"]
     }
 
     async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {

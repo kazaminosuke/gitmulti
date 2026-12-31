@@ -26,6 +26,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["forge.smol.ai"],
     schemes: &[],
     homepage: SITE,
@@ -139,6 +140,10 @@ async fn username(ctx: &Ctx) -> Result<String> {
 impl Provider for SmolForge {
     fn descriptor(&self) -> &'static Descriptor {
         &D
+    }
+
+    fn shared_jobs(&self) -> &'static [&'static str] {
+        &[".forge/workflows", ".github/workflows"]
     }
 
     fn git_config(&self, _ctx: &Ctx) -> Vec<(String, String)> {

@@ -477,7 +477,7 @@ impl Repo {
     /// Every change happens under this lock. It also gives the repository its permanent ID.
     pub async fn lock(&self, paths: &Paths) -> Result<crate::fsutil::Lock> {
         if Self::stored_id(&self.git).await?.is_none() {
-            let _naming = crate::fsutil::Lock::acquire(&self.common_dir.join("gm").join("id.lock"), "this repository")?;
+            let _naming = crate::fsutil::Lock::wait(&self.common_dir.join("gm").join("id.lock"), "this repository")?;
             if Self::stored_id(&self.git).await?.is_none() {
                 self.git
                     .ok(["config", "--local", "gm.repositoryid", self.id.as_str()])
@@ -554,7 +554,7 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
     env
 }
 
-pub const KEY_LOCKED: &str = "a passphrase protects the key, and nothing on this computer has unlocked it: start `ssh-agent` in your terminal, unlock the key there with the official program (for Radicle `rad auth`), and run the command again in the same terminal";
+pub const KEY_LOCKED: &str = "a passphrase protects the key, and nothing on this computer has unlocked it: start `ssh-agent` in your terminal, unlock the key there (for Radicle with `gm auth login radicle`), and run the command again in the same terminal";
 
 /// Whether a tool failed because it cannot use its own key. Radicle says so in three ways, one of
 /// which looks like a failed connection.

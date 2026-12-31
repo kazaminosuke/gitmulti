@@ -36,6 +36,18 @@ gmulti auth status                            # 有効なプロバイダーの�
 
 Gitへは、対象のホストに限って応答するcredential helper経由でトークンを渡します。
 
+GUIでは「アカウント」画面から同じ操作ができます。トークンとパスフレーズは伏せ字で入力し、処理が始まると画面から消えます。
+
+### Radicleの鍵のロック
+
+パスフレーズ付きの鍵は、SSHエージェントに読み込むまで署名に使えません。`gmulti provider setup radicle` の `key` の行が
+今の状態を示します。解除するには次のどちらかを使います。パスフレーズは `rad` に渡すだけで、保存しません。
+
+```sh
+gmulti auth login radicle                       # rad の画面に進む
+gmulti auth login radicle --passphrase-stdin    # パスフレーズを標準入力から読む
+```
+
 ### SmolForge
 
 `sf` のログインをそのまま使います。GitMultiはトークンを受け取らず、保存もしません。Gitの認証には `sf` 自身の

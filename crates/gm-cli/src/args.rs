@@ -363,8 +363,11 @@ pub enum AuthCommand {
     Login {
         provider: String,
         /// Read the token from standard input
-        #[arg(long)]
+        #[arg(long, conflicts_with = "passphrase_stdin")]
         token_stdin: bool,
+        /// Unlock the key of an identity with the passphrase from standard input (Radicle)
+        #[arg(long)]
+        passphrase_stdin: bool,
         /// Account name for the login. Some services use it as the user name
         #[arg(long)]
         account: Option<String>,

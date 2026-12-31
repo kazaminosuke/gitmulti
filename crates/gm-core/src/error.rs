@@ -40,6 +40,8 @@ pub enum ErrorCode {
     BackupFailed,
     KeyringUnavailable,
     ExternalToolFailed,
+    /// Somebody stopped the operation.
+    Cancelled,
 }
 
 impl ErrorCode {
@@ -76,6 +78,7 @@ impl ErrorCode {
         Self::BackupFailed,
         Self::KeyringUnavailable,
         Self::ExternalToolFailed,
+        Self::Cancelled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -112,6 +115,7 @@ impl ErrorCode {
             Self::BackupFailed => "backup_failed",
             Self::KeyringUnavailable => "keyring_unavailable",
             Self::ExternalToolFailed => "external_tool_failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -120,6 +124,7 @@ impl ErrorCode {
             Self::Internal
             | Self::GitFailed
             | Self::ExternalToolFailed
+            | Self::Cancelled
             | Self::Rejected
             | Self::BackupFailed
             | Self::RescueFailed => 1,
@@ -141,7 +146,10 @@ impl ErrorCode {
 
     /// Whether repeating the same call later can succeed without a change by the user.
     pub fn retryable(self) -> bool {
-        matches!(self, Self::Network | Self::Timeout | Self::RateLimited | Self::Locked)
+        matches!(
+            self,
+            Self::Network | Self::Timeout | Self::RateLimited | Self::Locked | Self::Cancelled
+        )
     }
 }
 

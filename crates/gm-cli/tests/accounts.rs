@@ -170,7 +170,7 @@ fn identities_move_to_another_computer() {
     let ngit = r#"f=$HOME/key
 case "$1 $2" in
   'account whoami') [ -e "$f" ] || { echo 'Error: not logged in' >&2; exit 1; }; echo '{"accounts":[{"npub":"npub1abc","active":true}]}';;
-  'account create') echo nsec1secretkeyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq > "$f";;
+  'account create') echo nsec1''secretkeyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq > "$f";;
   'account login') cat "$6" > "$f"; echo '{}';;
   'account export-keys') cat "$f";;
 esac"#;
@@ -184,7 +184,7 @@ esac"#;
     let htree = r#"f=$HOME/.hashtree/keys
 case "$1 $2" in
   'user list') if [ -e "$f" ]; then echo '[{"npub":"npub1abc","alias":"self","default":true,"can_sign":true}]'; else echo '[]'; fi;;
-  'user ') mkdir -p "$HOME/.hashtree"; echo "nsec1secretkeyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq self" > "$f";;
+  'user ') mkdir -p "$HOME/.hashtree"; echo nsec1''secretkeyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq" self" > "$f";;
   'user add') read -r k; mkdir -p "$HOME/.hashtree"; echo "$k $4" > "$f";;
 esac"#;
     let freenet = r#"f=$HOME/key
@@ -366,4 +366,61 @@ fn versions_are_compared_with_what_gm_needs() {
     assert_eq!(v["data"]["setup"]["ready"], true, "{v:#}");
     let v = s.gm(&["provider", "setup", "keybase"]).ok();
     assert_eq!(v["data"]["setup"][0]["tools"][0]["version"], "6.5.1");
+}
+
+/// A push with a locked key fails after everything was prepared, so the checks have to say it before.
+#[test]
+fn a_locked_radicle_key_is_shown_and_can_be_unlocked() {
+    let rad = r#"d=$HOME/.radicle
+case "$*" in
+  path) echo "$d";;
+  --version) echo 'rad 1.12.0';;
+  'self --did') echo did:key:z6Mkabc;;
+  'self --ssh-fingerprint') echo SHA256:own;;
+  'auth --stdin') read -r p; [ "$p" = open-sesame ] || { echo 'error: Passphrase is invalid' >&2; exit 1; }; [ -z "$NO_AGENT" ] || exit 0; echo SHA256:own > "$HOME/agent";;
+  'node status') echo 'Node is stopped';;
+esac"#;
+    let mut s = with_tool("radicle", "rad", rad);
+    s.tool("git-remote-rad", "#!/bin/sh\necho git-remote-rad 1.12.0");
+    s.tool(
+        "ssh-add",
+        "#!/bin/sh\n[ -z \"$NO_AGENT\" ] || exit 2\necho '256 SHA256:other x (ED25519)'\n[ ! -e \"$HOME/agent\" ] || echo \"256 $(cat \"$HOME/agent\") Radicle (ED25519)\"\n",
+    );
+    let step = |s: &Sandbox| {
+        let v = s.gm(&["provider", "setup", "radicle"]).ok()["data"]["setup"][0].clone();
+        let steps = v["steps"].as_array().unwrap().clone();
+        let key = steps.into_iter().find(|x| x["name"] == "key");
+        (v["ready"].clone(), key.unwrap_or_default())
+    };
+    let unlock = ["--json", "auth", "login", "radicle", "--passphrase-stdin"];
+    // Without an identity the same command of the tool would create one.
+    fs::create_dir_all(s.path("home/.radicle/keys")).unwrap();
+    s.gm_stdin(&unlock, "open-sesame\n").fails(3, "auth_required");
+    assert!(!log(&s).contains("auth --stdin"));
+
+    // The start of a key with the cipher aes256-ctr.
+    let key =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAAAAAA\n";
+    fs::write(s.path("home/.radicle/keys/radicle"), key).unwrap();
+    fs::write(s.path("home/.radicle/keys/radicle.pub"), "ssh-ed25519 AAAA\n").unwrap();
+    let (ready, key) = step(&s);
+    assert_eq!((ready, &key["status"]), (false.into(), &"todo".into()), "{key}");
+
+    let r = s.gm_stdin(&unlock, "wrong-phrase\n");
+    assert!(!r.stdout.contains("wrong-phrase") && !r.stderr.contains("wrong-phrase"));
+    r.fails(1, "external_tool_failed");
+    // `rad` also succeeds when it could not give the key to an agent.
+    s.env.push(("NO_AGENT".into(), "1".into()));
+    s.gm_stdin(&unlock, "open-sesame\n").fails(3, "auth_required");
+    s.env.pop();
+    s.gm_stdin(&unlock, "open-sesame\n").ok();
+    let (ready, key) = step(&s);
+    assert_eq!((ready, &key["status"]), (true.into(), &"ok".into()), "{key}");
+    s.assert_not_stored("open-sesame");
+
+    s.gm_stdin(
+        &["--json", "auth", "login", "keybase", "--passphrase-stdin"],
+        "open-sesame\n",
+    )
+    .fails(2, "usage");
 }

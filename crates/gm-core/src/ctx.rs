@@ -25,6 +25,8 @@ pub struct Ctx {
     pub git_config: Vec<(String, String)>,
     /// Hands tokens from the environment to the credential helper.
     pub token_relay: Option<Arc<crate::relay::Relay>>,
+    /// Follows and stops a long operation.
+    pub watch: crate::watch::Watch,
 }
 
 impl Ctx {
@@ -44,6 +46,7 @@ impl Ctx {
             tool_env: vec![],
             git_config: vec![],
             token_relay: None,
+            watch: Default::default(),
         }
     }
 

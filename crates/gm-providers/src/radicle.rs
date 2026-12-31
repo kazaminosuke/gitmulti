@@ -14,6 +14,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &[],
     schemes: &["rad"],
     homepage: "https://radicle.dev",
@@ -103,6 +104,65 @@ async fn inspect(ctx: &Ctx, id: &str) -> Result<RepoInfo> {
         info.default_branch = payload["xyz.radicle.project"]["defaultBranch"].as_str().map(Into::into);
     }
     Ok(info)
+}
+
+/// Whether a passphrase protects a private key. The file says so before the protected part.
+fn needs_phrase(key: &str) -> Option<bool> {
+    use base64::Engine as _;
+    let body: String = key.lines().filter(|l| !l.starts_with("-----")).map(str::trim).collect();
+    let start = base64::engine::general_purpose::STANDARD.decode(body.get(..64)?).ok()?;
+    let rest = start.strip_prefix(b"openssh-key-v1\0")?;
+    let (len, rest) = rest.split_first_chunk::<4>()?;
+    Some(rest.get(..u32::from_be_bytes(*len) as usize)? != b"none")
+}
+
+/// Whether the SSH agent has the key, and why not.
+async fn in_agent(ctx: &Ctx) -> Result<std::result::Result<(), &'static str>> {
+    let Some(add) = gm_core::exec::which("ssh-add") else {
+        return Ok(Err("`ssh-add` is not installed, so gm cannot ask the SSH agent"));
+    };
+    let list = Cmd::new(add).arg("-l").timeout(ctx.timeout()).output().await?;
+    if list.code == Some(2) {
+        return Ok(Err("no SSH agent runs for this program"));
+    }
+    let own = tool_cmd(ctx, &D)?.args(["self", "--ssh-fingerprint"]);
+    let own = done(&D, "read the fingerprint of its key", own).await?.text();
+    let held = list
+        .text()
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(own.trim()));
+    Ok(if held {
+        Ok(())
+    } else {
+        Err("the SSH agent does not have it")
+    })
+}
+
+/// The state of the private key. `None`: there is none yet.
+async fn key_step(ctx: &Ctx) -> Result<Option<Step>> {
+    let Ok(key) = std::fs::read_to_string(home_dir(ctx).await?.join("keys").join("radicle")) else {
+        return Ok(None);
+    };
+    let locked = needs_phrase(&key);
+    if locked == Some(false) {
+        return Ok(Some(Step::ok("key", "no passphrase protects it")));
+    }
+    if std::env::var_os("RAD_PASSPHRASE").is_some() {
+        return Ok(Some(Step::ok("key", "RAD_PASSPHRASE holds a passphrase for it")));
+    }
+    Ok(Some(match (in_agent(ctx).await?, locked) {
+        (Ok(()), _) => Step::ok("key", "unlocked in the SSH agent"),
+        (Err(why), Some(true)) => Step::todo(
+            "key",
+            format!("a passphrase protects it, and {why}, so nothing can be pushed or signed"),
+            "run `gm auth login radicle` in a terminal where `ssh-agent` runs, or add --passphrase-stdin",
+        ),
+        (Err(why), _) => Step::note(
+            "key",
+            format!("gm cannot tell whether it is locked: {why}"),
+            "run `rad auth`",
+        ),
+    }))
 }
 
 async fn node_runs(ctx: &Ctx) -> Result<bool> {
@@ -273,6 +333,33 @@ impl Provider for Radicle {
     async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
         refuse_token(&D, token.as_ref())?;
         Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.arg("auth")))
+    }
+
+    fn unlocks(&self) -> bool {
+        true
+    }
+
+    /// `rad` gives the open key to the SSH agent, and gm keeps nothing.
+    async fn unlock(&self, ctx: &Ctx, phrase: &Secret) -> Result<AuthStatus> {
+        // Without a key `rad auth` would create a new identity.
+        if self.identities(ctx).await?.is_empty() {
+            return Err(
+                GmError::new(ErrorCode::AuthRequired, "there is no Radicle identity to unlock")
+                    .hint("run `gm account create radicle --name <public name>`"),
+            );
+        }
+        let cmd = tool_cmd(ctx, &D)?
+            .args(["auth", "--stdin"])
+            .stdin(format!("{}\n", phrase.expose()));
+        done(&D, "unlock the key", cmd).await?;
+        if let Err(why) = in_agent(ctx).await? {
+            return Err(
+                GmError::new(ErrorCode::AuthRequired, format!("the key is still locked: {why}"))
+                    .target(D.id)
+                    .hint("start `ssh-agent`, and run gm where its variable SSH_AUTH_SOCK is set"),
+            );
+        }
+        self.auth_status(ctx).await
     }
 
     async fn identities(&self, ctx: &Ctx) -> Result<Vec<Identity>> {
@@ -537,7 +624,7 @@ impl Provider for Radicle {
     }
 
     async fn diagnose(&self, ctx: &Ctx, _online: bool) -> Result<Vec<Step>> {
-        Ok(vec![if node_runs(ctx).await? {
+        let node = if node_runs(ctx).await? {
             Step::ok("node", "running")
         } else {
             Step::note(
@@ -545,7 +632,8 @@ impl Provider for Radicle {
                 "stopped, so changes stay on this computer",
                 "run `rad node start`",
             )
-        }])
+        };
+        Ok(key_step(ctx).await?.into_iter().chain([node]).collect())
     }
 }
 
@@ -580,6 +668,25 @@ mod tests {
         );
         assert!(all[0].is("z6Mkgo4Fbf2pBq7iGRGdgBUsFzMzodgJLQs2sd6sxzPdJgsn"));
         assert!(!all[1].is("z6Mkgo4Fbf2pBq7iGRGdgBUsFzMzodgJLQs2sd6sxzPdJgsn"));
+    }
+
+    /// The starts of two keys of `rad`, which hold no secret part.
+    #[test]
+    fn a_key_says_whether_it_needs_a_passphrase() {
+        use base64::Engine as _;
+        let key = |cipher: &str| {
+            let mut b = b"openssh-key-v1\0".to_vec();
+            b.extend(u32::try_from(cipher.len()).unwrap().to_be_bytes());
+            b.extend(cipher.as_bytes());
+            b.resize(60, 0);
+            let text = base64::engine::general_purpose::STANDARD.encode(b);
+            format!("-----BEGIN X-----\n{}\n{}\n-----END X-----\n", &text[..40], &text[40..])
+        };
+        assert_eq!(needs_phrase(&key("aes256-ctr")), Some(true));
+        assert_eq!(needs_phrase(&key("none")), Some(false));
+        for bad in ["", "-----BEGIN X-----\nAAAA\n", &"é".repeat(80), &"A".repeat(80)] {
+            assert_eq!(needs_phrase(bad), None);
+        }
     }
 
     #[test]

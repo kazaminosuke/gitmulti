@@ -10,11 +10,12 @@ description = "Git hosting services and networks that GitMulti supports"
 
 [dependencies]
 async-trait = "0.1.95"
+base64 = "0.23.1"
 bech32 = "0.12"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 gm-core = { version = "0.1.0", path = "../gm-core" }
 hex = "0.4.3"
-k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
+k256 = { version = "0.14", default-features = false, features = ["schnorr", "std"] }
 serde = "1.0.230"
 serde_json = "1.0.157"
 sha2 = "0.11.3"

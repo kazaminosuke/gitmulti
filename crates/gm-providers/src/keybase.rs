@@ -12,6 +12,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &[],
     schemes: &["keybase"],
     homepage: "https://keybase.io",
@@ -39,7 +40,7 @@ static D: Descriptor = Descriptor {
         _ => Feature::SERVICE,
     },
     notes: &[
-        "gm cannot tell whether the servers have the data: the local Keybase program answers for them.",
+        "`git-remote-keybase` ends a push only after the servers took everything, and keeps no copy. `gm sync --verify` also switches off the cache of the local Keybase program and reads everything from the servers.",
         "Losing every device and paper key makes the repositories unreadable.",
         "Keybase has only private and team repositories; its tools cannot create public ones.",
     ],
@@ -60,6 +61,15 @@ fn of(path: &str) -> Visibility {
         Some("public") => Visibility::Public,
         _ => Visibility::Unknown,
     }
+}
+
+fn make_executable(_file: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_file, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(cfg!(unix))
 }
 
 #[async_trait]
@@ -131,15 +141,35 @@ impl Provider for Keybase {
 
     async fn replication(&self, _ctx: &Ctx, _url: &RemoteUrl, _announce: bool) -> Result<Replication> {
         Ok(Replication::new(
-            CopyState::Unknown,
-            "the Keybase program on this computer accepted the data. It alone talks to the servers, and does not say what they have",
+            CopyState::Sent,
+            "the official helper ends a push only after the servers of Keybase took everything, and it keeps no copy here",
         ))
     }
 
-    async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, _work: &Path) -> Result<ReadBack> {
-        Ok(ReadBack::Impossible(
-            "the Keybase program on this computer answers, and does not say whether from its own copy".into(),
-        ))
+    /// The helper starts with an empty directory each time (`libgit.Params` in the source of
+    /// Keybase). Only the cache of the local program could answer in place of the servers.
+    async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, work: &Path) -> Result<ReadBack> {
+        const HELPER: &str = "git-remote-keybase";
+        let real = require(HELPER, D.tools[1].install)?;
+        let dir = work.join("bin");
+        std::fs::create_dir(&dir)?;
+        // Git gives the helper no options of its own.
+        let real = real.to_string_lossy().replace('\'', r"'\''");
+        let script = format!("#!/bin/sh\nexec '{real}' -disk-cache-mode=off \"$@\"\n");
+        let file = dir.join(HELPER);
+        std::fs::write(&file, script)?;
+        if !make_executable(&file)? {
+            return Ok(ReadBack::Impossible(
+                "gm cannot switch off the cache of Keybase on this system".into(),
+            ));
+        }
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&old)))
+            .map_err(|e| GmError::new(ErrorCode::Internal, "cannot extend PATH").cause(e))?;
+        Ok(ReadBack::Restore(vec![(
+            "PATH".into(),
+            path.to_string_lossy().into_owned(),
+        )]))
     }
 
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {

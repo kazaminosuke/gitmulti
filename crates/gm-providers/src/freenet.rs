@@ -12,6 +12,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: true,
     permanent: true,
+    evicts: true,
     hosts: &[],
     schemes: &["freenet"],
     homepage: "https://freenet.org",
@@ -61,7 +62,7 @@ static D: Descriptor = Descriptor {
     notes: &[
         "Needs a local Freenet node.",
         "Nobody can tell whether other nodes have the data: the local node answers for the network.",
-        "Not a safe only backup: unused data is evicted from the network.",
+        "Not a safe only backup: unused data is evicted from the network. A restore that works today says nothing about later; `freenet-git rescue` offers the data again from a computer that has it.",
         "The Git helper reads the passphrase of the key from FREENET_GIT_PASSPHRASE.",
     ],
 };
@@ -233,7 +234,8 @@ impl Provider for Freenet {
 
     async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, _work: &Path) -> Result<ReadBack> {
         Ok(ReadBack::Impossible(
-            "the node on this computer answers, and does not say whether from its own copy".into(),
+            "the node on this computer answers, and a second node could get the data from it through the network. Only a restore while this node is stopped, for example on another computer, shows that others have a copy"
+                .into(),
         ))
     }
 

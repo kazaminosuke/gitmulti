@@ -983,13 +983,16 @@ Options:
       --token-stdin
           Read the token from standard input
 
-      --account <ACCOUNT>
-          Account name for the login. Some services use it as the user name
-
       --non-interactive
           Never ask questions. Confirmations are still required and must be given with --confirm
 
           [env: GM_NON_INTERACTIVE=]
+
+      --passphrase-stdin
+          Unlock the key of an identity with the passphrase from standard input (Radicle)
+
+      --account <ACCOUNT>
+          Account name for the login. Some services use it as the user name
 
       --dry-run
           Show what would happen without changing anything

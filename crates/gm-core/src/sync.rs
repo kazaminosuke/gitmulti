@@ -18,6 +18,7 @@ use crate::remote_url::RemoteUrl;
 use crate::scan::{self, LfsMode};
 use crate::stage::{self, Stage};
 use crate::transfer::{self, Dest, Options, is_rescue_ref};
+use crate::watch::Phase;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -222,7 +223,12 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
             warnings,
         });
     }
-    let source = match prepare(ctx, repo, &config.primary).await {
+    ctx.watch.tell(&config.primary, Phase::Reading);
+    let read = tokio::select! {
+        r = prepare(ctx, repo, &config.primary) => r,
+        () = ctx.watch.stopped() => Err(stopped()),
+    };
+    let source = match read {
         Ok(s) => s,
         Err(e) => {
             // Remembered, so that `--retry-failed` picks the targets up again.
@@ -255,9 +261,20 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
         });
     }
     let mut reports: Vec<Option<TargetReport>> = targets.iter().map(|_| None).collect();
-    while let Some(done) = tasks.join_next().await {
+    loop {
+        let done = tokio::select! {
+            d = tasks.join_next() => d,
+            () = ctx.watch.stopped() => {
+                // Every program ends before the lock is free again.
+                tasks.shutdown().await;
+                give_up(ctx, repo, &targets, &mut reports, r.dry_run).await?;
+                break;
+            }
+        };
+        let Some(done) = done else { break };
         let (index, report) =
             done.map_err(|e| GmError::new(ErrorCode::Internal, "a synchronisation task stopped").cause(e))?;
+        ctx.watch.tell(&report.target, Phase::Finished(report.status));
         reports[index] = Some(report);
     }
     Ok(SyncReport {
@@ -267,6 +284,33 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
         targets: reports.into_iter().flatten().chain(deferred).collect(),
         warnings,
     })
+}
+
+fn stopped() -> GmError {
+    GmError::new(ErrorCode::Cancelled, "stopped before it was finished")
+        .hint("`gm sync --retry-failed` goes on; nothing on the target was lost")
+}
+
+/// Writes down which targets were not finished. A push that had arrived shows as up to date in
+/// the next synchronisation.
+async fn give_up(
+    ctx: &Ctx,
+    repo: &Repo,
+    targets: &[BackupTarget],
+    reports: &mut [Option<TargetReport>],
+    dry_run: bool,
+) -> Result<()> {
+    for (t, r) in targets.iter().zip(reports).filter(|(_, r)| r.is_none()) {
+        let e = stopped().target(&t.name);
+        if !dry_run {
+            record(ctx, repo, &t.name, TargetStatus::Failed, None, Some(&e), None)?;
+        }
+        ctx.watch.tell(&t.name, Phase::Finished(TargetStatus::Failed));
+        let mut report = empty_report(t, TargetStatus::Failed);
+        report.error = Some(e);
+        *r = Some(report);
+    }
+    journal::recover(ctx, repo).await.map(drop)
 }
 
 fn empty_report(t: &BackupTarget, status: TargetStatus) -> TargetReport {
@@ -421,11 +465,13 @@ impl Job {
         let provider = self.registry.get(&self.target.provider).ok()?;
         // The user chose a directory of this computer on purpose, but not a node that keeps all.
         let elsewhere = provider.descriptor().kind == Kind::Decentralized;
+        self.ctx.watch.tell(&self.target.name, Phase::Confirming);
         Some((copies::after_push(&self.ctx, provider.as_ref(), &url).await, elsewhere))
     }
 
     async fn attempt(&self, report: &mut TargetReport) -> Result<(TargetStatus, Option<Refs>)> {
         let (ctx, repo) = (&self.ctx, &self.repo);
+        ctx.watch.tell(&self.target.name, Phase::Reading);
         let url = target_url(ctx, repo, &self.target).await?;
         let provider = self.registry.get(&self.target.provider)?;
         let d = provider.descriptor();
@@ -518,6 +564,7 @@ impl Job {
                 return Err(self.tainted(&hit));
             }
         }
+        ctx.watch.tell(&self.target.name, Phase::Scanning);
         let files = self.scan(&diff.changes, &remote, visibility, d, report).await?;
         if self.dry_run {
             return Ok((TargetStatus::Planned, None));
@@ -538,6 +585,7 @@ impl Job {
             push_options: provider.pacing().push_options.iter().map(|o| (*o).to_owned()).collect(),
             ..Default::default()
         };
+        ctx.watch.tell(&self.target.name, Phase::Sending);
         if let Err(e) = lfs::push(&repo.git, lfs::Server::Url(&dest.url), &files).await {
             journal.step("upload_lfs_files", false, Some(e.to_string()))?;
             journal.finish(Status::Failed, Some(&e))?;
@@ -699,12 +747,14 @@ impl Job {
         }
         let changes = report.changes.clone();
         let d = self.registry.get(&self.target.provider)?.descriptor();
+        ctx.watch.tell(&self.target.name, Phase::Scanning);
         let files = self.scan(&changes, &Refs::new(), visibility, d, report).await?;
         if self.dry_run {
             return Ok((TargetStatus::Planned, None));
         }
         let mut journal = Journal::begin(ctx, repo, "sync", &self.target.name, &url.display(), changes)?;
         report.operation = Some(journal.op.id.clone());
+        ctx.watch.tell(&self.target.name, Phase::Sending);
         let done = match remote.upload_lfs(repo, &files).await {
             Ok(()) => {
                 let objects = repo.common_dir.join("objects");
@@ -859,10 +909,7 @@ async fn ask(
     let provider = registry.get(&b.provider).ok()?;
     let url = target_url(ctx, repo, b).await.ok()?;
     if !verify {
-        return Some(match provider.replication(ctx, &url, false).await {
-            Ok(r) => r,
-            Err(e) => Replication::failed(&e),
-        });
+        return Some(copies::ask(ctx, provider.as_ref(), &url, false).await);
     }
     let mut expected = source.clone();
     if let Support::No(_) = provider.descriptor().support(Capability::Tags) {

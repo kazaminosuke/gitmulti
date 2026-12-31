@@ -25,6 +25,7 @@ static D: Descriptor = Descriptor {
     default_enabled: false,
     public_only: false,
     permanent: false,
+    evicts: false,
     hosts: &["tangled.org", "tangled.sh"],
     schemes: &[],
     homepage: "https://tangled.org",

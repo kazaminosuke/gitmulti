@@ -335,3 +335,37 @@ fn the_advice_names_every_argument_that_a_command_needs() {
     assert!(fix("tangled").contains("--account <handle"));
     assert!(fix("keybase").contains("gm auth login keybase"));
 }
+
+/// Nobody notices that a copy spends the time of a service on the jobs of the original.
+#[test]
+fn a_copy_that_would_run_the_jobs_of_the_original_is_named() {
+    let w = World::new("smolforge");
+    w.sf();
+    let s = &w.s;
+    let origin = s.bare("origin.git");
+    s.git(&["remote", "add", "origin", &origin]);
+    s.gm(&["config", "set", "primary_visibility", "public"]).ok();
+    std::fs::create_dir_all(s.work().join(".github/workflows")).unwrap();
+    s.commit(".github/workflows/ci.yml", "on: push\n");
+    let add = [
+        "backup",
+        "add",
+        "smol",
+        "https://forge.smol.ai/alice/demo.git",
+        "--allow-public",
+    ];
+    let plan = [&add[..], &["--dry-run"]].concat();
+    let v = s.gm(&plan).ok();
+    let said = v["warnings"].to_string();
+    assert!(
+        said.contains("`.github/workflows` of a copy") && said.contains("`.forge/workflows`"),
+        "{said}"
+    );
+    s.gm(&add).ok();
+    let doctor = |s: &Sandbox| s.gm(&["doctor"]).ok().to_string();
+    assert!(doctor(s).contains("runs the workflows"));
+
+    std::fs::create_dir_all(s.work().join(".forge/workflows")).unwrap();
+    s.commit(".forge/workflows/README.md", "empty\n");
+    assert!(!doctor(s).contains("runs the workflows"));
+}
