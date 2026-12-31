@@ -3,6 +3,7 @@
 mod common;
 use common::*;
 use std::fs;
+use std::path::Path;
 
 fn plan(v: &serde_json::Value) -> String {
     v["error"]["details"]["plan"]["id"]
@@ -122,6 +123,29 @@ fn confirmation_expires_when_the_remote_moves() {
     assert_eq!(s.refs(&origin), theirs);
     // The bare lease compares with the last fetched state, as in Git.
     s.gm(&["push", "--force-with-lease"]).fails(7, "remote_changed");
+}
+
+/// The plan and the confirmation are about one commit. Git must not replace a newer one.
+#[test]
+fn a_commit_that_arrives_during_a_forced_push_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, origin) = Sandbox::with_origin();
+    let theirs = s.commit("theirs.txt", "two\n");
+    s.git(&["push", "-q", &origin, "main:refs/heads/theirs"]);
+    s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    s.git(&["commit", "-q", "--amend", "-m", "other"]);
+    let id = plan(&s.gm(&["push", "--force"]).fails(4, "confirmation_required"));
+    // Runs when gm has saved the old commits and has not replaced them yet.
+    let hook = Path::new(&origin).join("hooks/post-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\nexec git update-ref refs/heads/main {theirs}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    s.gm(&["push", "--force", "--confirm", &id]).fails(7, "remote_changed");
+    assert_eq!(s.refs(&origin)["refs/heads/main"], theirs);
 }
 
 #[test]
