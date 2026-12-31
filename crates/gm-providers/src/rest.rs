@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use gm_core::config::Visibility;
 use gm_core::http::{Api, Auth, segment};
 use gm_core::provider::*;
+use gm_core::remote_url::RemoteUrl;
 use gm_core::secretstore::{Secret, token_key};
 use gm_core::{Ctx, ErrorCode, GmError, Result};
 use serde_json::{Value, json};
@@ -570,18 +571,22 @@ impl Provider for Rest {
     }
 
     fn pacing(&self) -> Pacing {
-        let (min_interval_secs, push_options): (_, &'static [&'static str]) = match self.flavor {
-            Flavor::GitLab => (300, &["ci.skip"]),
-            // 300 pushes per hour and 5,000 per day, shared by all repositories of the account.
-            Flavor::Rebasely => (60, &[]),
-            _ => (60, &[]),
-        };
         Pacing {
-            // GerritHub sends what it receives on to GitHub.
-            after_push: self.flavor != Flavor::Gerrit,
-            min_interval_secs,
-            push_options,
+            after_push: true,
+            min_interval_secs: 0,
+            // A copy must not start the CI jobs of the original.
+            push_options: if self.flavor == Flavor::GitLab {
+                &["ci.skip"]
+            } else {
+                &[]
+            },
         }
+    }
+
+    fn replicates_to(&self, url: &RemoteUrl) -> Option<String> {
+        // GerritHub pushes every project to the GitHub repository with the same name.
+        let name = url.slug().strip_prefix("a/").unwrap_or(url.slug());
+        (self.flavor == Flavor::Gerrit).then(|| format!("github.com/{name}").to_ascii_lowercase())
     }
 
     async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {

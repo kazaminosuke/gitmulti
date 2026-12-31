@@ -78,6 +78,44 @@ pub fn refuse_private(d: &Descriptor, seen: Visibility, name: &str) -> Result<()
     }
 }
 
+/// Some services overwrite another repository with what they receive. gm refuses to write to
+/// both of them, because each synchronisation would then undo the other one.
+pub fn refuse_replication(
+    registry: &Registry,
+    target: (&str, &RemoteUrl),
+    primary: Option<&RemoteUrl>,
+    others: &[(String, RemoteUrl)],
+) -> Result<()> {
+    let overwrites = |url: &RemoteUrl| registry.for_url(url).ok().and_then(|p| p.replicates_to(url));
+    let (name, url) = target;
+    let conflict = match overwrites(url) {
+        Some(o) => primary
+            .filter(|p| p.identity().as_ref() == Some(&o))
+            .map(|_| "the primary".to_owned())
+            .or_else(|| {
+                others
+                    .iter()
+                    .find(|(_, u)| u.identity().as_ref() == Some(&o))
+                    .map(|(n, _)| format!("the backup {n}"))
+            })
+            .map(|other| format!("{name} copies everything it receives to {o}, which is {other}")),
+        None => primary
+            .and_then(overwrites)
+            .filter(|o| url.identity().as_ref() == Some(o))
+            .map(|o| format!("the primary already copies everything it receives to {o}, which is {name}")),
+    };
+    match conflict {
+        None => Ok(()),
+        Some(why) => Err(GmError::new(
+            ErrorCode::Rejected,
+            "two destinations would overwrite each other; nothing was sent",
+        )
+        .cause(why)
+        .target(name)
+        .hint("remove one of the two with `gm backup remove`, or use a repository with another owner or name")),
+    }
+}
+
 pub async fn primary_visibility(
     ctx: &Ctx,
     registry: &Registry,

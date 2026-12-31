@@ -54,10 +54,12 @@
 ## 送信の量
 
 - 変更がなければ何も送りません。リポジトリの自動作成、無制限の再試行、Software Heritageへの自動送信も行いません。
-- 分散型ネットワークはデータを消せないため、`gmulti push` の後には同期しません。`gmulti sync` を実行したときだけ
-  送ります。`gmulti backup add --after-push true` で変更できます。
-- Pushに続く同期には、プロバイダーごとの最短間隔があります。間隔に満たないときは見送り、`deferred` と表示します。
-  間隔は `providers.<ID>.min_sync_interval_secs` で変更できます。`gmulti sync` を実行した場合は、すぐに送ります。
+- プライマリへの `gmulti push` が成功すると、有効なバックアップすべてへ自動で同期します。中央集権型と分散型を区別しません。
+  有効にした公開専用ネットワークへも送るため、公開してよいリポジトリでだけ有効にしてください。
+- 失敗した同期は記録し、次の `gmulti push` か `gmulti sync` で再試行します。1回の実行での再試行は `network.retries` 回までです。
+- 自動同期を望まないバックアップは `gmulti backup add --after-push false`、間隔を空けたいプロバイダーは
+  `providers.<ID>.min_sync_interval_secs` で、自分で設定できます。見送った場合は `deferred` と表示します。
+- GerritHubは受け取った内容を同名のGitHubリポジトリへ上書きします。その2つを同時に送信先にすることは拒否します。
 - サービスが待ち時間を指定したら記録し、次に起動したgmultiもそれを守ります。
 - GitGudへのバックアップでは、GitLabのPushオプション `ci.skip` でCIを起動しません。
 

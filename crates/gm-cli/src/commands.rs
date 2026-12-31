@@ -128,7 +128,10 @@ async fn push(app: &App, a: PushArgs) -> Result<Reply> {
             match sync::run(&app.ctx, &app.registry, &repo, &after_push).await {
                 Ok(report) => {
                     text.push_str(&sync_text(&report));
-                    error = sync_error(&report);
+                    error = sync_error(&report).map(|mut e| {
+                        e.message = format!("the push to {} succeeded, but {}", outcome.plan.destination, e.message);
+                        e
+                    });
                     synced = Some(report);
                 }
                 Err(e) => {
@@ -138,7 +141,7 @@ async fn push(app: &App, a: PushArgs) -> Result<Reply> {
                             "the push succeeded, but the backups were not synchronised",
                         )
                         .cause(&e)
-                        .hint("run `gm sync --retry-failed`"),
+                        .hint("fix the cause; the next `gm push` or `gm sync --retry-failed` tries again"),
                     );
                 }
             }
@@ -284,7 +287,7 @@ fn sync_error(r: &SyncReport) -> Option<GmError> {
     if let Some(first) = failed[0].error.as_ref() {
         e = e.cause(first);
     }
-    Some(e.hint("fix the cause shown for each target, then run `gm sync --retry-failed`"))
+    Some(e.hint("fix the cause shown for each target; the next `gm push` or `gm sync --retry-failed` tries again"))
 }
 
 async fn sync_command(app: &App, a: SyncArgs) -> Result<Reply> {
@@ -1203,13 +1206,9 @@ async fn provider(app: &App, c: ProviderCommand) -> Result<Reply> {
                 s.push_str("Everything sent here is public and may be permanent.\n");
             }
             let pacing = p.pacing();
-            s.push_str(&if pacing.after_push {
-                format!(
-                    "after a push: synchronised at most every {} second(s)\n",
-                    pacing.min_interval_secs
-                )
-            } else {
-                "after a push: not synchronised; run `gm sync`\n".into()
+            s.push_str(match pacing.after_push {
+                true => "after a push: synchronised when it is enabled as a backup\n",
+                false => "after a push: not synchronised; run `gm sync`\n",
             });
             let rows: Vec<_> = Capability::ALL
                 .iter()
@@ -1322,12 +1321,12 @@ async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTar
                 "this is the primary repository itself, not a backup",
             );
         }
-        let on = RemoteUrl::parse(&primary, &app.ctx.config.security.allowed_schemes)
-            .and_then(|u| app.registry.for_url(&u))
-            .map(|p| p.descriptor().id);
-        if d.id == "gerrithub" && on.is_ok_and(|id| id == "github") {
-            warnings.push("GerritHub replicates to GitHub and can overwrite the primary's branches. If both belong to the same project, this is not a backup; remove it with `gm backup remove`".into());
-        }
+    }
+    let (primary_url, others) = sync::destinations(&app.ctx, repo, &config).await;
+    policy::refuse_replication(&app.registry, (&name, &url), primary_url.as_ref(), &others)?;
+    // The new target may also be the repository that an older one overwrites.
+    for (other, address) in &others {
+        policy::refuse_replication(&app.registry, (other, address), None, &[(name.clone(), url.clone())])?;
     }
     if let Some(b) = config.backups.iter().find(|b| b.url == raw) {
         return err(

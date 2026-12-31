@@ -352,6 +352,23 @@ fn a_target_can_wait_for_an_explicit_sync() {
     // A deferred target counts as unfinished work.
     s.gm(&["sync", "--retry-failed"]).ok();
     assert_eq!(s.refs(&mirror)["refs/heads/main"], c);
+
+    // The user's own interval also delays only what follows a push.
+    s.gm(&["backup", "add", "second", &s.bare("second.git")]).ok();
+    s.gm(&["sync"]).ok();
+    s.gm(&[
+        "config",
+        "set",
+        "--global",
+        "providers.generic.min_sync_interval_secs",
+        "3600",
+    ])
+    .ok();
+    s.commit("c.txt", "three\n");
+    let v = s.gm(&["push"]).ok();
+    assert_eq!(v["data"]["sync"]["targets"][0]["status"], "deferred");
+    assert_eq!(v["data"]["sync"]["targets"][1]["status"], "deferred");
+    assert_eq!(s.gm(&["sync"]).ok()["data"]["targets"][1]["status"], "synced");
 }
 
 #[test]

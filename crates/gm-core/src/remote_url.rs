@@ -170,6 +170,12 @@ impl RemoteUrl {
     pub fn is_local(&self) -> bool {
         self.scheme == "file"
     }
+    /// The same text for every way to write the address of one hosted repository.
+    pub fn identity(&self) -> Option<String> {
+        let host = self.host.as_deref()?.split(':').next()?;
+        let host = host.strip_prefix("ssh.").unwrap_or(host);
+        Some(format!("{host}/{}", self.path).to_ascii_lowercase())
+    }
     /// The last two path components, which most hosts use as `owner/name`.
     pub fn slug(&self) -> &str {
         &self.path

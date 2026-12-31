@@ -495,6 +495,14 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         );
     }
 
+    if let Some(other) = dest.provider.replicates_to(&dest.url)
+        && changes.iter().any(|c| !transfer::is_review_ref(&c.name))
+    {
+        warnings.push(format!(
+            "{} copies everything it receives to {other} and overwrites the branches there",
+            d.name
+        ));
+    }
     let seen = policy::visibility(ctx, dest.provider.as_ref(), &dest.url, declared, &mut warnings).await;
     policy::refuse_private(d, seen.visibility, &dest.name)?;
     let visibility = seen.visibility;

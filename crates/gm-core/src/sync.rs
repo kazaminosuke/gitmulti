@@ -2,7 +2,7 @@
 //! never stops the others, and nothing is ever deleted from a target.
 
 use crate::bundle_remote;
-use crate::config::{BackupTarget, Visibility};
+use crate::config::{BackupTarget, RepoConfig, Visibility};
 use crate::cooldown::Cooldown;
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
@@ -25,7 +25,7 @@ pub struct SyncRequest {
     pub targets: Vec<String>,
     /// Only targets whose last synchronisation did not succeed.
     pub retry_failed: bool,
-    /// This follows a push. Targets may ask for a break between such synchronisations.
+    /// This follows a push. The user can exclude targets from these or set a shortest interval.
     pub after_push: bool,
     pub dry_run: bool,
 }
@@ -39,7 +39,7 @@ pub enum TargetStatus {
     Failed,
     /// A synchronisation started and never finished.
     Running,
-    /// Not started yet, to spare the service. The next `gm sync` does it.
+    /// Not started, because of the user's own settings. The next `gm sync` does it.
     Deferred,
     /// Reserved. A target without a record has no state at all.
     Never,
@@ -221,6 +221,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
     };
     let primary_visibility = policy::primary_visibility(ctx, registry, repo, &config, &mut warnings).await?;
 
+    let (primary, urls) = destinations(ctx, repo, &config).await;
     let slots = Arc::new(Semaphore::new(ctx.config.network.jobs));
     let scanning = Arc::new(Mutex::new(()));
     let mut tasks = tokio::task::JoinSet::new();
@@ -231,6 +232,8 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
             repo: repo.clone(),
             source: source.clone(),
             primary_visibility,
+            primary: primary.clone(),
+            others: urls.iter().filter(|(n, _)| *n != target.name).cloned().collect(),
             scanning: scanning.clone(),
             dry_run: r.dry_run,
             target,
@@ -280,12 +283,7 @@ fn reason_to_wait(ctx: &Ctx, registry: &Registry, repo: &Repo, t: &BackupTarget)
     let pacing = provider.pacing();
     if !t.after_push.unwrap_or(pacing.after_push) {
         return Ok(Some(format!(
-            "not synchronised after a push, because {}; run `gm sync {}` when the copy should be updated",
-            if t.after_push == Some(false) {
-                "the target is set to manual"
-            } else {
-                "every synchronisation publishes permanent data"
-            },
+            "not synchronised after a push, because the target is set to manual; run `gm sync {}` when the copy should be updated",
             t.name
         )));
     }
@@ -305,7 +303,8 @@ fn reason_to_wait(ctx: &Ctx, registry: &Registry, repo: &Repo, t: &BackupTarget)
     let interval = i64::try_from(interval).unwrap_or(i64::MAX);
     Ok((0..interval).contains(&age).then(|| {
         format!(
-            "the last synchronisation was {age} second(s) ago and this provider gets at most one every {interval} seconds; run `gm sync {}` to do it now",
+            "the last synchronisation was {age} second(s) ago and providers.{}.min_sync_interval_secs is {interval}; run `gm sync {}` to do it now",
+            t.provider,
             t.name
         )
     }))
@@ -353,6 +352,9 @@ struct Job {
     repo: Repo,
     source: Refs,
     primary_visibility: Visibility,
+    primary: Option<RemoteUrl>,
+    /// The other enabled targets.
+    others: Vec<(String, RemoteUrl)>,
     scanning: Arc<Mutex<()>>,
     dry_run: bool,
     target: BackupTarget,
@@ -391,6 +393,12 @@ impl Job {
         let d = provider.descriptor();
         require_enabled(ctx, d)?;
         d.require(Capability::Push)?;
+        policy::refuse_replication(
+            &self.registry,
+            (&self.target.name, &url),
+            self.primary.as_ref(),
+            &self.others,
+        )?;
         let cooldown = Cooldown::for_url(ctx, d, &url);
         cooldown.check()?;
         let result = self.send(url, provider, report).await;
@@ -615,6 +623,25 @@ impl Job {
             }
         }
     }
+}
+
+/// Addresses of the primary and of every enabled target. A broken one is reported when it is used.
+pub async fn destinations(
+    ctx: &Ctx,
+    repo: &Repo,
+    config: &RepoConfig,
+) -> (Option<RemoteUrl>, Vec<(String, RemoteUrl)>) {
+    let primary = match repo.remote_url(&config.primary).await {
+        Ok(raw) => RemoteUrl::parse(&raw, &ctx.config.security.allowed_schemes).ok(),
+        Err(_) => None,
+    };
+    let mut targets = vec![];
+    for b in config.backups.iter().filter(|b| b.enabled) {
+        if let Ok(u) = target_url(ctx, repo, b).await {
+            targets.push((b.name.clone(), u));
+        }
+    }
+    (primary, targets)
 }
 
 async fn target_url(ctx: &Ctx, repo: &Repo, t: &BackupTarget) -> Result<RemoteUrl> {

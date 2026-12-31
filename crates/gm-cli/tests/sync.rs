@@ -231,11 +231,20 @@ fn bundles_on_encrypted_storage_round_trip() {
     fs::write(s.path("home/rclone-offline"), "").unwrap();
     s.gm(&["config", "set", "--global", "network.retries", "0"]).ok();
     s.commit("c.txt", "three\n");
-    // Every synchronisation uploads the whole repository, so pushes in quick succession share one.
+    let v = s.gm(&["push"]).fails(11, "partial_failure");
+    assert_eq!(v["data"]["push"]["verified"], true);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("push to origin succeeded")
+    );
+    assert_eq!(v["data"]["sync"]["targets"][0]["error"]["code"], "network");
+    // The next push has nothing new for the primary, but it repeats what failed.
+    fs::remove_file(s.path("home/rclone-offline")).unwrap();
     let v = s.gm(&["push"]).ok();
-    assert_eq!(v["data"]["sync"]["targets"][0]["status"], "deferred");
-    let v = s.gm(&["sync"]).fails(11, "partial_failure");
-    assert_eq!(v["data"]["targets"][0]["error"]["code"], "network");
+    assert_eq!(v["data"]["push"]["up_to_date"], true);
+    assert_eq!(status(&v, "cloud"), "synced");
 }
 
 #[test]
@@ -272,4 +281,59 @@ fn nothing_private_goes_to_a_public_target() {
         .fails(13, "dependency_missing");
     s.gm(&["backup", "add", "n", "nostr://npub1x/relay.example/demo"])
         .fails(12, "visibility_policy");
+}
+
+#[test]
+fn every_enabled_target_follows_a_push_in_parallel() {
+    let (s, _) = Sandbox::with_origin();
+    let mut all = vec![];
+    for n in 0..3 {
+        let bare = s.bare(&format!("m{n}.git"));
+        s.gm(&["backup", "add", &format!("m{n}"), &bare]).ok();
+        // Each copy waits until all of them have started.
+        s.hook(
+            &bare,
+            "pre-receive",
+            "#!/bin/sh\ntouch ../started-$(basename \"$PWD\")\nn=0\n\
+             while [ \"$(ls ../started-* | wc -l)\" -lt 3 ]; do n=$((n+1)); [ $n -gt 400 ] && exit 1; sleep 0.05; done\n",
+        );
+        all.push(bare);
+    }
+    let c = s.commit("b.txt", "two\n");
+    let v = s.gm(&["push"]).ok();
+    for (n, bare) in all.iter().enumerate() {
+        assert_eq!(status(&v, &format!("m{n}")), "synced");
+        assert_eq!(s.refs(bare)["refs/heads/main"], c);
+    }
+    // Without a difference nothing is sent: the hooks would record it.
+    for n in 0..3 {
+        fs::remove_file(s.path(&format!("started-m{n}.git"))).unwrap();
+    }
+    let v = s.gm(&["push"]).ok();
+    assert_eq!(status(&v, "m0"), "up_to_date");
+    assert!(!s.path("started-m0.git").exists());
+}
+
+#[test]
+fn no_provider_leaves_out_the_synchronisation_after_a_push() {
+    let (s, _) = Sandbox::with_origin();
+    let v = s.gm(&["provider", "list"]).ok();
+    for p in v["data"]["providers"].as_array().unwrap() {
+        assert_eq!(p["pacing"]["after_push"], true, "{}", p["id"]);
+        assert_eq!(p["pacing"]["min_interval_secs"], 0, "{}", p["id"]);
+    }
+}
+
+#[test]
+fn a_service_that_overwrites_another_copy_is_refused() {
+    let (s, _) = Sandbox::with_origin();
+    s.gm(&["provider", "enable", "gerrithub"]).ok();
+    s.git(&["remote", "set-url", "origin", "git@github.com:Own/Demo.git"]);
+    let gerrit = "https://review.gerrithub.io/a/own/demo";
+    let v = s.gm(&["backup", "add", "review", gerrit]).fails(1, "rejected");
+    assert!(v["error"]["cause"].as_str().unwrap().contains("the primary"), "{v:#}");
+    // The other way round: GerritHub already updates the GitHub repository.
+    s.git(&["remote", "set-url", "origin", gerrit]);
+    s.gm(&["backup", "add", "hub", "https://github.com/own/demo"])
+        .fails(1, "rejected");
 }

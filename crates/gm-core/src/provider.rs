@@ -198,12 +198,13 @@ pub enum LoginOutcome {
     RunInteractive(crate::exec::Cmd),
 }
 
-/// How often gm may send data without being asked for each time.
+/// What a service needs when gm synchronises it. Every enabled target follows each push of the
+/// primary; a provider changes that only when its terms forbid it.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Pacing {
     /// Whether `gm push` also synchronises this kind of target. `gm sync` always does.
     pub after_push: bool,
-    /// Shortest time between two synchronisations that follow a push.
+    /// Shortest time between two synchronisations that follow a push. 0 means no break.
     pub min_interval_secs: u64,
     /// Sent with each synchronisation, for example to keep the service from starting CI jobs.
     pub push_options: &'static [&'static str],
@@ -214,19 +215,17 @@ pub trait Provider: Send + Sync {
     fn descriptor(&self) -> &'static Descriptor;
 
     fn pacing(&self) -> Pacing {
-        let (after_push, min_interval_secs) = match self.descriptor().kind {
-            // Every synchronisation publishes events or transactions that stay forever.
-            Kind::Decentralized => (false, 600),
-            Kind::Hosted => (true, 60),
-            // Every synchronisation uploads the whole repository.
-            Kind::Storage => (true, 600),
-            Kind::Helper => (true, 0),
-        };
         Pacing {
-            after_push,
-            min_interval_secs,
+            after_push: true,
+            min_interval_secs: 0,
             push_options: &[],
         }
+    }
+
+    /// Another repository that the service overwrites with what it receives, as
+    /// [`RemoteUrl::identity`] writes it.
+    fn replicates_to(&self, _url: &RemoteUrl) -> Option<String> {
+        None
     }
 
     fn matches(&self, url: &RemoteUrl) -> bool {

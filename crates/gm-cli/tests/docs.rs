@@ -168,7 +168,7 @@ fn provider_tables_are_current() {
         }
         let _ = match (pace.after_push, pace.min_interval_secs) {
             (false, _) => writeln!(o, "- Synchronised only by `gmulti sync`, not after each push"),
-            (true, 0) => writeln!(o, "- Synchronised after each push"),
+            (true, 0) => Ok(()),
             (true, s) => writeln!(o, "- Synchronised after a push, at most once in {s} seconds"),
         };
         for n in d.notes {
