@@ -554,6 +554,17 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
     env
 }
 
+pub const KEY_LOCKED: &str = "a passphrase protects the key, and nothing on this computer has unlocked it: start `ssh-agent` in your terminal, unlock the key there with the official program (for Radicle `rad auth`), and run the command again in the same terminal";
+
+/// Whether a tool failed because it cannot use its own key. Radicle says so in three ways, one of
+/// which looks like a failed connection.
+pub fn key_is_locked(message: &str) -> bool {
+    let s = message.to_ascii_lowercase();
+    s.contains("a passphrase is required to read")
+        || s.contains("error connecting to ssh-agent")
+        || (s.contains("error: identity ") && s.contains(" not found in agent"))
+}
+
 /// Maps Git's English messages to a stable code.
 pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
     let s = stderr.to_ascii_lowercase();
@@ -579,6 +590,8 @@ pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
             ErrorCode::GitFailed,
             Some("there is no local branch, tag or commit with this name; see `gm branch --all` and `gm tag`"),
         )
+    } else if key_is_locked(stderr) {
+        (ErrorCode::AuthRequired, Some(KEY_LOCKED))
     } else if crate::http::out_of_reach(stderr) {
         (ErrorCode::Network, Some(crate::http::OUT_OF_REACH))
     } else if has(&[
@@ -699,6 +712,15 @@ mod tests {
             (
                 "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
                 ErrorCode::AuthFailed,
+            ),
+            // Both printed by git-remote-rad 1.12.0.
+            (
+                "error: error connecting to ssh-agent: Unable to read environment variable 'SSH_AUTH_SOCK': environment variable not found\nerror: failed to push some refs to 'rad://z1/z6Mk'",
+                ErrorCode::AuthRequired,
+            ),
+            (
+                "error: Identity z6Mk not found in agent.\nerror: failed to push some refs to 'rad://z1/z6Mk'",
+                ErrorCode::AuthRequired,
             ),
             (" ! [rejected] main -> main (stale info)", ErrorCode::RemoteChanged),
             (

@@ -14,8 +14,9 @@ It is written in Rust, has no GUI, and is made for one user on Linux. Windows wa
 
 ## Status
 
-Version 0.1. Every feature that the 17 providers allow is implemented. **None was tested by writing to a real account.**
-Some were tested with the real programs on an isolated computer, others only against substitutes.
+Version 0.1. Every feature that the 17 providers allow is implemented. In December 2026 pushes, copies and
+restores were tested with real accounts at ten of them. What is left was tested with the real programs on an
+isolated computer, or only against substitutes.
 [docs/PROVIDERS.md](docs/PROVIDERS.md) lists for each feature whether it exists and, separately, how it was tested.
 
 `gmulti provider setup <ID>` shows what a provider still needs. `gmulti provider verify <ID>` tests it with the real

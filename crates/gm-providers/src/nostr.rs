@@ -32,7 +32,7 @@ static D: Descriptor = Descriptor {
     name: "ngit / Nostr / GRASP",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: true,
@@ -62,17 +62,17 @@ static D: Descriptor = Descriptor {
             Feature::SERVICE.note("asks the relays of ngit, or those in the Git settings nostr.relay-default-set and nostr.grasp-default-set")
         }
         Capability::Visibility => {
-            Feature::TOOL.note("a repository is private when its announcement says so and its servers refuse strangers")
+            Feature::SERVICE.note("a repository is private when its announcement says so and its servers refuse strangers")
         }
-        Capability::RepoCreate => Feature::TOOL.note("publishes the announcement with `ngit init`, but no commits"),
+        Capability::RepoCreate => Feature::SERVICE.note("publishes the announcement with `ngit init`, but no commits"),
         Capability::Clone
         | Capability::Fetch
         | Capability::Push
-        | Capability::ForcePush
         | Capability::BranchCreate
-        | Capability::BranchDelete
         | Capability::Tags
-        | Capability::Restore => Feature::TOOL,
+        | Capability::Restore => Feature::SERVICE,
+        // Nobody can take anything back from a permanent network, so this was not tried there.
+        Capability::ForcePush | Capability::BranchDelete => Feature::TOOL,
         Capability::PrivateRepos => Feature::TOOL.note(
             "needs a server with GRASP-08 in the Git setting nostr.grasp-default-set; whoever runs it can read everything",
         ),

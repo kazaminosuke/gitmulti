@@ -16,7 +16,7 @@ static D: Descriptor = Descriptor {
     name: "GitHub",
     kind: Kind::Hosted,
     maturity: Maturity::Stable,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: true,
     public_only: false,
     permanent: false,
@@ -35,13 +35,12 @@ static D: Descriptor = Descriptor {
         note: "GitHub blocks files above 100 MiB and pushes above 2 GiB; larger files need Git LFS",
     },
     features: |c| match c {
-        Capability::AuthStatus => Feature::TOOL,
-        Capability::Clone | Capability::Fetch => Feature::SERVICE.note("checked with public repositories"),
         Capability::Login => Feature::MOCK
             .note("starts `gh auth login`, or gives a token from standard input to `gh`, which keeps the credential"),
         Capability::Logout => Feature::MOCK.note("`gh auth logout` for the active account"),
         Capability::IdentityCreate | Capability::IdentityExport | Capability::IdentityImport => SERVER_ACCOUNT,
-        _ => Feature::MOCK,
+        Capability::Lfs => Feature::MOCK,
+        _ => Feature::SERVICE,
     },
     notes: &[
         "A backup repository on GitHub runs the workflows that it receives. Turn Actions off in its settings.",

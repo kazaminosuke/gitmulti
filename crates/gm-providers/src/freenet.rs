@@ -8,7 +8,7 @@ static D: Descriptor = Descriptor {
     name: "Freenet Git",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::LocalRoundTrip,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: true,
     permanent: true,
@@ -35,18 +35,19 @@ static D: Descriptor = Descriptor {
         | Capability::Identities
         | Capability::IdentityCreate
         | Capability::IdentityExport
-        | Capability::IdentityImport
-        | Capability::RepoCreate
+        | Capability::IdentityImport => Feature::TOOL,
+        Capability::RepoCreate
         | Capability::RepoList
         | Capability::RepoInfo
         | Capability::Visibility
         | Capability::Clone
         | Capability::Fetch
         | Capability::Push
-        | Capability::ForcePush
+        | Capability::BranchCreate
         | Capability::Tags
-        | Capability::Restore => Feature::TOOL,
-        Capability::BranchCreate => Feature::TOOL,
+        | Capability::Restore => Feature::SERVICE,
+        // Nobody can take anything back from a permanent network, so this was not tried there.
+        Capability::ForcePush => Feature::TOOL,
         Capability::BranchDelete => Feature::impossible(
             "git-remote-freenet 0.1.28 refuses to delete a ref, because the contract that holds the refs has no such operation",
         ),

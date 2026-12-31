@@ -82,7 +82,7 @@ fn provider_tables_are_current() {
          | tool | Seen to work with the real programs on an isolated computer. |\n\
          | mock | Tested against a substitute that answers like the documentation or the source code says. |\n\
          | untested | No test at all. |\n\n\
-         Nothing was written to a real service. `gmulti provider verify` does that with a test repository of yours, and \
+         \"service\" means a real account in December 2026. `gmulti provider verify` repeats the test with a test repository of yours, and \
          `gmulti provider info` then shows the result.\n",
     );
     let count = |f: &dyn Fn(Feature) -> bool| -> usize {
@@ -126,6 +126,7 @@ fn provider_tables_are_current() {
             "experimental"
         };
         let source = match d.evidence {
+            Evidence::ServiceRoundTrip => "a round trip with the real service",
             Evidence::LocalRoundTrip => "a round trip with the real programs",
             Evidence::ToolRun => "the real program or public API",
             Evidence::SourceRead => "the source code",

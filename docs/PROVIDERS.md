@@ -18,7 +18,7 @@ Two questions are answered separately: what gm can do, and how that was tested.
 | mock | Tested against a substitute that answers like the documentation or the source code says. |
 | untested | No test at all. |
 
-Nothing was written to a real service. `gmulti provider verify` does that with a test repository of yours, and `gmulti provider info` then shows the result.
+"service" means a real account in December 2026. `gmulti provider verify` repeats the test with a test repository of yours, and `gmulti provider info` then shows the result.
 
 | Implementation | Features |
 | --- | --- |
@@ -29,28 +29,28 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 
 | Implemented and checked with | Features |
 | --- | --- |
-| service | 25 |
-| tool | 122 |
-| mock | 155 |
+| service | 139 |
+| tool | 91 |
+| mock | 72 |
 | untested | 0 |
 
 ## Overview
 
 | ID | Name | Kind | On by default | Maturity | Public only | Written from |
 | --- | --- | --- | --- | --- | --- | --- |
-| `github` | [GitHub](https://github.com) | hosted | yes | stable | no | the real program or public API |
-| `gitgud` | [GitGud](https://gitgud.io) | hosted | yes | stable | no | the real program or public API |
+| `github` | [GitHub](https://github.com) | hosted | yes | stable | no | a round trip with the real service |
+| `gitgud` | [GitGud](https://gitgud.io) | hosted | yes | stable | no | a round trip with the real service |
 | `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | the real program or public API |
-| `rebasely` | [Rebasely](https://rebasely.com) | hosted | no | experimental | no | the documentation |
+| `rebasely` | [Rebasely](https://rebasely.com) | hosted | no | experimental | no | a round trip with the real service |
 | `gitly` | [Gitly](https://gitly.org) | hosted | no | experimental | no | the source code |
-| `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | the real program or public API |
-| `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | the real program or public API |
-| `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | no | the real program or public API |
+| `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | a round trip with the real service |
+| `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | a round trip with the real service |
+| `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | no | a round trip with the real service |
 | `radicle` | [Radicle](https://radicle.dev) | decentralised | no | experimental | no | a round trip with the real programs |
-| `twigpine` | [Twigpine (formerly Gitlawb)](https://twigpine.com) | decentralised | no | experimental | no | the real program or public API |
-| `iris` | [Iris Git / Hashtree](https://git.iris.to) | decentralised | no | experimental | no | a round trip with the real programs |
-| `freenet` | [Freenet Git](https://freenet.org) | decentralised | no | experimental | yes | a round trip with the real programs |
-| `keybase` | [Keybase Git](https://keybase.io) | hosted | no | experimental | no | the source code |
+| `twigpine` | [Twigpine (formerly Gitlawb)](https://twigpine.com) | decentralised | no | experimental | no | a round trip with the real service |
+| `iris` | [Iris Git / Hashtree](https://git.iris.to) | decentralised | no | experimental | no | a round trip with the real service |
+| `freenet` | [Freenet Git](https://freenet.org) | decentralised | no | experimental | yes | a round trip with the real service |
+| `keybase` | [Keybase Git](https://keybase.io) | hosted | no | experimental | no | a round trip with the real service |
 | `rclone` | [rclone storage (crypt)](https://rclone.org/crypt/) | storage | yes | stable | no | a round trip with the real programs |
 | `filebase` | [Filebase and other hosted IPFS storage](https://filebase.com) | storage | no | experimental | no | the documentation |
 | `gitflow` | [GitFlow Cloud](https://gitflow.cloud) | hosted | no | experimental | no | the documentation |
@@ -62,19 +62,19 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 
 | ID | auth_status | login | logout | identities | identity_create | identity_export | identity_import |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `github` | tool | mock | mock | mock | - | - | - |
-| `gitgud` | mock | mock | mock | mock | - | - | - |
+| `github` | service | mock | mock | service | - | - | - |
+| `gitgud` | service | mock | mock | service | - | - | - |
 | `gitmoap` | mock | mock | mock | mock | - | - | - |
-| `rebasely` | mock | mock | mock | mock | - | - | - |
+| `rebasely` | service | mock | mock | service | - | - | - |
 | `gitly` | mock | mock | mock | mock | - | - | - |
 | `smolforge` | service | mock | mock | service | - | - | - |
-| `tangled` | mock | mock | mock | mock | - | - | - |
+| `tangled` | service | mock | mock | service | - | - | - |
 | `nostr` | tool | mock | tool | tool | tool | tool | tool |
 | `radicle` | tool | mock | - | tool | tool | tool | tool |
-| `twigpine` | tool | mock | - | tool | tool | tool | tool |
+| `twigpine` | service | mock | - | service | tool | tool | tool |
 | `iris` | tool | - | - | tool | tool | tool | tool |
 | `freenet` | tool | - | - | tool | tool | tool | tool |
-| `keybase` | mock | mock | mock | mock | mock | - | - |
+| `keybase` | service | mock | mock | service | mock | - | - |
 | `rclone` | tool | mock | mock | tool | mock | tool | tool |
 | `filebase` | tool | mock | - | tool | mock | tool | tool |
 | `gitflow` | mock | mock | mock | mock | - | - | - |
@@ -82,19 +82,19 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 
 | ID | repo_create | repo_list | repo_info | visibility | clone | fetch | push |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `github` | mock | mock | mock | mock | service | service | mock |
-| `gitgud` | mock | mock | service | service | service | service | mock |
+| `github` | service | service | service | service | service | service | service |
+| `gitgud` | service | service | service | service | service | service | service |
 | `gitmoap` | mock | mock | service | service | service | service | mock |
-| `rebasely` | mock | - | mock | mock | mock | mock | mock |
+| `rebasely` | service | - | service | service | service | service | service |
 | `gitly` | - | mock | mock | mock | mock | mock | mock |
-| `smolforge` | mock | service | service | service | service | service | mock |
-| `tangled` | mock | service | service | service | service | service | mock |
-| `nostr` | tool | service | service | tool | tool | tool | tool |
+| `smolforge` | service | service | service | service | service | service | service |
+| `tangled` | service | service | service | service | service | service | service |
+| `nostr` | service | service | service | service | service | service | service |
 | `radicle` | tool | tool | tool | tool | tool | tool | tool |
-| `twigpine` | mock | mock | mock | mock | mock | mock | mock |
-| `iris` | tool | tool | tool | tool | tool | tool | tool |
-| `freenet` | tool | tool | tool | tool | tool | tool | tool |
-| `keybase` | mock | mock | mock | mock | mock | mock | mock |
+| `twigpine` | service | service | service | service | service | service | service |
+| `iris` | service | service | service | service | service | service | service |
+| `freenet` | service | service | service | service | service | service | service |
+| `keybase` | service | service | service | service | service | service | service |
 | `rclone` | tool | tool | tool | tool | tool | tool | tool |
 | `filebase` | tool | tool | tool | tool | tool | tool | tool |
 | `gitflow` | - | - | mock | mock | mock | mock | mock |
@@ -102,19 +102,19 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 
 | ID | force_push | branch_create | branch_delete | tags | private_repos | lfs | restore |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `github` | mock | mock | mock | mock | mock | mock | mock |
-| `gitgud` | mock | mock | mock | mock | mock | mock | mock |
+| `github` | service | service | service | service | service | mock | service |
+| `gitgud` | service | service | service | service | service | mock | service |
 | `gitmoap` | mock | mock | mock | mock | mock | - | mock |
-| `rebasely` | mock | mock | mock | mock | mock | - | mock |
+| `rebasely` | service | service | service | service | service | - | service |
 | `gitly` | mock | mock | mock | mock | mock | mock | mock |
-| `smolforge` | mock | mock | mock | mock | mock | mock | mock |
-| `tangled` | mock | mock | mock | mock | mock | mock | mock |
-| `nostr` | tool | tool | tool | tool | tool | - | tool |
+| `smolforge` | service | service | service | service | service | mock | service |
+| `tangled` | service | service | service | service | service | mock | service |
+| `nostr` | tool | service | tool | service | tool | - | service |
 | `radicle` | tool | tool | tool | tool | - | - | tool |
-| `twigpine` | mock | mock | mock | mock | mock | - | mock |
-| `iris` | tool | tool | tool | tool | tool | - | tool |
-| `freenet` | tool | tool | - | tool | - | - | tool |
-| `keybase` | mock | mock | mock | mock | mock | mock | mock |
+| `twigpine` | service | service | service | service | service | - | service |
+| `iris` | tool | service | tool | service | tool | - | service |
+| `freenet` | tool | service | - | service | - | - | service |
+| `keybase` | service | service | service | service | service | mock | service |
 | `rclone` | tool | tool | tool | tool | tool | tool | tool |
 | `filebase` | tool | tool | tool | tool | tool | tool | tool |
 | `gitflow` | mock | mock | mock | mock | mock | mock | mock |
@@ -134,7 +134,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Commits removed by a force push stay reachable by their ID and through pull requests until GitHub support removes them.
 - `login`: starts `gh auth login`, or gives a token from standard input to `gh`, which keeps the credential
 - `logout`: `gh auth logout` for the active account
-- `clone`, `fetch`: checked with public repositories
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 
 ### GitGud (`gitgud`)
@@ -145,7 +144,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - SSH uses the host ssh.gitgud.io.
 - GitGud's terms forbid spam and automated posting. gm sends `ci.skip` with each synchronisation, never repeats an unchanged one and waits when the server asks for it.
 - `logout`: removes the token from this computer; revoke it on the website too
-- `repo_info`, `visibility`, `clone`, `fetch`: checked with public repositories
 - `force_push`: GitLab protects the default branch by default; allow force pushes in the project's settings
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 
@@ -157,7 +155,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: the Free plan includes 5 GiB in total and 60 pushes per minute, according to the documentation
 - Repository names must include the group: GROUP/NAME.
 - No SSH access.
-- No operation that needs an account was tested with the service.
+- Its terms forbid the use as a backup target for something unrelated to a project there. Whether a copy of a project counts is not clear, so ask the service first; no repository was created there for a test.
 - `logout`: removes the token from this computer; revoke it on the website too
 - `repo_info`, `visibility`, `clone`, `fetch`: checked with public repositories
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
@@ -204,7 +202,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - `login`: starts `sf auth login`; `sf` keeps the session, and gm stores nothing
 - `logout`: `sf auth logout`, which also revokes the Git credentials that `sf` made
 - `repo_create`: in the own account; `sf` has no command that creates a repository in an organisation
-- `repo_info`, `visibility`, `clone`, `fetch`: checked with a public repository
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 
 ### Tangled (`tangled`)

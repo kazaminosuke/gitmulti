@@ -31,6 +31,8 @@ pub enum Maturity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Evidence {
+    /// Round trip with the real service, with an account that exists for it.
+    ServiceRoundTrip,
     /// Round trip with the real tool in an isolated environment.
     LocalRoundTrip,
     /// The real tool or public API was run, but nothing was written to the service.

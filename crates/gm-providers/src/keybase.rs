@@ -8,7 +8,7 @@ static D: Descriptor = Descriptor {
     name: "Keybase Git",
     kind: Kind::Hosted,
     maturity: Maturity::Experimental,
-    evidence: Evidence::SourceRead,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: false,
@@ -34,8 +34,9 @@ static D: Descriptor = Descriptor {
         Capability::IdentityExport | Capability::IdentityImport => Feature::impossible(
             "a device key never leaves its device; make a recovery key with `keybase paperkey` and enter it during `gm auth login keybase`",
         ),
-        Capability::PrivateRepos => Feature::MOCK.note("every repository is end-to-end encrypted"),
-        _ => Feature::MOCK,
+        Capability::PrivateRepos => Feature::SERVICE.note("every repository is end-to-end encrypted"),
+        Capability::Logout | Capability::Lfs => Feature::MOCK,
+        _ => Feature::SERVICE,
     },
     notes: &[
         "gm cannot tell whether the servers have the data: the local Keybase program answers for them.",

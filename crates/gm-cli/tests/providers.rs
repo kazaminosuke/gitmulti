@@ -285,8 +285,16 @@ fn iris() {
     assert!(!r.stdout.contains("a1a1a1") && !r.stderr.contains("a1a1a1"));
     r.fails(2, "invalid_url");
     // A second repository with the name would replace the first one.
-    w.s.gm(&["repo", "create", NAME, "--provider", "iris", "--public"])
-        .fails(1, "rejected");
+    let create = ["repo", "create", NAME, "--provider", "iris", "--public"];
+    w.s.gm(&create).fails(1, "rejected");
+    // What an interrupted run leaves there is finished.
+    let left = w.srv.join("npub1abc/started");
+    w.s.git(&["init", "-q", "--bare", &left.to_string_lossy()]);
+    w.s.git(&["push", "-q", &left.to_string_lossy(), "HEAD:refs/heads/gmulti-create"]);
+    let create = ["repo", "create", "started", "--provider", "iris", "--public"];
+    w.s.gm(&create).ok();
+    assert_eq!(w.s.git(&["ls-remote", &left.to_string_lossy()]), "");
+    w.s.gm(&create).fails(1, "rejected");
 }
 
 #[test]

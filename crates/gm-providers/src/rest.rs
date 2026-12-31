@@ -57,6 +57,18 @@ const fn hosted(c: Capability) -> Feature {
         _ => Feature::MOCK,
     }
 }
+/// The same, for the services where `gmulti provider verify` ran with a real account.
+const fn seen(c: Capability) -> Feature {
+    match c {
+        Capability::IdentityCreate
+        | Capability::IdentityExport
+        | Capability::IdentityImport
+        | Capability::Login
+        | Capability::Logout
+        | Capability::Lfs => hosted(c),
+        _ => Feature::SERVICE,
+    }
+}
 const READ: Feature = Feature::SERVICE.note("checked with public repositories");
 const NO_LFS_THERE: Feature = Feature::impossible("the service's documentation says that Git LFS is not supported");
 
@@ -65,7 +77,7 @@ static GITGUD: Descriptor = Descriptor {
     name: "GitGud",
     kind: Kind::Hosted,
     maturity: Maturity::Stable,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: true,
     public_only: false,
     permanent: false,
@@ -81,10 +93,9 @@ static GITGUD: Descriptor = Descriptor {
     }),
     limits: no_limit("no limit is published in the API; check the project settings"),
     features: |c| match c {
-        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
-        Capability::ForcePush => Feature::MOCK
+        Capability::ForcePush => Feature::SERVICE
             .note("GitLab protects the default branch by default; allow force pushes in the project's settings"),
-        _ => hosted(c),
+        _ => seen(c),
     },
     notes: &[
         "SSH uses the host ssh.gitgud.io.",
@@ -125,7 +136,7 @@ static GITMOAP: Descriptor = Descriptor {
     notes: &[
         "Repository names must include the group: GROUP/NAME.",
         "No SSH access.",
-        "No operation that needs an account was tested with the service.",
+        "Its terms forbid the use as a backup target for something unrelated to a project there. Whether a copy of a project counts is not clear, so ask the service first; no repository was created there for a test.",
     ],
 };
 
@@ -134,7 +145,7 @@ static REBASELY: Descriptor = Descriptor {
     name: "Rebasely",
     kind: Kind::Hosted,
     maturity: Maturity::Experimental,
-    evidence: Evidence::DocsOnly,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: false,
@@ -157,13 +168,13 @@ static REBASELY: Descriptor = Descriptor {
     features: |c| {
         match c {
         Capability::RepoCreate => {
-            Feature::MOCK.note("new repositories are private; for a public one gm asks for it, and an owner has to approve that on the website")
+            Feature::SERVICE.note("new repositories are private; for a public one gm asks for it, and an owner has to approve that on the website")
         }
         Capability::RepoList => Feature::impossible(
             "neither the REST API nor the MCP server has a request that lists repositories; the website shows them",
         ),
         Capability::Lfs => NO_LFS_THERE,
-        _ => hosted(c),
+        _ => seen(c),
     }
     },
     notes: &[

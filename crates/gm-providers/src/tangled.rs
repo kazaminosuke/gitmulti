@@ -21,7 +21,7 @@ static D: Descriptor = Descriptor {
     name: "Tangled",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: false,
@@ -39,25 +39,15 @@ static D: Descriptor = Descriptor {
     limits: limits("depends on the knot that hosts the repository"),
     features: |c| {
         match c {
-        Capability::RepoList | Capability::Visibility | Capability::Clone | Capability::Fetch => Feature::SERVICE,
-        Capability::RepoInfo => Feature::SERVICE,
-        Capability::AuthStatus
-        | Capability::Identities
-        | Capability::Logout
-        | Capability::RepoCreate
-        | Capability::Push
-        | Capability::ForcePush
-        | Capability::BranchCreate
-        | Capability::BranchDelete
-        | Capability::Tags
-        | Capability::Restore => Feature::MOCK,
+        Capability::Logout => Feature::MOCK,
         Capability::Login => Feature::MOCK.note("starts `tangled auth login`, which opens your browser"),
         Capability::IdentityCreate | Capability::IdentityExport | Capability::IdentityImport => ACCOUNT,
-        Capability::PrivateRepos => Feature::MOCK.note(
+        Capability::PrivateRepos => Feature::SERVICE.note(
             "their address names the knot, because tangled.org does not show them even to their owner; the guarantee depends on the knot",
         ),
         Capability::Lfs => Feature::MOCK
             .note("knots have an LFS server, tangled.org only forwards Git: use the address of the knot or SSH"),
+        _ => Feature::SERVICE,
     }
     },
     notes: &[

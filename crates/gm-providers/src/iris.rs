@@ -3,6 +3,9 @@ use async_trait::async_trait;
 
 pub struct Iris;
 
+/// Exists only while gm creates a repository.
+const MARK: &str = "refs/heads/gmulti-create";
+
 /// The end of an address whose content only the owner's key opens.
 const PRIVATE: &str = "#private";
 
@@ -13,7 +16,7 @@ static D: Descriptor = Descriptor {
     name: "Iris Git / Hashtree",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::LocalRoundTrip,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: true,
@@ -32,19 +35,19 @@ static D: Descriptor = Descriptor {
         | Capability::Identities
         | Capability::IdentityCreate
         | Capability::IdentityExport
-        | Capability::IdentityImport
-        | Capability::RepoList
+        | Capability::IdentityImport => Feature::TOOL,
+        Capability::RepoList
         | Capability::RepoInfo
         | Capability::Visibility
         | Capability::Clone
         | Capability::Fetch
         | Capability::Push
-        | Capability::ForcePush
         | Capability::BranchCreate
-        | Capability::BranchDelete
         | Capability::Tags
-        | Capability::Restore => Feature::TOOL,
-        Capability::RepoCreate => Feature::TOOL.note("publishes a repository without branches"),
+        | Capability::Restore => Feature::SERVICE,
+        // Nobody can take anything back from a permanent network, so this was not tried there.
+        Capability::ForcePush | Capability::BranchDelete => Feature::TOOL,
+        Capability::RepoCreate => Feature::SERVICE.note("publishes a repository without branches"),
         Capability::Login => Feature::impossible(
             "there is no session: a key is the account; use `gm account create iris` or `gm account import iris`",
         ),
@@ -201,14 +204,11 @@ impl Provider for Iris {
         })?;
         let address = format!("htree://{me}/{name}");
         let url = format!("{address}{mark}");
-        if self
+        let listed = self
             .list_repos(ctx, usize::MAX)
             .await?
             .iter()
-            .any(|x| x.clone_url.as_deref() == Some(&address))
-        {
-            return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
-        }
+            .any(|x| x.clone_url.as_deref() == Some(&address));
         // Git cannot read an address before something was published there. A branch that goes
         // away again leaves an empty repository.
         let (_work, mut git) = gm_core::git::Git::scratch(ctx).await?;
@@ -217,15 +217,19 @@ impl Provider for Iris {
                 .with_env(&format!("GIT_{who}_NAME"), "gmulti")
                 .with_env(&format!("GIT_{who}_EMAIL"), "gmulti@example.invalid");
         }
-        if git.ls_remote(&url).await.is_ok() {
+        let there = git.ls_remote(&url).await.ok();
+        // An interrupted run leaves only its own branch, and this run finishes the work.
+        let started = there.as_ref().is_some_and(|r| r.len() == 1 && r.contains_key(MARK));
+        if !started && (listed || there.is_some()) {
             return Err(GmError::new(ErrorCode::Rejected, "the repository already exists").target(url));
         }
         let tree = git.ok(["hash-object", "-t", "tree", "-w", "--stdin"]).await?;
         let commit = git.ok(["commit-tree", "-m", "Create the repository", &tree]).await?;
-        for spec in [
-            format!("{commit}:refs/heads/gmulti-create"),
-            ":refs/heads/gmulti-create".into(),
-        ] {
+        let mut specs = vec![format!("{commit}:{MARK}"), format!(":{MARK}")];
+        if started {
+            specs.remove(0);
+        }
+        for spec in specs {
             let out = git
                 .push()
                 .args(["--no-verify", "--", &url, &spec])

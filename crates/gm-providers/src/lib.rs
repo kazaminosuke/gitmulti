@@ -129,9 +129,16 @@ fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
     } else {
         out.stderr.clone()
     };
+    failure(d, what, stderr)
+}
+
+fn failure(d: &Descriptor, what: &str, stderr: String) -> GmError {
     let lower = stderr.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|n| lower.contains(n));
-    let code = if gm_core::http::out_of_reach(&stderr) || has(&["timed out", "must be running"]) {
+    let locked = gm_core::git::key_is_locked(&stderr);
+    let code = if locked {
+        ErrorCode::AuthRequired
+    } else if gm_core::http::out_of_reach(&stderr) || has(&["timed out", "must be running"]) {
         // First, because a tool that reaches nobody often also says that it is not logged in.
         ErrorCode::Network
     } else if has(&[
@@ -156,6 +163,7 @@ fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
         .cause(stderr)
         .target(d.id);
     match code {
+        ErrorCode::AuthRequired if locked => e.hint(gm_core::git::KEY_LOCKED),
         ErrorCode::AuthRequired => e.hint(format!("`gm provider setup {}` shows what is missing", d.id)),
         // Many of these tools talk to a program on the same computer.
         ErrorCode::Network => e.hint(format!(
@@ -393,6 +401,24 @@ fn check_repo_name(name: &str) -> Result<(Option<&str>, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Printed by `rad init` 1.12.0. The warning alone looks like a network failure.
+    #[test]
+    fn a_locked_key_is_no_network_failure() {
+        let warning = "! Warning: Failed to connect to ssh-agent: Unable to read environment variable 'SSH_AUTH_SOCK': environment variable not found. Falling back to passphrase prompt.";
+        let error = "\u{2717} Error: A passphrase is required to read your Radicle key. Unable to continue.";
+        assert!(gm_core::http::out_of_reach(warning));
+        let all = registry();
+        let d = all
+            .0
+            .iter()
+            .map(|p| p.descriptor())
+            .find(|d| d.id == "radicle")
+            .unwrap();
+        let e = failure(d, "create the repository", format!("{warning}\n{error}"));
+        assert_eq!(e.code, ErrorCode::AuthRequired);
+        assert!(e.hint.unwrap().contains("rad auth"));
+    }
 
     #[test]
     fn descriptors_are_consistent() {

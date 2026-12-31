@@ -16,14 +16,13 @@ pub struct SmolForge;
 const SITE: &str = "https://forge.smol.ai";
 /// The user's variables and settings could otherwise send a request to another server.
 const BASE: &str = "--base-url=https://forge.smol.ai";
-const READ: Feature = Feature::SERVICE.note("checked with a public repository");
 
 static D: Descriptor = Descriptor {
     id: "smolforge",
     name: "SmolForge",
     kind: Kind::Hosted,
     maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: false,
@@ -40,19 +39,17 @@ static D: Descriptor = Descriptor {
         note: "the documentation states 500 MiB per push",
     },
     features: |c| match c {
-        Capability::AuthStatus | Capability::Identities | Capability::RepoList => Feature::SERVICE,
-        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
         Capability::Login => {
             Feature::MOCK.note("starts `sf auth login`; `sf` keeps the session, and gm stores nothing")
         }
         Capability::Logout => {
             Feature::MOCK.note("`sf auth logout`, which also revokes the Git credentials that `sf` made")
         }
-        Capability::RepoCreate => {
-            Feature::MOCK.note("in the own account; `sf` has no command that creates a repository in an organisation")
-        }
+        Capability::RepoCreate => Feature::SERVICE
+            .note("in the own account; `sf` has no command that creates a repository in an organisation"),
         Capability::IdentityCreate | Capability::IdentityExport | Capability::IdentityImport => SERVER_ACCOUNT,
-        _ => Feature::MOCK,
+        Capability::Lfs => Feature::MOCK,
+        _ => Feature::SERVICE,
     },
     notes: &[
         "The service calls itself a preview; do not keep the only copy there.",

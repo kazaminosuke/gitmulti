@@ -12,7 +12,7 @@ static D: Descriptor = Descriptor {
     name: "Twigpine (formerly Gitlawb)",
     kind: Kind::Decentralized,
     maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: false,
@@ -30,25 +30,12 @@ static D: Descriptor = Descriptor {
     token: None,
     limits: limits("depends on the node"),
     features: |c| match c {
-        Capability::AuthStatus
-        | Capability::Identities
-        | Capability::IdentityCreate
-        | Capability::IdentityExport
-        | Capability::IdentityImport => Feature::TOOL,
+        Capability::IdentityCreate | Capability::IdentityExport | Capability::IdentityImport => Feature::TOOL,
         Capability::Login => Feature::MOCK.note("registers your identity at the node"),
-        Capability::RepoList | Capability::RepoInfo | Capability::Visibility => Feature::MOCK,
-        Capability::RepoCreate
-        | Capability::Clone
-        | Capability::Fetch
-        | Capability::Push
-        | Capability::ForcePush
-        | Capability::BranchCreate
-        | Capability::BranchDelete
-        | Capability::Tags
-        | Capability::Restore => Feature::MOCK,
-        Capability::PrivateRepos => Feature::MOCK.note("the operator of the node can read the data"),
+        Capability::PrivateRepos => Feature::SERVICE.note("the operator of the node can read the data"),
         Capability::Logout => KEY_IS_ACCOUNT,
         Capability::Lfs => NO_LFS,
+        _ => Feature::SERVICE,
     },
     notes: &[
         "Addresses with gitlawb:// need the old program git-remote-gitlawb; twigpine:// with the same path names the same repository.",
