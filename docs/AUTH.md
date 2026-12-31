@@ -7,7 +7,7 @@
 | GitGudなど、トークンを使うサービス | OSの資格情報ストア(gmultiが保存) | `gmulti auth logout <provider>` |
 | GitHub、Tangled、Keybase、ngit | それぞれの公式ツール | `gmulti auth logout <provider>`(公式ツールのログアウトを実行) |
 | rclone | rclone.conf | `gmulti account use rclone <remote>` の後に `gmulti auth logout rclone`。対応するストレージだけ |
-| Radicle、Hashtree、Freenet、Gitopiaなど | それぞれの公式ツール | ない。鍵そのものがアカウントのため |
+| Radicle、Hashtree、Freenet、Twigpine | それぞれの公式ツール | ない。鍵そのものがアカウントのため |
 | SSH鍵、Gitのcredential helper | これまでどおり | gmultiは関与しない |
 
 gmultiが、頼まれていないのにほかのツールの認証情報を変更・削除することはありません。既存のIdentityがある場合、
@@ -48,7 +48,7 @@ Gitへは、対象のホストに限って応答するcredential helper経由で
 | rclone cryptのパスワード | `rclone config file` が示すファイルを保管 | クラウド上のBundleを読めない |
 | Nostr(ngit) | `gmulti account export nostr` | そのnpubでは二度と更新できない |
 | Radicle | `gmulti account export radicle` とパスフレーズ | そのDIDのリポジトリを更新できない |
-| Hashtree(Iris)、Twigpine、Freenet、Gitopia、GOSH、Reticulum、IPFS | `gmulti account export <provider>` | 同上 |
+| Hashtree(Iris)、Twigpine、Freenet | `gmulti account export <provider>` | 同上 |
 | rclone | `gmulti account export rclone` | 上の「rclone crypt」と同じ |
 | Keybase | `keybase paperkey` で紙の鍵を追加 | 全端末を失うと暗号化リポジトリを読めない |
 

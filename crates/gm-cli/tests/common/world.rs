@@ -36,12 +36,10 @@ while read -r cmd rest; do case "$cmd" in
 esac; done
 "#;
 
-/// A helper that sends only refs which exist under their name, as those of Gitopia, GOSH,
-/// Reticulum and Keybase do.
+/// A helper that sends only refs which exist under their name, as the one of Keybase does.
 const BY_NAME: &str = r#"
 d=$(at "$2")
 [ -d "$d" ] || { echo "fatal: repository '$2' not found" >&2; exit 128; }
-case "$2" in gitopia:*) git config lfs.url "file://$d";; esac
 while read -r cmd rest; do case "$cmd" in
   capabilities) printf 'fetch\npush\n\n';;
   list) git ls-remote "$d" | while read -r oid name; do
@@ -81,34 +79,6 @@ case "$1" in
   smudge) oid=$(sed -n 's/^oid sha256://p'); f=$(p "$oid")
     [ -e "$store/$f" ] || put "$far/$f" "$store/$f" || exit 2; cat "$store/$f";;
   checkout) ;;
-  *) echo "unexpected: $*" >&2; exit 9;;
-esac
-"#;
-
-/// Content addresses are checksums of the content, and an IPNS name is a file with one of them.
-pub const IPFS: &str = r#"#!/bin/sh
-R=$HOME/ipfs; mkdir -p "$R/cid" "$R/name" "$R/key" "$R/mfs"
-sum() { (cd "$1" 2>/dev/null && find . -type f -exec sha256sum {} + -o -type d -print | LC_ALL=C sort || cat "$1") | sha256sum | cut -c1-50; }
-keep() { c=bafy$(sum "$1"); [ -e "$R/cid/$c" ] || cp -r "$1" "$R/cid/$c"; echo "$c"; }
-real() { case "$1" in /ipfs/*) echo "$R/cid/${1#/ipfs/}";; *) echo "$R/mfs$1";; esac; }
-need() { [ -e "$1" ] || { echo 'Error: no link named "x" under y: file does not exist' >&2; exit 1; }; }
-case "$1 $2" in
-  'version ') echo 'ipfs version 0.43.2';;
-  'key list') echo 'k51self self'; for k in "$R/key"/*; do [ -e "$k" ] && echo "$(cat "$k") $(basename "$k")"; done; exit 0;;
-  'key gen') [ -e "$R/key/$3" ] && { echo "Error: key with name '$3' already exists" >&2; exit 1; }
-    echo "k51$(echo "$3" | sha256sum | cut -c1-59)" | tee "$R/key/$3";;
-  'key export') cp "$R/key/$5" "$4";;
-  'key import') cat "$4" | tee "$R/key/$3";;
-  'name publish') k=$5; echo "${6#/ipfs/}" > "$R/name/$(cat "$R/key/${k#--key=}")"; echo ok;;
-  'name resolve') n=$R/name/${3#/ipns/}; [ -e "$n" ] || { echo 'Error: could not resolve name' >&2; exit 1; }; echo "/ipfs/$(cat "$n")";;
-  'get -o') f=$(real "$4"); need "$f"; cp -r "$f" "$3";;
-  'add '*) for a in "$@"; do last=$a; done; keep "$last";;
-  'files mkdir') mkdir -p "$R/mfs$4";;
-  'files cp') f=$(real "$4"); need "$f"; t=$(real "$5"); mkdir -p "$(dirname "$t")"; cp -r "$f" "$t";;
-  'files stat') f=$(real "$4"); need "$f"; keep "$f";;
-  'files rm') rm -r "$R/mfs$5";;
-  'pin add'|'pin rm') ;;
-  'swarm peers') echo 'Error: this command must be run in online mode' >&2; exit 1;;
   *) echo "unexpected: $*" >&2; exit 9;;
 esac
 "#;
@@ -284,19 +254,6 @@ impl World {
                     _ => (srv.join(&at).exists() && l == format!("GET /repos/{full}")).then_some(v),
                 }
             }),
-            "gerrithub" => w.api(id, move |l, srv, _| {
-                let at = format!("review.gerrithub.io/{full}");
-                let v = json!({ "id": e, "name": full });
-                match l {
-                    "GET /a/accounts/self" => Some(who.clone()),
-                    _ if l == format!("PUT /a/projects/{e}") => made(srv, &at, false, v),
-                    _ if !srv.join(&at).exists() => None,
-                    _ if l == format!("GET /projects/{e}") => Some(v),
-                    _ => l
-                        .starts_with("GET /a/projects/?n=")
-                        .then(|| json!({ full.clone(): { "id": e } })),
-                }
-            }),
             "gitly" => w.api(id, move |l, _, _| {
                 let v = json!({ "name": NAME, "full_name": full, "is_public": false,
                     "http_url": format!("https://gitly.org/{full}") });
@@ -331,8 +288,5 @@ impl World {
     pub fn rclone(&self) {
         let rest = FAKE_RCLONE.trim_start_matches("#!/bin/sh\n");
         self.script("rclone", &format!("{RCLONE_MORE}\n{rest}"));
-    }
-    pub fn ipfs(&self) {
-        self.s.tool("ipfs", IPFS);
     }
 }

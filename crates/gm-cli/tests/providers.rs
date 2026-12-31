@@ -116,10 +116,6 @@ fn rebasely() {
     hosted("rebasely", &[], &[]);
 }
 #[test]
-fn gerrithub() {
-    hosted("gerrithub", &["--public"], &[]);
-}
-#[test]
 fn gitly() {
     let (w, name) = World::hosted("gitly");
     w.make(&format!("gitly.org/{name}"), true);
@@ -188,24 +184,11 @@ fn rclone() {
     complete(&w, "rclone", &["--create", &format!("enc/{NAME}")], &[]);
 }
 #[test]
-fn rclone_git() {
-    let w = World::new("rclone-git");
-    w.rclone();
-    complete(&w, "rclone-git", &["--create", &format!("enc/{NAME}")], &[]);
-}
-#[test]
 fn filebase() {
     let w = World::new("filebase");
     w.rclone();
     complete(&w, "filebase", &["--create", &format!("enc/{NAME}")], &[]);
 }
-#[test]
-fn ipfs() {
-    let w = World::new("ipfs");
-    w.ipfs();
-    complete(&w, "ipfs", &["--create", NAME], &[]);
-}
-
 #[test]
 fn tangled() {
     let mut w = World::new("tangled");
@@ -349,89 +332,6 @@ fn keybase() {
   *) echo "unexpected $*" >&2; exit 9;; esac"#,
     );
     complete(&w, "keybase", &["--create", NAME], &[]);
-}
-
-#[test]
-fn reticulum() {
-    let w = World::new("reticulum");
-    w.helper_by_name("rns");
-    std::fs::create_dir(w.s.path("home/.rngit")).unwrap();
-    std::fs::write(w.s.path("home/.rngit/client_identity"), [7; 64]).unwrap();
-    w.script(
-        "rngit",
-        r#"case "$1" in
-  --print-identity) echo 'Git Peer Identity : <0123456789abcdef0123456789abcdef>';;
-  create) [ -d "$(at "$2")" ] && { echo 'Repository already exists' >&2; exit 1; }; mk "$2";;
-  *) echo "unexpected $*" >&2; exit 9;; esac"#,
-    );
-    // The protocol does not say who may read a repository.
-    let name = format!("{}/pub/{NAME}", "ab".repeat(16));
-    complete(&w, "reticulum", &["--create", &name], &["visibility"]);
-}
-
-#[test]
-fn gitopia() {
-    let w = World::new("gitopia");
-    w.helper_by_name("gitopia");
-    w.s.git(&["config", "--global", "gitopia.key", "dev"]);
-    // It writes most answers to standard error and always ends with 0.
-    w.script(
-        "git-gitopia",
-        r#"case "$2" in
-  list) printf '[{"name":"dev","address":"gitopia1abc"}]Done\n';;
-  export) read -r p; [ ${#p} -ge 8 ] || exit 0; printf -- '-----BEGIN TENDERMINT PRIVATE KEY-----\nx\n-----END TENDERMINT PRIVATE KEY-----\n' >&2; echo Done;;
-esac"#,
-    );
-    w.script(
-        "gitopiad",
-        r#"case "$1 $2 $3" in
-  'keys import gm') grep -q BEGIN "$4" || exit 1;;
-  'tx gitopia create-repository') while [ "$1" != -- ]; do shift; done
-    mk "$3/$2"; touch "$HOME/pending"; echo '{"code":0,"txhash":"AB"}';;
-  'query tx AB') [ -e "$HOME/pending" ] && { rm "$HOME/pending"; echo 'Error: tx (AB) not found' >&2; exit 1; }; echo '{"code":0}';;
-  'query gitopia list-repository') printf '{"Repository":['; s=
-    for d in "$FAKE_SRV"/gitopia1abc/*; do [ -d "$d" ] && printf '%s{"name":"%s","owner":{"id":"gitopia1abc"},"defaultBranch":"master"}' "$s" "$(basename "$d")" && s=,; done
-    echo '],"pagination":{"next_key":null}}';;
-  *) echo "unexpected $*" >&2; exit 9;; esac"#,
-    );
-    complete(&w, "gitopia", &["--create", NAME], &[]);
-}
-
-#[test]
-fn gosh() {
-    let w = World::new("gosh");
-    w.helper_by_name("gosh");
-    let root = "0:80edc82896a1317b75a38952745e1746ca2dc9385bc7727ddddf05ec4d05045c";
-    // The code is the smallest cell that exists, and the hash of that one is well known.
-    let code = "te6ccgEBAQEAAgAAAA==";
-    let hash = "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7";
-    w.script(
-        "ever-cli",
-        &format!(
-            r#"for a in "$@"; do case "$p" in -m) m=$a;; esac; p=$a; last=$a; done
-r={root}/team/{NAME}
-case "$m $*" in
-  getAddrRepository*) echo '{{"value0":"0:repo"}}';;
-  getAddrDao*) echo '{{"value0":"0:dao"}}';;
-  getAddrWallet*) echo '{{"value0":"0:wallet"}}';;
-  getRepoDaoCode*) echo '{{"value0":"{code}"}}';;
-  getDetails*) [ -d "$(at "$r")" ] || {{ echo 'Error: account not found' >&2; exit 1; }}
-    echo '{{"name":"{NAME}","head":"main"}}';;
-  AloneDeployRepository*) case "$last" in *'"nameRepo":"{NAME}"'*) mk "$r";; *) exit 9;; esac;;
-  *query-raw*{hash}*) echo '[{{"id":"0:repo"}}]';;
-  *) echo "unexpected $m" >&2; exit 9;;
-esac"#
-        ),
-    );
-    std::fs::write(
-        w.s.work().join("key.json"),
-        r#"{"pubkey":"aa","secret":"never-shown","profile":"0:me"}"#,
-    )
-    .unwrap();
-    let v = w.s.gm(&["account", "import", "gosh", "--from", "key.json"]).ok();
-    assert!(!v.to_string().contains("never-shown"));
-    w.set("providers.gosh.account", "team");
-    complete(&w, "gosh", &["--create", &format!("team/{NAME}")], &[]);
 }
 
 /// A relay and a GRASP server at one address, as in reality.

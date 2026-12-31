@@ -27,7 +27,7 @@ Coreは標準入出力・確認プロンプトを扱わない。確認が必要�
 5. **gitleaksには専用の終了コードを指定する。** 既定では「検出」と「実行失敗」がどちらも1になる。
 6. **rcloneはGit bundleを標準にする。** `git-remote-rclone` は fast-export/import を使うため、タグ・履歴の
    書き換え・ブランチ削除を扱えず、署名付きコミットのIDも変わり得る。gmultiは `git bundle` をrclone(crypt)へ
-   版管理付きで保存する。`git-remote-rclone` の形式(`rclone://`)も、そのHelperを使わずに自分で読み書きする。
+   版管理付きで保存する。ほかの方式との比較は [BACKUP_COMPARISON.md](BACKUP_COMPARISON.md) にある。
 7. **漏えいした履歴を記録する。** 機密情報を除去したPushの後は、除去したコミットかファイルを含むRefの送信と、
    救済Refの作成を拒否する。通常の同期やcherry-pickによる再流出を防ぐため。
 8. **バックアップ先のRefは削除しない。** 余分なRefは報告だけを行う。
@@ -45,11 +45,11 @@ Coreは標準入出力・確認プロンプトを扱わない。確認が必要�
     `gm` という名前は、既存の環境を壊さないよう変えない。
 
 14. **Gitサーバーではない保存先は「Stage」で扱う。** 保存されている状態を一時的なbareリポジトリに再現し、Gitにはそこへ
-    Pushさせる(`gm-core/src/stage.rs`)。保護、検査、照合のコードが1つで済む。Gitopia・GOSH・Reticulum・KeybaseのHelperも
-    同じ方法で使う。これらはRef名でしか送れず、gmultiはコミットIDで送るため。Gitopiaのものは、動かしたリポジトリの
-    LFS設定も書き換える。
-15. **IPFSはGitの素のファイル構成で保存する。** `Git-IPFS-Remote-Bridge` で読める形だが、書き込みは自分で行う。その
-    Bridgeの書き込みは、保存済みのリポジトリ全体を手元の状態で置き換えるため。
+    Pushさせる(`gm-core/src/stage.rs`)。保護、検査、照合のコードが1つで済む。KeybaseのHelperも同じ方法で
+    使う。Ref名でしか送れず、gmultiはコミットIDで送るため。
+15. **廃止したプロバイダーは `gm-core/src/retired.rs` に名前だけを残す。** 古い設定は読め、該当する送信先だけが理由つきで
+    失敗する。設定の掃除は `gmulti config migrate` を実行したときだけ行い、写しを残す。リポジトリ、鍵、トークンは消さない。
+    GerritHubのURLは普通のGitサーバーとしても扱わない。同名のGitHubリポジトリを上書きするサービスのため。
 16. **実装状況と検証状況を分ける。** `Feature` が2つを別々に持ち、CLIと文書はそこから作る。部分実装か未実装が1つでも
     あるとテストが失敗する。
 17. **実サービスの検証は1つの仕組みで行う。** `gmulti provider verify` は全プロバイダーで同じ手順を実行し、目印のある

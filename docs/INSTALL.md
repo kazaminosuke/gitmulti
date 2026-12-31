@@ -58,6 +58,20 @@ cargo install --path crates/gm-cli --bin gm --locked
 ソースを更新して、同じコマンドをもう一度実行します。設定ファイルには形式の版番号があり、古いgmultiは自分より新しい
 形式のファイルを読まずに停止します。上書きはしません。
 
+### 廃止したプロバイダーを使っていた場合
+
+GerritHub、rclone-git、GOSH、Gitopia、IPFS Bridge、Reticulum Gitへの対応は終了しました。設定に残っていても読み込みは
+失敗しません。該当するバックアップ先だけが失敗し、ほかの同期は続きます。`gmulti doctor` が残りを知らせます。
+
+```sh
+gmulti config migrate --dry-run    # 何が変わるかを見る
+gmulti config migrate              # 古い設定の写しを残して掃除する。バックアップ先のあるリポジトリごとに実行する
+gmulti auth logout gerrithub       # 保存したトークンがある場合
+```
+
+リポジトリ、鍵、トークンを勝手に消すことはありません。昔のデータをgmultiなしで取り出す方法は、`gmulti provider list` の
+末尾と [PROVIDERS.md](PROVIDERS.md#no-longer-supported) にあります。
+
 ## ファイルの場所
 
 | 場所 | 内容 | 消すとどうなるか |

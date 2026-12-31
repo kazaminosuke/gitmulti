@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use gm_core::config::Visibility;
 use gm_core::http::{Api, Auth, segment};
 use gm_core::provider::*;
-use gm_core::remote_url::RemoteUrl;
 use gm_core::secretstore::{Secret, token_key};
 use gm_core::{Ctx, ErrorCode, GmError, Result};
 use serde_json::{Value, json};
@@ -17,7 +16,6 @@ enum Flavor {
     Rebasely,
     Gitmoap,
     SmolForge,
-    Gerrit,
     Gitly,
 }
 
@@ -48,11 +46,6 @@ pub fn all() -> Vec<Arc<dyn Provider>> {
             d: &REBASELY,
             api: "https://rebasely.com/api/v1",
             flavor: Flavor::Rebasely,
-        }),
-        Arc::new(Rest {
-            d: &GERRITHUB,
-            api: "https://review.gerrithub.io",
-            flavor: Flavor::Gerrit,
         }),
         Arc::new(Rest {
             d: &GITLY,
@@ -221,51 +214,6 @@ static REBASELY: Descriptor = Descriptor {
     ],
 };
 
-static GERRITHUB: Descriptor = Descriptor {
-    id: "gerrithub",
-    name: "GerritHub",
-    kind: Kind::Hosted,
-    maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
-    default_enabled: false,
-    public_only: false,
-    permanent: false,
-    hosts: &["review.gerrithub.io"],
-    schemes: &[],
-    homepage: "https://www.gerrithub.io",
-    tools: &[],
-    token: Some(TokenAuth {
-        env: "GM_GERRITHUB_TOKEN",
-        git_host: "review.gerrithub.io",
-        git_user: None,
-        help: "GerritHub > Settings > HTTP Credentials; also pass --account <user name>",
-    }),
-    limits: no_limit("no limit is published"),
-    features: |c| {
-        match c {
-        Capability::Clone | Capability::Fetch | Capability::RepoInfo => READ,
-        Capability::Visibility => READ.note("a project that answers without a login is public"),
-        Capability::RepoCreate => Feature::MOCK.note(
-            "needs the Create Project permission; projects of GitHub repositories are imported on the website, which asks for access to your GitHub account",
-        ),
-        Capability::RepoList => Feature::MOCK.note("lists every project that you can see, not only yours"),
-        Capability::Push => Feature::MOCK.note("reviews go to refs/for/<branch>; a direct push needs extra permissions"),
-        Capability::ForcePush => Feature::MOCK.note("needs the Force Push permission on the project"),
-        Capability::BranchCreate => Feature::MOCK.note("needs the Create Reference permission"),
-        Capability::BranchDelete => Feature::MOCK.note("needs the Delete Reference permission"),
-        Capability::Tags => Feature::MOCK.note("needs the Create Annotated Tag permission"),
-        Capability::PrivateRepos => {
-            Feature::MOCK.note("an imported project follows its GitHub repository; gm does not create private ones")
-        }
-        _ => hosted(c),
-    }
-    },
-    notes: &[
-        "A code review front end for GitHub repositories, not an independent mirror.",
-        "GerritHub replicates to GitHub and overwrites branches there. Do not use it as a backup of the same GitHub repository.",
-    ],
-};
-
 static GITLY: Descriptor = Descriptor {
     id: "gitly",
     name: "Gitly",
@@ -316,14 +264,12 @@ fn visibility(v: &Value) -> Visibility {
 
 impl Rest {
     fn client(&self, ctx: &Ctx, token: Option<Secret>) -> Result<Api> {
-        let auth = match (token, self.flavor) {
-            (None, _) => Auth::None,
-            (Some(t), Flavor::Gerrit) => Auth::Basic(ctx.account(self.d.id), t),
-            (Some(t), _) => Auth::Bearer(t),
+        let auth = match token {
+            None => Auth::None,
+            Some(t) => Auth::Bearer(t),
         };
         let mut api = Api::new(&ctx.endpoint(self.d.id, self.api), auth)?;
         api.cooldown = Some(gm_core::cooldown::Cooldown::new(ctx, self.d));
-        api.strip_xssi = self.flavor == Flavor::Gerrit;
         Ok(api)
     }
 
@@ -346,7 +292,6 @@ impl Rest {
         let path = match self.flavor {
             Flavor::GitLab | Flavor::Rebasely | Flavor::Gitmoap => "/user",
             Flavor::SmolForge => "/api/auth/whoami",
-            Flavor::Gerrit => "/a/accounts/self",
             Flavor::Gitly => "/me",
         };
         let body = api.get(path).await?.body;
@@ -396,12 +341,6 @@ impl Rest {
                     visibility(v),
                 )
             }
-            Flavor::Gerrit => (
-                text(v, "name"),
-                text(v, "name").map(|n| format!("{git}/{n}")),
-                None,
-                visibility(v),
-            ),
             Flavor::Gitly => (
                 text(v, "full_name"),
                 text(v, "http_url"),
@@ -447,12 +386,6 @@ impl Provider for Rest {
                 &[]
             },
         }
-    }
-
-    fn replicates_to(&self, url: &RemoteUrl) -> Option<String> {
-        // GerritHub pushes every project to the GitHub repository with the same name.
-        let name = url.slug().strip_prefix("a/").unwrap_or(url.slug());
-        (self.flavor == Flavor::Gerrit).then(|| format!("github.com/{name}").to_ascii_lowercase())
     }
 
     async fn auth_status(&self, ctx: &Ctx) -> Result<AuthStatus> {
@@ -575,15 +508,6 @@ impl Provider for Rest {
                 };
                 api.post(&path, body).await?.body["repository"].clone()
             }
-            Flavor::Gerrit => {
-                if r.visibility != Visibility::Public {
-                    return refused("a new project inherits the public access rules of the server");
-                }
-                let request = json!({ "description": r.description, "create_empty_commit": false });
-                let path = format!("/a/projects/{}", segment(&r.name));
-                api.put(&path, request).await?;
-                return self.repo_info(ctx, &r.name).await;
-            }
             Flavor::Gitly => return Err(self.d.unsupported(Capability::RepoCreate)),
         };
         let mut info = self.info(&created, &self.git_base());
@@ -643,12 +567,6 @@ impl Provider for Rest {
                         .map(|v| self.info(v, &git)),
                 );
             }
-            Flavor::Gerrit => {
-                let body = api.get(&format!("/a/projects/?n={limit}")).await?.body;
-                for name in body.as_object().into_iter().flat_map(|o| o.keys()) {
-                    out.push(self.info(&json!({ "name": name }), &git));
-                }
-            }
             Flavor::Gitly => {
                 let me = self.whoami(&api).await?;
                 let body = api.get(&format!("/users/{}/repos", segment(&me))).await?.body;
@@ -687,29 +605,6 @@ impl Provider for Rest {
                 api.get(&format!("/repos/{}/{}", segment(owner()?), segment(short)))
                     .await?
                     .body
-            }
-            Flavor::Gerrit => {
-                let path = format!("/projects/{}", segment(name.strip_prefix("a/").unwrap_or(name)));
-                // The answer does not name the visibility, but a stranger only sees public ones.
-                match self.client(ctx, None)?.get(&path).await {
-                    Ok(r) => {
-                        let mut body = r.body;
-                        body["visibility"] = json!("public");
-                        body
-                    }
-                    Err(e)
-                        if signed
-                            && matches!(
-                                e.code,
-                                ErrorCode::NotFound | ErrorCode::AuthFailed | ErrorCode::AuthRequired
-                            ) =>
-                    {
-                        let mut body = api.get(&format!("/a{path}")).await?.body;
-                        body["visibility"] = json!("private");
-                        body
-                    }
-                    Err(e) => return Err(e),
-                }
             }
         };
         if body.is_null() {

@@ -275,7 +275,25 @@ pub async fn run(app: &App, online: bool) -> Result<Reply> {
         }
     }
 
-    if let Ok(repo) = Repo::discover(ctx, &app.cwd).await {
+    let repo = Repo::discover(ctx, &app.cwd).await.ok();
+    let local = repo.as_ref().and_then(|x| x.config().ok());
+    let old = gm_core::retired::leftovers(&ctx.config, local.as_ref());
+    if !old.is_empty() {
+        let mut what: Vec<String> = [&old.sections, &old.with_token]
+            .into_iter()
+            .flatten()
+            .map(|id| format!("provider {id}"))
+            .collect();
+        what.extend(old.default_provider.iter().map(|id| format!("default provider {id}")));
+        what.extend(old.targets.iter().map(|t| format!("backup {t}")));
+        r.add(
+            "warning",
+            "old settings",
+            format!("gm no longer supports what these name: {}", what.join(", ")),
+            Some("`gm config migrate` cleans them up; `--dry-run` shows what it would change"),
+        );
+    }
+    if let Some(repo) = repo {
         repository(app, &repo, &mut r).await;
     }
     Ok(r.reply())

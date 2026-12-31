@@ -11,6 +11,7 @@ use gm_core::provider::{
     Verification, is_enabled, require_enabled,
 };
 use gm_core::remote_url::RemoteUrl;
+use gm_core::retired::{self, RETIRED};
 use gm_core::secretstore::{Secret, token_key};
 use gm_core::setup::{self, Setup};
 use gm_core::verify::{self, Record, Verdict, VerifyRequest};
@@ -113,6 +114,25 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
                 save_account(app, d.id, Some(ctx.account(d.id)))?;
             }
             finish(app, d, "login", outcome).await
+        }
+        AuthCommand::Logout { provider } if let Some(r) = retired::by_id(&provider).filter(|r| r.had_token) => {
+            let account = app.ctx.account(r.id);
+            if app.global.dry_run {
+                return Ok(Reply::planned(format!("remove gm's token for {} ({account})", r.name)));
+            }
+            let removed = app.ctx.secrets.delete(&token_key(r.id, &account))?;
+            config::update::<GlobalConfig, _>(&app.ctx.paths.global_config(), |c| {
+                c.providers.remove(r.id);
+                Ok(())
+            })?;
+            Ok(Reply::new(
+                json!({ "provider": r.id, "account": account, "removed": removed }),
+                if removed {
+                    format!("Removed gm's token for {}. Revoke it on the website too.", r.name)
+                } else {
+                    "gm had no token for this account.".into()
+                },
+            ))
         }
         AuthCommand::Logout { provider } => {
             let p = app.registry.get(&provider)?;
@@ -480,8 +500,12 @@ fn list(app: &App) -> Reply {
     for n in gm_providers::NOT_INCLUDED {
         text.push_str(&format!("  {}: {}\n", n.name, n.reason));
     }
+    text.push_str("\nNo longer supported:\n");
+    for r in RETIRED {
+        text.push_str(&format!("  {} ({}): {}\n", r.name, r.id, r.read_with));
+    }
     Reply::new(
-        json!({ "providers": all, "not_included": gm_providers::NOT_INCLUDED }),
+        json!({ "providers": all, "not_included": gm_providers::NOT_INCLUDED, "retired": RETIRED }),
         text,
     )
 }

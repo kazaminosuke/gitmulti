@@ -52,27 +52,12 @@ impl Remote {
         let bad = |m: &str| {
             GmError::new(ErrorCode::InvalidUrl, m)
                 .target(url.as_str())
-                .hint("use rclone-bundle://<rclone remote>/<path>, or rclone://<rclone remote>/<path> for the format of git-remote-rclone")
+                .hint("use rclone-bundle://<rclone remote>/<path>")
         };
-        let (name, path) = match url.scheme.as_str() {
-            SCHEME => (url.host.clone().unwrap_or_default(), url.path.clone()),
-            crate::stage::ARCHIVE_SCHEME => {
-                let raw = url.as_str();
-                let raw = raw.strip_prefix("rclone::").unwrap_or(raw);
-                match raw.strip_prefix("rclone://") {
-                    // git-remote-rclone keeps the slash, which matters for local disks and SFTP.
-                    Some(rest) => {
-                        let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
-                        (name.to_owned(), format!("/{path}"))
-                    }
-                    None => {
-                        let (name, path) = raw.split_once(':').ok_or_else(|| bad("no rclone remote"))?;
-                        (name.to_owned(), path.to_owned())
-                    }
-                }
-            }
-            _ => return Err(bad("not an address of rclone storage")),
-        };
+        if url.scheme != SCHEME {
+            return Err(bad("not an address of rclone storage"));
+        }
+        let (name, path) = (url.host.clone().unwrap_or_default(), url.path.clone());
         // A colon or comma would let the name carry an rclone connection string.
         if name.is_empty()
             || !name
@@ -307,17 +292,6 @@ impl Remote {
         Ok((Manifest { version: 1, bundles }, warnings))
     }
 
-    /// A small file, or nothing when it does not exist.
-    pub(crate) async fn read(&self, file: &str) -> Result<Option<String>> {
-        let out = self.cmd().arg("cat").arg(self.at(file)).output().await?;
-        match out.code {
-            Some(0) => Ok(Some(out.text())),
-            // 3 and 4: directory or file not found.
-            Some(3 | 4) => Ok(None),
-            _ => Err(self.fail("read the storage", &out.stderr)),
-        }
-    }
-
     /// Uploads a file that did not exist before.
     pub(crate) async fn store(&self, local: &Path, file: &str) -> Result<()> {
         let out = self
@@ -392,6 +366,8 @@ impl Remote {
             let copy = work.path().join("check");
             self.fetch(&file, &copy).await?;
             if crate::backup::sha256_file(&copy)? != (size, sha256.clone()) {
+                // Nothing names this file yet, so it would only take up space.
+                let _ = self.delete(&file).await;
                 return err(
                     ErrorCode::BackupFailed,
                     "the uploaded bundle differs from the local one",

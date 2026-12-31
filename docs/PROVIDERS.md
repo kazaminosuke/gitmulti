@@ -22,16 +22,16 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 
 | Implementation | Features |
 | --- | --- |
-| implemented | 411 |
+| implemented | 302 |
 | partial | 0 |
 | missing | 0 |
-| impossible | 72 |
+| impossible | 55 |
 
 | Implemented and checked with | Features |
 | --- | --- |
-| service | 26 |
-| tool | 185 |
-| mock | 200 |
+| service | 22 |
+| tool | 122 |
+| mock | 158 |
 | untested | 0 |
 
 ## Overview
@@ -43,7 +43,6 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 | `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | the real program or public API |
 | `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | the real program or public API |
 | `rebasely` | [Rebasely](https://rebasely.com) | hosted | no | experimental | no | the documentation |
-| `gerrithub` | [GerritHub](https://www.gerrithub.io) | hosted | no | experimental | no | the real program or public API |
 | `gitly` | [Gitly](https://gitly.org) | hosted | no | experimental | no | the source code |
 | `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | the real program or public API |
 | `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | no | the real program or public API |
@@ -53,13 +52,8 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 | `freenet` | [Freenet Git](https://freenet.org) | decentralised | no | experimental | yes | a round trip with the real programs |
 | `keybase` | [Keybase Git](https://keybase.io) | hosted | no | experimental | no | the source code |
 | `rclone` | [rclone storage (crypt)](https://rclone.org/crypt/) | storage | yes | stable | no | a round trip with the real programs |
-| `rclone-git` | [git-remote-rclone format](https://github.com/redstreet/git-remote-rclone) | storage | no | experimental | no | a round trip with the real programs |
 | `filebase` | [Filebase and other hosted IPFS storage](https://filebase.com) | storage | no | experimental | no | the documentation |
 | `gitflow` | [GitFlow Cloud](https://gitflow.cloud) | hosted | no | experimental | no | the documentation |
-| `gosh` | [GOSH](https://gosh.sh) | decentralised | no | experimental | yes | the source code |
-| `ipfs` | [IPFS repository (Git-IPFS-Remote-Bridge layout)](https://github.com/ElettraSciComp/Git-IPFS-Remote-Bridge) | storage | no | experimental | yes | a round trip with the real programs |
-| `gitopia` | [Gitopia](https://gitopia.com) | decentralised | no | experimental | yes | a round trip with the real programs |
-| `reticulum` | [Reticulum Git](https://reticulum.network) | decentralised | no | experimental | no | a round trip with the real programs |
 | `generic` | [Generic Git remote](https://git-scm.com) | plain Git | yes | stable | no | a round trip with the real programs |
 
 ## Features
@@ -73,7 +67,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `gitmoap` | mock | mock | mock | mock | - | - | - |
 | `smolforge` | mock | mock | mock | mock | - | - | - |
 | `rebasely` | mock | mock | mock | mock | - | - | - |
-| `gerrithub` | mock | mock | mock | mock | - | - | - |
 | `gitly` | mock | mock | mock | mock | - | - | - |
 | `tangled` | mock | mock | mock | mock | - | - | - |
 | `nostr` | tool | mock | tool | tool | tool | tool | tool |
@@ -83,13 +76,8 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `freenet` | tool | - | - | tool | tool | tool | tool |
 | `keybase` | mock | mock | mock | mock | mock | - | - |
 | `rclone` | tool | mock | mock | tool | mock | tool | tool |
-| `rclone-git` | tool | mock | mock | tool | mock | tool | tool |
 | `filebase` | tool | mock | - | tool | mock | tool | tool |
 | `gitflow` | mock | mock | mock | mock | - | - | - |
-| `gosh` | mock | - | - | mock | - | mock | mock |
-| `ipfs` | tool | - | - | tool | tool | tool | tool |
-| `gitopia` | tool | tool | - | tool | tool | tool | tool |
-| `reticulum` | tool | - | - | tool | tool | tool | tool |
 | `generic` | - | - | - | - | - | - | - |
 
 | ID | repo_create | repo_list | repo_info | visibility | clone | fetch | push |
@@ -99,7 +87,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `gitmoap` | mock | mock | service | service | service | service | mock |
 | `smolforge` | mock | mock | service | service | service | service | mock |
 | `rebasely` | mock | - | mock | mock | mock | mock | mock |
-| `gerrithub` | mock | mock | service | service | service | service | mock |
 | `gitly` | - | mock | mock | mock | mock | mock | mock |
 | `tangled` | mock | service | service | service | service | service | mock |
 | `nostr` | tool | service | service | tool | tool | tool | tool |
@@ -109,13 +96,8 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `freenet` | tool | tool | tool | tool | tool | tool | tool |
 | `keybase` | mock | mock | mock | mock | mock | mock | mock |
 | `rclone` | tool | tool | tool | tool | tool | tool | tool |
-| `rclone-git` | tool | tool | tool | tool | tool | tool | tool |
 | `filebase` | tool | tool | tool | tool | tool | tool | tool |
 | `gitflow` | - | - | mock | mock | mock | mock | mock |
-| `gosh` | mock | mock | mock | mock | mock | mock | mock |
-| `ipfs` | tool | tool | tool | tool | tool | tool | tool |
-| `gitopia` | tool | tool | tool | tool | mock | mock | mock |
-| `reticulum` | tool | - | tool | tool | tool | tool | tool |
 | `generic` | tool | - | tool | service | tool | tool | tool |
 
 | ID | force_push | branch_create | branch_delete | tags | private_repos | lfs | restore |
@@ -125,7 +107,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `gitmoap` | mock | mock | mock | mock | mock | - | mock |
 | `smolforge` | mock | mock | mock | mock | mock | mock | mock |
 | `rebasely` | mock | mock | mock | mock | mock | - | mock |
-| `gerrithub` | mock | mock | mock | mock | mock | mock | mock |
 | `gitly` | mock | mock | mock | mock | mock | mock | mock |
 | `tangled` | mock | mock | mock | mock | mock | mock | mock |
 | `nostr` | tool | tool | tool | tool | tool | - | tool |
@@ -135,13 +116,8 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `freenet` | tool | tool | - | tool | - | - | tool |
 | `keybase` | mock | mock | mock | mock | mock | mock | mock |
 | `rclone` | tool | tool | tool | tool | tool | tool | tool |
-| `rclone-git` | tool | tool | tool | tool | tool | tool | tool |
 | `filebase` | tool | tool | tool | tool | tool | tool | tool |
 | `gitflow` | mock | mock | mock | mock | mock | mock | mock |
-| `gosh` | mock | mock | mock | mock | - | - | mock |
-| `ipfs` | tool | tool | tool | tool | - | tool | tool |
-| `gitopia` | mock | mock | mock | mock | - | mock | mock |
-| `reticulum` | tool | tool | tool | tool | tool | - | tool |
 | `generic` | tool | tool | tool | tool | tool | tool | tool |
 
 ## Details
@@ -215,26 +191,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 - `repo_list` impossible: neither the REST API nor the MCP server has a request that lists repositories; the website shows them
 - `lfs` impossible: the service's documentation says that Git LFS is not supported
-
-### GerritHub (`gerrithub`)
-
-- Hosts: review.gerrithub.io
-- Token: GerritHub > Settings > HTTP Credentials; also pass --account <user name> (or the variable `GM_GERRITHUB_TOKEN`)
-- Limits: no limit is published
-- A code review front end for GitHub repositories, not an independent mirror.
-- GerritHub replicates to GitHub and overwrites branches there. Do not use it as a backup of the same GitHub repository.
-- `logout`: removes the token from this computer; revoke it on the website too
-- `repo_create`: needs the Create Project permission; projects of GitHub repositories are imported on the website, which asks for access to your GitHub account
-- `repo_list`: lists every project that you can see, not only yours
-- `repo_info`, `clone`, `fetch`: checked with public repositories
-- `visibility`: a project that answers without a login is public
-- `push`: reviews go to refs/for/<branch>; a direct push needs extra permissions
-- `force_push`: needs the Force Push permission on the project
-- `branch_create`: needs the Create Reference permission
-- `branch_delete`: needs the Delete Reference permission
-- `tags`: needs the Create Annotated Tag permission
-- `private_repos`: an imported project follows its GitHub repository; gm does not create private ones
-- `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 
 ### Gitly (`gitly`)
 
@@ -369,24 +325,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - `branch_delete`: older bundles keep the branch until they are replaced
 - `private_repos`: only a crypt remote counts as private
 
-### git-remote-rclone format (`rclone-git`)
-
-- URL schemes: `rclone`
-- Needs `rclone` 1.68.0 or later (tested: 1.76.1): pacman -S rclone, or https://rclone.org/downloads/
-- Limits: depends on the storage behind the rclone remote; each push uploads the whole repository again
-- URL: rclone://<rclone remote>/<path>. gm reads and writes the files itself, so git-remote-rclone is not needed, but it can read them.
-- Prefer the `rclone` provider: this format keeps only the newest state and has no protection against two computers that upload at the same time.
-- `login`: starts `rclone config`, or `rclone config reconnect` for the remote that `gmulti account use` chose
-- `logout`: `rclone config disconnect` for the remote that `gmulti account use` chose; only some services can do it, and the settings stay
-- `identities`: the configured rclone remotes
-- `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
-- `identity_export`: copies rclone.conf, without which nobody can read a crypt remote
-- `identity_import`: only when this computer has no rclone.conf yet
-- `repo_list`: looks up to four directories deep
-- `tags`: git-remote-rclone itself fails to clone a repository with annotated tags, also one that it wrote; gm reads both
-- `private_repos`: only a crypt remote counts as private
-- `lfs`: in a directory of their own, which git-remote-rclone deletes when it pushes; gm uploads them again when it notices
-
 ### Filebase and other hosted IPFS storage (`filebase`)
 
 - Needs `rclone` 1.68.0 or later (tested: 1.76.1): pacman -S rclone, or https://rclone.org/downloads/
@@ -417,69 +355,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 - `repo_create`, `repo_list` impossible: the service documents only Git itself: no API, CLI or documentation page answered on 2026-12-31 (/docs, /api, /api/v1/version and the sitemap return 404); use the website
 
-### GOSH (`gosh`)
-
-- URL schemes: `gosh`
-- Needs `git-remote-gosh` 6.1.0 or later: https://github.com/gosh-sh/gosh
-- Needs `ever-cli` 0.40.0 or later (tested: 0.44.0): https://github.com/everx-labs/ever-cli/releases (creates and lists repositories)
-- Limits: unknown
-- On 2026-12-31 the servers of the network (network.gosh.sh and its three nodes) refused every connection, and the source repository had no push since August 2024.
-- URL: gosh://<system contract>/<organisation>/<repository>.
-- Pushes cost tokens of the organisation's wallet.
-- `repo_create`: calls the contract with `ever-cli`; works in an organisation of which you are the only member, otherwise its members have to vote on the website
-- `login` impossible: there is no session: the key in ~/.gosh/config.json is the account; use `gmulti account import gosh`
-- `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
-- `identity_create` impossible: an account is a contract on the chain that GOSH's own onboarding service at app.gosh.sh deploys and pays for; its tools cannot do that
-- `private_repos` impossible: the data is stored on a public blockchain
-- `lfs` impossible: Git LFS needs an HTTPS, SSH or file server next to the repository, and this network carries only Git objects
-
-### IPFS repository (Git-IPFS-Remote-Bridge layout) (`ipfs`)
-
-- URL schemes: `ipfs`
-- Needs `ipfs` 0.20.0 or later (tested: 0.43.2): pacman -S kubo, or https://docs.ipfs.tech/install/
-- Limits: content disappears when nobody pins it
-- URL: ipfs://<IPNS key>. `gmulti repo create <name> --provider ipfs --public` makes a key and prints it.
-- Needs only the `ipfs` program. gm writes the layout of Git-IPFS-Remote-Bridge itself, because the bridge keeps only the refs of its last push.
-- Others can read the repository while `ipfs daemon` runs here or on a node that pins it. A name has to be republished regularly, which the daemon does.
-- Whoever has the key can replace the repository: save it with `gmulti account export ipfs`.
-- `force_push`, `branch_delete`: the name shows the new state, but nodes that have the old blocks can keep them
-- `login` impossible: there is no session: the key of a repository is its write permission
-- `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
-- `private_repos` impossible: everybody who has the address can read content on IPFS, and nobody can withdraw it
-
-### Gitopia (`gitopia`)
-
-- URL schemes: `gitopia`
-- Needs `git-gitopia`: https://docs.gitopia.com/git-remote-gitopia (one of the programs of git-remote-gitopia)
-- Needs `git-remote-gitopia`: https://docs.gitopia.com/git-remote-gitopia
-- Needs `git-credential-gitopia`: installed together with git-remote-gitopia
-- Needs `gitopiad`: https://github.com/gitopia/gitopia/releases (creates and lists repositories)
-- Limits: unknown; every push is a transaction that costs LORE
-- Every push is a blockchain transaction that costs LORE tokens.
-- The Git helper signs with the key that `git config --global gitopia.key` names.
-- The Git helper keeps the addresses of the servers it chose in your global Git settings (gitopia.*).
-- `login`: a transaction that gives your key a user name on the chain
-- `identity_export`, `identity_import`: the file is encrypted; pass its passphrase with --passphrase-stdin
-- `repo_create`: a transaction that costs LORE
-- `lfs`: uses the server that the Git helper names
-- `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
-- `private_repos` impossible: the data is stored on a public blockchain
-
-### Reticulum Git (`reticulum`)
-
-- URL schemes: `rns`
-- Needs `rngit` 1.6.0 or later (tested: 1.6.2): pipx install rns
-- Needs `git-remote-rns` (tested: 1.6.2): installed together with rngit
-- Limits: depends on the node; radio links can be very slow
-- URL: rns://<node>/<group>/<name>.
-- Needs a node that stays online, so it is not a backup by itself.
-- `visibility`: the node does not say who may read, so gm reports `unknown`; declare it with --visibility
-- `private_repos`: the operator of the node decides who may read
-- `login` impossible: there is no session: a key is the account; use `gmulti account create reticulum`
-- `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
-- `repo_list` impossible: the protocol of rngit 1.6.2 has no request that lists repositories; the operator sees them in the node's directory
-- `lfs` impossible: Git LFS needs an HTTPS, SSH or file server next to the repository, and this network carries only Git objects
-
 ### Generic Git remote (`generic`)
 
 - Limits: unknown; the server decides
@@ -499,3 +374,16 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | gnostr-git-helpers | no maintained upstream repository was found; Nostr repositories are covered by the `nostr` provider |
 | git-remote-gcrypt, -annex, -object-store, -pqcrypt, -restic | encrypted storage is unified in the `rclone` provider. An installed helper can still be used through `generic` after adding its scheme to security.allowed_schemes |
 | Codeberg, ForkMesh, Protocol.Land, Entire | outside the scope of gm; a plain Git URL still works through `generic` |
+
+## No longer supported
+
+Settings that still name one of these stay readable; `gmulti config migrate` cleans them up. gm deletes no repository, key or token there.
+
+| Provider | Reading old data without gm |
+| --- | --- |
+| GerritHub (`gerrithub`) | `git clone <URL>` still works |
+| git-remote-rclone format (`rclone-git`) | run `rclone copy <remote>:/<path> old`, unpack old/repo-*.tar.gz and run `git clone repo`; new copies belong into `rclone-bundle://<remote>/<path>` |
+| GOSH (`gosh`) | `git clone <URL>` works with git-remote-gosh |
+| Gitopia (`gitopia`) | `git clone <URL>` works with git-remote-gitopia |
+| IPFS Bridge (`ipfs`) | run `ipfs get -o old /ipns/<name>`, then `git clone old` |
+| Reticulum Git (`reticulum`) | `git clone <URL>` works with git-remote-rns |

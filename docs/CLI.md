@@ -646,14 +646,16 @@ Read and change gm's settings (not Git's)
 Usage: gmulti config [OPTIONS] <COMMAND>
 
 Commands:
-  list    Show all settings
-  get     Show one setting
-  set     Change one setting
-  unset   Return one setting to its default
-  path    Show where gm keeps its files
-  export  Write the settings to a new file. Credentials are never included
-  import  Replace the settings with an exported file. The old file is kept as a copy
-  help    Print this message or the help of the given subcommand(s)
+  list     Show all settings
+  get      Show one setting
+  set      Change one setting
+  unset    Return one setting to its default
+  path     Show where gm keeps its files
+  migrate  Take providers that gm no longer supports out of the settings. Keeps a copy of each
+           changed file, turns their backup targets off and deletes no repository, key or token
+  export   Write the settings to a new file. Credentials are never included
+  import   Replace the settings with an exported file. The old file is kept as a copy
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --json
@@ -796,6 +798,30 @@ Options:
 Show where gm keeps its files
 
 Usage: gmulti config path [OPTIONS]
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti config migrate`
+
+```text
+Take providers that gm no longer supports out of the settings. Keeps a copy of each changed file,
+turns their backup targets off and deletes no repository, key or token
+
+Usage: gmulti config migrate [OPTIONS]
 
 Options:
       --json

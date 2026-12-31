@@ -2,7 +2,7 @@
 //! never stops the others, and nothing is ever deleted from a target.
 
 use crate::bundle_remote;
-use crate::config::{BackupTarget, RepoConfig, Visibility};
+use crate::config::{BackupTarget, Visibility};
 use crate::cooldown::Cooldown;
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
@@ -224,7 +224,6 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
     };
     let primary_visibility = policy::primary_visibility(ctx, registry, repo, &config, &mut warnings).await?;
 
-    let (primary, urls) = destinations(ctx, repo, &config).await;
     let slots = Arc::new(Semaphore::new(ctx.config.network.jobs));
     let scanning = Arc::new(Mutex::new(()));
     let mut tasks = tokio::task::JoinSet::new();
@@ -235,8 +234,6 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
             repo: repo.clone(),
             source: source.clone(),
             primary_visibility,
-            primary: primary.clone(),
-            others: urls.iter().filter(|(n, _)| *n != target.name).cloned().collect(),
             scanning: scanning.clone(),
             dry_run: r.dry_run,
             target,
@@ -355,9 +352,6 @@ struct Job {
     repo: Repo,
     source: Refs,
     primary_visibility: Visibility,
-    primary: Option<RemoteUrl>,
-    /// The other enabled targets.
-    others: Vec<(String, RemoteUrl)>,
     scanning: Arc<Mutex<()>>,
     dry_run: bool,
     target: BackupTarget,
@@ -396,12 +390,6 @@ impl Job {
         let d = provider.descriptor();
         require_enabled(ctx, d)?;
         d.require(Capability::Push)?;
-        policy::refuse_replication(
-            &self.registry,
-            (&self.target.name, &url),
-            self.primary.as_ref(),
-            &self.others,
-        )?;
         let cooldown = Cooldown::for_url(ctx, d, &url);
         cooldown.check()?;
         let result = self.send(url, provider, report).await;
@@ -695,25 +683,6 @@ impl Job {
             }
         }
     }
-}
-
-/// Addresses of the primary and of every enabled target. A broken one is reported when it is used.
-pub async fn destinations(
-    ctx: &Ctx,
-    repo: &Repo,
-    config: &RepoConfig,
-) -> (Option<RemoteUrl>, Vec<(String, RemoteUrl)>) {
-    let primary = match repo.remote_url(&config.primary).await {
-        Ok(raw) => RemoteUrl::parse(&raw, &ctx.config.security.allowed_schemes).ok(),
-        Err(_) => None,
-    };
-    let mut targets = vec![];
-    for b in config.backups.iter().filter(|b| b.enabled) {
-        if let Ok(u) = target_url(ctx, repo, b).await {
-            targets.push((b.name.clone(), u));
-        }
-    }
-    (primary, targets)
 }
 
 async fn target_url(ctx: &Ctx, repo: &Repo, t: &BackupTarget) -> Result<RemoteUrl> {

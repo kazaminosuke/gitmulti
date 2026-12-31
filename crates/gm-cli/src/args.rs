@@ -328,6 +328,9 @@ pub enum ConfigCommand {
     },
     /// Show where gm keeps its files
     Path,
+    /// Take providers that gm no longer supports out of the settings. Keeps a copy of each changed
+    /// file, turns their backup targets off and deletes no repository, key or token
+    Migrate,
     /// Write the settings to a new file. Credentials are never included
     Export {
         file: PathBuf,

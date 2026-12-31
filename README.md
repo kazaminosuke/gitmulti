@@ -14,7 +14,7 @@ It is written in Rust, has no GUI, and is made for one user on Linux. Windows wa
 
 ## Status
 
-Version 0.1. Every feature that the 23 providers allow is implemented. **None was tested by writing to a real account.**
+Version 0.1. Every feature that the 17 providers allow is implemented. **None was tested by writing to a real account.**
 Some were tested with the real programs on an isolated computer, others only against substitutes.
 [docs/PROVIDERS.md](docs/PROVIDERS.md) lists for each feature whether it exists and, separately, how it was tested.
 

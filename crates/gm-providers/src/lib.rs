@@ -5,15 +5,11 @@
 mod freenet;
 mod generic;
 mod github;
-mod gitopia;
-mod gosh;
-mod ipfs;
 mod iris;
 mod keybase;
 mod nostr;
 mod radicle;
 mod rest;
-mod reticulum;
 mod storage;
 mod tangled;
 mod twigpine;
@@ -40,10 +36,6 @@ pub fn registry() -> Registry {
     all.push(Arc::new(keybase::Keybase));
     all.extend(storage::all());
     all.push(Arc::new(generic::GitFlow));
-    all.push(Arc::new(gosh::Gosh));
-    all.push(Arc::new(ipfs::Ipfs));
-    all.push(Arc::new(gitopia::Gitopia));
-    all.push(Arc::new(reticulum::Reticulum));
     all.push(Arc::new(generic::Generic));
     Registry(all)
 }
@@ -415,7 +407,6 @@ mod tests {
             ("rad://z2B7snsijC3ZUsFjBx5jzAafwZasd", "radicle"),
             ("keybase://private/a/b", "keybase"),
             ("rclone-bundle://enc/a", "rclone"),
-            ("rclone::enc:a", "rclone-git"),
             ("freenet::abc/repo", "freenet"),
             ("https://git.example.org/a/b", "generic"),
             ("https://github.com.evil.example/a/b", "generic"),

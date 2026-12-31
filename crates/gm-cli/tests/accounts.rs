@@ -48,7 +48,6 @@ fn a_login_that_needs_a_person_names_the_command() {
         ),
         ("rclone", "rclone", "", &[], same, "rclone config"),
         ("rclone", "rclone", "", &[], ("account", "create"), "rclone config"),
-        ("rclone-git", "rclone", "", &[], same, "rclone config"),
         ("filebase", "rclone", "", &[], same, "rclone config"),
     ] {
         let s = with_tool(id, tool, script);
@@ -132,16 +131,7 @@ fn a_logout_uses_the_command_of_the_official_tool() {
     }
     // A key that is the account cannot be logged out. gm must not delete it instead.
     let s = Sandbox::new();
-    for id in [
-        "radicle",
-        "iris",
-        "freenet",
-        "gitopia",
-        "gosh",
-        "reticulum",
-        "ipfs",
-        "twigpine",
-    ] {
+    for id in ["radicle", "iris", "freenet", "twigpine"] {
         s.gm(&["auth", "logout", id]).fails(9, "unsupported");
     }
 }
@@ -205,9 +195,6 @@ case "$1" in
   export-identity) cp "$f" "$last";;
   import-identity) cp "$last" "$f";;
 esac"#;
-    let rngit = r#"f=$HOME/.rngit/client_identity; mkdir -p "$HOME/.rngit"
-[ -e "$f" ] || printf %-64s nsec1secretkey > "$f"
-echo 'Git Peer Identity : <0123456789abcdef0123456789abcdef>'"#;
     let twigpine = r#"f=$HOME/key
 case "$1 $2" in
   'identity show') [ -e "$f" ] || { echo 'Error: no identity found' >&2; exit 1; }; echo did:key:z6Mkabc;;
@@ -220,7 +207,6 @@ esac"#;
         ("radicle", "rad", rad, "did:key:z6Mkabc"),
         ("iris", "htree", htree, "npub1abc"),
         ("freenet", "freenet-git", freenet, "freenet:id:abc"),
-        ("reticulum", "rngit", rngit, "0123456789abcdef0123456789abcdef"),
         ("twigpine", "twigpine", twigpine, "did:key:z6Mkabc"),
     ] {
         let old = with_tool(id, tool, script);
@@ -278,50 +264,6 @@ esac"#;
 }
 
 #[test]
-fn the_wallet_of_gosh_moves_without_other_changes_to_its_settings() {
-    let w = World::new("gosh");
-    let s = &w.s;
-    fs::create_dir(s.path("home/.gosh")).unwrap();
-    let config = s.path("home/.gosh/config.json");
-    fs::write(
-        &config,
-        r#"{"primary-network":"mine","networks":{"mine":{"endpoints":["https://node.example"]}}}"#,
-    )
-    .unwrap();
-    s.gm(&["auth", "status", "gosh"]).fails(3, "auth_required");
-    let key = s.path("key.json");
-    fs::write(&key, r#"{"pubkey":"aa"}"#).unwrap();
-    let from = key.to_str().unwrap();
-    s.gm(&["account", "import", "gosh", "--from", from]).fails(2, "usage");
-    fs::write(&key, r#"{"pubkey":"aa","secret":"never-shown","profile":"0:me"}"#).unwrap();
-    s.gm(&["account", "import", "gosh", "--from", from]).ok();
-    let v: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(v["networks"]["mine"]["endpoints"][0], "https://node.example");
-    assert_eq!(v["networks"]["mine"]["user-wallet"]["profile"], "0:me");
-    let v = s.gm(&["account", "list", "gosh"]).ok();
-    assert_eq!(v["data"]["providers"][0]["accounts"][0]["id"], "0:me");
-    s.gm(&["account", "import", "gosh", "--from", from])
-        .fails(1, "rejected");
-    let to = s.path("copy");
-    s.gm(&[
-        "account",
-        "export",
-        "gosh",
-        "--to",
-        to.to_str().unwrap(),
-        "--confirm-secret-export",
-    ])
-    .ok();
-    assert!(fs::read_to_string(to).unwrap().contains("never-shown"));
-    // Broken settings are not replaced, and the message does not repeat them.
-    fs::write(&config, "{\"secret\":\"never-shown\"").unwrap();
-    let v = s
-        .gm(&["account", "import", "gosh", "--from", from])
-        .fails(2, "invalid_config");
-    assert!(!v.to_string().contains("never-shown"));
-}
-
-#[test]
 fn storage_settings_are_copied_but_never_replaced() {
     let w = World::new("rclone");
     w.rclone();
@@ -376,7 +318,7 @@ fn every_provider_says_what_is_missing_and_how_to_get_it() {
     s.env
         .push(("PATH".into(), s.path("bin").to_string_lossy().into_owned()));
     let all = s.gm(&["provider", "list"]).ok()["data"]["providers"].clone();
-    assert_eq!(all.as_array().unwrap().len(), 23);
+    assert_eq!(all.as_array().unwrap().len(), 17);
     for p in all.as_array().unwrap() {
         let id = p["id"].as_str().unwrap();
         let v = s.gm(&["provider", "setup", id]).ok();

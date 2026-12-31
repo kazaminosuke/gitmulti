@@ -3,13 +3,12 @@
 use crate::*;
 use async_trait::async_trait;
 use gm_core::bundle_remote::{MANIFEST, Remote, SCHEME};
-use gm_core::stage::ARCHIVE_SCHEME;
 use std::collections::BTreeMap;
 
 struct Bundles(&'static Descriptor);
 
 pub fn all() -> Vec<Arc<dyn Provider>> {
-    [&RCLONE, &RCLONE_GIT, &FILEBASE]
+    [&RCLONE, &FILEBASE]
         .into_iter()
         .map(|d| Arc::new(Bundles(d)) as Arc<dyn Provider>)
         .collect()
@@ -19,7 +18,7 @@ const TOOL: Tool = Tool::new("rclone", "pacman -S rclone, or https://rclone.org/
     // `listremotes --json` exists since 1.68.
     .version(&["version"], "1.68.0", "1.76.1");
 
-/// All three keep whole repositories as files, with the same code.
+/// Both keep whole repositories as files, with the same code.
 const fn feature(c: Capability) -> Feature {
     match c {
         Capability::IdentityCreate => {
@@ -65,36 +64,6 @@ static RCLONE: Descriptor = Descriptor {
         "Tested with a crypt remote on a local directory.",
         "URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.",
         "Back up rclone.conf separately with `gm account export rclone`: its passwords are the only way to read the data.",
-    ],
-};
-
-static RCLONE_GIT: Descriptor = Descriptor {
-    id: "rclone-git",
-    name: "git-remote-rclone format",
-    kind: Kind::Storage,
-    maturity: Maturity::Experimental,
-    evidence: Evidence::LocalRoundTrip,
-    default_enabled: false,
-    public_only: false,
-    permanent: false,
-    hosts: &[],
-    schemes: &[ARCHIVE_SCHEME],
-    homepage: "https://github.com/redstreet/git-remote-rclone",
-    tools: &[TOOL],
-    token: None,
-    limits: limits("depends on the storage behind the rclone remote; each push uploads the whole repository again"),
-    features: |c| {
-        match c {
-        Capability::Lfs => Feature::TOOL.note(
-            "in a directory of their own, which git-remote-rclone deletes when it pushes; gm uploads them again when it notices",
-        ),
-        Capability::Tags => Feature::TOOL.note("git-remote-rclone itself fails to clone a repository with annotated tags, also one that it wrote; gm reads both"),
-        _ => feature(c),
-    }
-    },
-    notes: &[
-        "URL: rclone://<rclone remote>/<path>. gm reads and writes the files itself, so git-remote-rclone is not needed, but it can read them.",
-        "Prefer the `rclone` provider: this format keeps only the newest state and has no protection against two computers that upload at the same time.",
     ],
 };
 
@@ -207,14 +176,6 @@ impl Bundles {
         ctx.config.providers.get(self.0.id)?.account.as_deref()
     }
 
-    fn scheme(&self) -> &'static str {
-        if self.0.id == "rclone-git" {
-            ARCHIVE_SCHEME
-        } else {
-            SCHEME
-        }
-    }
-
     /// Accepts `remote/path`, `remote:path` and the complete address.
     fn address(&self, name: &str) -> Result<RemoteUrl> {
         let rest = name.split_once("://").map_or(name, |(_, r)| r);
@@ -225,7 +186,7 @@ impl Bundles {
         if !rest.contains('/') {
             return Err(GmError::new(ErrorCode::Usage, "use <rclone remote>/<path>").target(name));
         }
-        RemoteUrl::parse(&format!("{}://{rest}", self.scheme()), &[])
+        RemoteUrl::parse(&format!("{SCHEME}://{rest}"), &[])
     }
 
     fn vis(&self, kind: &str) -> Visibility {
@@ -360,21 +321,18 @@ impl Provider for Bundles {
 
     async fn list_repos(&self, ctx: &Ctx, limit: usize) -> Result<Vec<RepoInfo>> {
         let all = configured(ctx).await?;
-        let archive = self.scheme() == ARCHIVE_SCHEME;
-        let pattern = if archive { "repo-*.tar.gz" } else { MANIFEST };
         let mut found = BTreeMap::new();
         for (name, c) in &all {
             // Looking through every kind of storage could take hours.
             let wanted = match self.0.id {
                 "filebase" => c.kind == "crypt" && on_s3(&all, name),
-                "rclone" => c.kind == "crypt",
-                _ => true,
+                _ => c.kind == "crypt",
             };
             if !wanted || found.len() >= limit {
                 continue;
             }
             let cmd = rclone(ctx)?
-                .args(["lsf", "-R", "--files-only", "--max-depth", "4", "--include", pattern])
+                .args(["lsf", "-R", "--files-only", "--max-depth", "4", "--include", MANIFEST])
                 .arg(format!("{name}:"));
             let out = done(self.0, "look for repositories", cmd).await?.text();
             for dir in out.lines().filter_map(|l| l.rsplit_once('/')).map(|(d, _)| d) {

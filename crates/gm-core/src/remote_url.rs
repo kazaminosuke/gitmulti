@@ -1,6 +1,7 @@
 //! Validation of remote URLs. Everything that reaches `git` as a URL passes through here.
 
 use crate::error::{ErrorCode, GmError, Result};
+use crate::retired;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +24,7 @@ pub const HELPERS: &[&str] = &[
     "twigpine",
     "freenet",
     "htree",
-    "gosh",
     "keybase",
-    "rclone",
-    "ipfs",
-    "rns",
-    "gitopia",
     "rclone-bundle",
 ];
 
@@ -101,7 +97,9 @@ impl RemoteUrl {
                 if user.is_some_and(|u| u.starts_with('-')) || host.starts_with('-') || host.is_empty() {
                     return Err(bad("the URL has an invalid host or user name"));
                 }
-                Some(host.to_ascii_lowercase())
+                let host = host.to_ascii_lowercase();
+                Self::check_host(&host, raw)?;
+                Some(host)
             } else if authority.is_empty() {
                 None
             } else {
@@ -124,10 +122,12 @@ impl RemoteUrl {
             if host.is_empty() || host.starts_with('-') || authority.starts_with('-') || path.starts_with('-') {
                 return Err(bad("the URL has an invalid host or path"));
             }
+            let host = host.to_ascii_lowercase();
+            Self::check_host(&host, raw)?;
             return Ok(Self {
                 raw: raw.into(),
                 scheme: "ssh".into(),
-                host: Some(host.to_ascii_lowercase()),
+                host: Some(host),
                 path: clean_path(path),
             });
         }
@@ -154,6 +154,7 @@ impl RemoteUrl {
             "ext" | "fd" => "this transport can run arbitrary commands and is always refused".to_owned(),
             "http" | "git" => "this transport is not encrypted; use https:// or ssh://".to_owned(),
             _ if extra.iter().any(|e| e == scheme) => return Ok(()),
+            _ if let Some(r) = retired::by_scheme(scheme) => return Err(r.error().target(raw)),
             _ => format!(
                 "if you trust the installed git-remote-{scheme} helper, allow it with `gm config set --global security.allowed_schemes {scheme}`"
             ),
@@ -163,6 +164,15 @@ impl RemoteUrl {
                 .target(raw)
                 .hint(hint),
         )
+    }
+
+    /// GerritHub overwrites a repository on GitHub with what it receives. A gm that no longer
+    /// knows this must not take it for a plain Git server.
+    fn check_host(host: &str, raw: &str) -> Result<()> {
+        match retired::by_host(host) {
+            Some(r) => Err(r.error().target(raw)),
+            None => Ok(()),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -251,6 +261,28 @@ mod tests {
         let extra = vec!["gcrypt".to_owned(), "ext".to_owned()];
         RemoteUrl::parse("gcrypt::x", &extra).unwrap();
         assert!(RemoteUrl::parse("ext::sh", &extra).is_err());
+    }
+
+    #[test]
+    fn retired_providers_are_not_taken_for_plain_git() {
+        for (raw, id) in [
+            ("https://review.gerrithub.io/a/own/demo", "gerrithub"),
+            ("ssh://me@REVIEW.gerrithub.io:29418/own/demo", "gerrithub"),
+            ("me@review.gerrithub.io:own/demo", "gerrithub"),
+            ("rclone://enc/demo", "rclone-git"),
+            ("rclone::enc:demo", "rclone-git"),
+            ("gosh://0:1/x/y", "gosh"),
+            ("gitopia://a/b", "gitopia"),
+            ("ipfs://k51", "ipfs"),
+            ("rns://0/a/b", "reticulum"),
+        ] {
+            let e = parse(raw).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Unsupported, "{raw}");
+            assert_eq!(e.details.unwrap()["retired_provider"], id, "{raw}");
+        }
+        // Somebody who trusts the official helper can still use it like any other one.
+        RemoteUrl::parse("gitopia://a/b", &["gitopia".into()]).unwrap();
+        parse("rclone-bundle://enc/demo").unwrap();
     }
 
     #[test]

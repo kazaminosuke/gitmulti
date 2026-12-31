@@ -19,6 +19,7 @@ use gm_core::push::{self, PushOutcome, PushRequest};
 use gm_core::rebuild::{self, RebuildRequest};
 use gm_core::remote_url::RemoteUrl;
 use gm_core::restore;
+use gm_core::retired;
 use gm_core::scan;
 use gm_core::sync::{self, SyncReport, SyncRequest, TargetStatus};
 use serde_json::{Value, json};
@@ -609,6 +610,9 @@ async fn config_command(app: &App, c: ConfigCommand) -> Result<Reply> {
         flatten("", &data, &mut lines);
         return Ok(Reply::new(data, lines.join("\n")));
     }
+    if matches!(c, ConfigCommand::Migrate) {
+        return migrate(app).await;
+    }
     let global = match &c {
         ConfigCommand::List(s)
         | ConfigCommand::Get { scope: s, .. }
@@ -616,7 +620,7 @@ async fn config_command(app: &App, c: ConfigCommand) -> Result<Reply> {
         | ConfigCommand::Unset { scope: s, .. }
         | ConfigCommand::Export { scope: s, .. }
         | ConfigCommand::Import { scope: s, .. } => s.global,
-        ConfigCommand::Path => false,
+        ConfigCommand::Path | ConfigCommand::Migrate => false,
     };
     if global {
         config_in::<GlobalConfig>(app, &app.ctx.paths.global_config(), c)
@@ -626,6 +630,51 @@ async fn config_command(app: &App, c: ConfigCommand) -> Result<Reply> {
             .map_err(|e| e.hint("add --global to use the user's settings"))?;
         config_in::<RepoConfig>(app, &repo.config_path(), c)
     }
+}
+
+async fn migrate(app: &App) -> Result<Reply> {
+    let repo = repo(app).await.ok();
+    let done = if app.global.dry_run {
+        let local = repo.as_ref().map(Repo::config).transpose()?;
+        retired::Migrated {
+            changed: retired::leftovers(&app.ctx.config, local.as_ref()),
+            copies: vec![],
+        }
+    } else {
+        retired::migrate(&app.ctx, repo.as_ref()).await?
+    };
+    let c = &done.changed;
+    let mut lines = vec![];
+    for id in &c.sections {
+        lines.push(format!("settings of the provider {id}: removed"));
+    }
+    if let Some(id) = &c.default_provider {
+        lines.push(format!("default provider {id}: replaced by the normal default"));
+    }
+    for name in &c.targets {
+        lines.push(format!("backup target {name}: turned off, its address stays"));
+    }
+    lines.extend(done.copies.iter().map(|p| format!("old settings: {}", p.display())));
+    if lines.is_empty() {
+        lines.push("The settings name no provider that gm no longer supports.".into());
+    } else if app.global.dry_run {
+        lines.insert(0, "Would change:".into());
+    }
+    let mut reply = Reply::new(
+        json!({ "dry_run": app.global.dry_run, "changed": c, "previous": done.copies }),
+        lines.join("\n"),
+    );
+    for id in &c.with_token {
+        reply.warnings.push(format!(
+            "gm may still have a token for {id}, so its settings stay; `gm auth logout {id}` deletes both"
+        ));
+    }
+    if repo.is_none() {
+        reply
+            .warnings
+            .push("only your own settings were looked at; run this in each repository that has backup targets".into());
+    }
+    Ok(reply)
 }
 
 fn config_in<T: Versioned>(app: &App, path: &Path, c: ConfigCommand) -> Result<Reply> {
@@ -678,10 +727,8 @@ fn config_in<T: Versioned>(app: &App, path: &Path, c: ConfigCommand) -> Result<R
                 return Ok(Reply::planned(format!("replace {}", path.display())));
             }
             let mut copy = None;
-            if let Ok(old) = std::fs::read(path) {
-                let to = path.with_extension(format!("toml.{}.bak", journal::now().replace(':', "")));
-                fsutil::create_private(&to)?.write_all(&old)?;
-                copy = Some(to);
+            if path.exists() {
+                copy = Some(retired::keep_copy(path)?);
             }
             config::replace(path, &new)?;
             Ok(Reply::new(
@@ -689,7 +736,7 @@ fn config_in<T: Versioned>(app: &App, path: &Path, c: ConfigCommand) -> Result<R
                 format!("Imported into {}.", path.display()),
             ))
         }
-        ConfigCommand::Path => unreachable!("handled by the caller"),
+        ConfigCommand::Path | ConfigCommand::Migrate => unreachable!("handled by the caller"),
     }
 }
 
@@ -903,12 +950,6 @@ async fn add_target(app: &App, repo: &Repo, new: NewTarget) -> Result<(BackupTar
             ErrorCode::Rejected,
             "this is the primary repository itself, not a backup",
         );
-    }
-    let (primary_url, others) = sync::destinations(&app.ctx, repo, &config).await;
-    policy::refuse_replication(&app.registry, (&name, &url), primary_url.as_ref(), &others)?;
-    // The new target may also be the repository that an older one overwrites.
-    for (other, address) in &others {
-        policy::refuse_replication(&app.registry, (other, address), None, &[(name.clone(), url.clone())])?;
     }
     if let Some(b) = config.backups.iter().find(|b| b.url == raw) {
         return err(

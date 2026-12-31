@@ -79,12 +79,6 @@ async fn rebuild(
             config.primary
         )));
     }
-    policy::refuse_replication(
-        registry,
-        (&dest.name, &dest.url),
-        None,
-        &[(r.source_name.clone(), r.source.clone())],
-    )?;
     let stage = if stage::is_stored(&dest.url) {
         let objects = repo.common_dir.join("objects");
         Some(Stage::open(ctx, &repo.git, Some(&objects), &dest.url).await?)

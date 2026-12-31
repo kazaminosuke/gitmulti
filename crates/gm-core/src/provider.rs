@@ -327,12 +327,6 @@ pub trait Provider: Send + Sync {
         }
     }
 
-    /// Another repository that the service overwrites with what it receives, as
-    /// [`RemoteUrl::identity`] writes it.
-    fn replicates_to(&self, _url: &RemoteUrl) -> Option<String> {
-        None
-    }
-
     fn matches(&self, url: &RemoteUrl) -> bool {
         let d = self.descriptor();
         d.schemes.contains(&url.scheme.as_str())
@@ -493,9 +487,13 @@ pub struct Registry(pub Vec<Arc<dyn Provider>>);
 
 impl Registry {
     pub fn get(&self, id: &str) -> Result<Arc<dyn Provider>> {
-        self.0.iter().find(|p| p.descriptor().id == id).cloned().ok_or_else(|| {
-            GmError::new(ErrorCode::NotFound, format!("unknown provider: {id}"))
-                .hint("`gm provider list` shows the known providers")
+        if let Some(p) = self.0.iter().find(|p| p.descriptor().id == id) {
+            return Ok(p.clone());
+        }
+        Err(match crate::retired::by_id(id) {
+            Some(r) => r.error(),
+            None => GmError::new(ErrorCode::NotFound, format!("unknown provider: {id}"))
+                .hint("`gm provider list` shows the known providers"),
         })
     }
     /// The provider for a URL. `generic` accepts whatever nobody else claims.

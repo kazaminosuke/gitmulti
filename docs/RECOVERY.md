@@ -66,7 +66,7 @@ gmulti sync --status
 ```sh
 gmulti clone <URL>                                              # Remoteが無事な場合
 gmulti restore --from-remote <バックアップ先のURL> --to ./project                # 通常のGit Remote
-gmulti restore --from-remote rclone-bundle://<remote>/<path> --to ./project    # rclone:// と ipfs:// も同じ
+gmulti restore --from-remote rclone-bundle://<remote>/<path> --to ./project
 gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファイル> --to ./project
 ```
 
@@ -115,7 +115,7 @@ gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファ
 記録した内容は `gmulti history purged` で確認できます。機密ではないファイルまで止まる場合は、内容を確かめてから
 `gmulti history release <ID> --reason <理由>` で許可します。操作ID、コミット、ファイルのどれでも指定できます。
 
-次の場所からは、完全に消せるとは限りません。第三者のCloneとFork、Nostr・Radicle・IPFS・Freenetなどの分散型
+次の場所からは、完全に消せるとは限りません。第三者のCloneとFork、Nostr・Radicle・Freenetなどの分散型
 ネットワーク、Software Heritage、検索エンジンやアーカイブの写し。
 
 ## rcloneのBundleが減る条件

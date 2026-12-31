@@ -279,10 +279,10 @@ fn nothing_private_goes_to_a_public_target() {
     s.gm(&["sync"]).ok();
     // A public-only network is refused without looking at any declaration.
     s.gm(&["config", "set", "primary_visibility", "private"]).ok();
-    s.gm(&["provider", "enable", "gitopia"]).ok();
-    s.gm(&["push", "gitopia://alice/demo", "main"])
+    s.gm(&["provider", "enable", "freenet"]).ok();
+    s.gm(&["push", "freenet::abc/demo", "main"])
         .fails(13, "dependency_missing");
-    s.gm(&["backup", "add", "n", "gitopia://alice/demo"])
+    s.gm(&["backup", "add", "n", "freenet::abc/demo"])
         .fails(12, "visibility_policy");
 }
 
@@ -325,30 +325,4 @@ fn no_provider_leaves_out_the_synchronisation_after_a_push() {
         assert_eq!(p["pacing"]["after_push"], true, "{}", p["id"]);
         assert_eq!(p["pacing"]["min_interval_secs"], 0, "{}", p["id"]);
     }
-}
-
-#[test]
-fn a_service_that_overwrites_another_copy_is_refused() {
-    let (s, _) = Sandbox::with_origin();
-    s.gm(&["provider", "enable", "gerrithub"]).ok();
-    s.git(&["remote", "set-url", "origin", "git@github.com:Own/Demo.git"]);
-    let gerrit = "https://review.gerrithub.io/a/own/demo";
-    let v = s.gm(&["backup", "add", "review", gerrit]).fails(1, "rejected");
-    assert!(v["error"]["cause"].as_str().unwrap().contains("the primary"), "{v:#}");
-    // The other way round: GerritHub already updates the GitHub repository.
-    s.git(&["remote", "set-url", "origin", gerrit]);
-    s.gm(&["backup", "add", "hub", "https://github.com/own/demo"])
-        .fails(1, "rejected");
-    // A new primary must not write to the only copy that is left either.
-    s.git(&["remote", "set-url", "origin", "https://example.invalid/own/demo"]);
-    s.gm(&["backup", "add", "hub", "https://github.com/own/demo", "--allow-public"])
-        .ok();
-    s.git(&["remote", "set-url", "origin", gerrit]);
-    let v = s
-        .gm(&["primary", "rebuild", "--from", "hub", "--dry-run"])
-        .fails(1, "rejected");
-    assert!(
-        v["error"]["cause"].as_str().unwrap().contains("the backup hub"),
-        "{v:#}"
-    );
 }

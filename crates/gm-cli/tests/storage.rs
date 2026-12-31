@@ -77,121 +77,36 @@ fn bundles_are_a_complete_remote() {
     full_cycle(&Sandbox::with_origin().0, "rclone-bundle://enc/cycle");
 }
 
-#[test]
-fn the_archive_of_git_remote_rclone_is_a_complete_remote() {
-    let (s, _) = Sandbox::with_origin();
-    s.gm(&["provider", "enable", "rclone-git"]).ok();
-    full_cycle(&s, "rclone://enc/cycle");
-}
-
-/// A repository on IPFS and its address.
-fn on_ipfs() -> (Sandbox, String) {
-    let (s, _) = Sandbox::with_origin();
-    s.tool("ipfs", world::IPFS);
-    s.gm(&["config", "set", "primary_visibility", "public"]).ok();
-    s.gm(&["provider", "enable", "ipfs"]).ok();
-    let v = s.gm(&["repo", "create", "demo", "--provider", "ipfs", "--public"]).ok();
-    (s, v["data"]["repository"]["clone_url"].as_str().unwrap().to_owned())
-}
-
-#[test]
-fn a_repository_on_ipfs_is_a_complete_remote() {
-    let (s, url) = on_ipfs();
-    full_cycle(&s, &url);
-    // Without the key the repository can be read, but not changed.
-    fs::remove_dir_all(s.path("home/ipfs/key")).unwrap();
-    s.gm(&["fetch", "store"]).ok();
-    s.commit("d.txt", "four\n");
-    s.gm(&["push", "store", "main:other"]).fails(3, "auth_required");
-}
-
-#[test]
-fn a_name_that_does_not_resolve_is_not_an_empty_repository() {
-    let (s, url) = on_ipfs();
-    s.gm(&["push", &url, "main"]).ok();
-    let names = s.path("home/ipfs/name");
-    fs::rename(&names, s.path("home/ipfs/hidden")).unwrap();
-    s.gm(&["push", &url, "main"]).fails(14, "not_found");
-    assert_eq!(
-        fs::read_dir(&names).unwrap().count(),
-        0,
-        "gm published over an unknown state"
-    );
-}
-
-#[test]
-fn an_object_with_the_content_of_another_one_is_refused() {
-    let (s, url) = on_ipfs();
-    s.gm(&["push", &url, "main"]).ok();
-    // Git itself does not compare an object that has a file of its own with its name.
-    let key = url.strip_prefix("ipfs://").unwrap();
-    let cid = fs::read_to_string(s.path("home/ipfs/name").join(key)).unwrap();
-    let objects = s.path("home/ipfs/cid").join(cid.trim()).join("objects");
-    let file = |oid: &str| objects.join(&oid[..2]).join(&oid[2..]);
-    let blob = s.git(&["rev-parse", "HEAD:a.txt"]);
-    let other = s.git(&["rev-parse", "HEAD^{tree}"]);
-    assert!(file(&blob).exists() && file(&other).exists());
-    fs::remove_file(file(&blob)).unwrap();
-    fs::copy(file(&other), file(&blob)).unwrap();
-    let v = s.gm(&["clone", &url, "copy"]).fails(1, "backup_failed");
-    assert!(v["error"].to_string().contains(&blob), "{v:#}");
-    assert!(!s.work().join("copy").exists());
-}
-
 /// Purged history must not leave its large files behind.
 #[test]
 fn a_purge_also_deletes_the_lfs_files_of_the_purged_history() {
-    for kind in ["rclone-bundle://enc/demo", "rclone://enc/demo", "ipfs"] {
-        let (s, url) = match kind {
-            "ipfs" => on_ipfs(),
-            url => {
-                let s = Sandbox::with_origin().0;
-                s.gm(&["provider", "enable", "rclone-git"]).ok();
-                (s, url.to_owned())
-            }
-        };
-        s.backup_key();
-        let kept = s.commit_lfs("model.bin", b"harmless\n");
-        s.gm(&["push", &url, "main"]).ok();
-        let bad = s.commit_lfs("dump.bin", b"launch code\n");
-        s.gm(&["push", &url, "main"]).ok();
-        s.git(&["reset", "-q", "--hard", "HEAD~1"]);
-        s.commit("clean.txt", "fine\n");
-        let stored = || -> String {
-            let from = match kind {
-                "ipfs" => {
-                    let key = url.strip_prefix("ipfs://").unwrap();
-                    let cid = fs::read_to_string(s.path("home/ipfs/name").join(key)).unwrap();
-                    s.path("home/ipfs/cid").join(cid.trim()).join("lfs")
-                }
-                _ => s.path("home/rclone/enc/demo/lfs"),
-            };
-            let out = s.command("find", &from).args([".", "-type", "f"]).output().unwrap();
-            String::from_utf8(out.stdout).unwrap()
-        };
-        assert!(
-            stored().contains(&kept) && stored().contains(&bad),
-            "{kind}: {}",
-            stored()
-        );
-        confirm(&s, &["push", &url, "main", "--purge-sensitive"]);
-        assert!(stored().contains(&kept), "{kind} lost a file that is still in use");
-        assert!(!stored().contains(&bad), "{kind} still has {bad}");
-        s.gm(&["clone", &url, "copy"]).ok();
-        let git = s.work().join("copy/.git");
-        let file = Sandbox::lfs_path(git.to_str().unwrap(), &kept);
-        assert_eq!(fs::read(file).unwrap(), b"harmless\n", "{kind}");
-    }
+    let (s, _) = Sandbox::with_origin();
+    let url = "rclone-bundle://enc/demo";
+    s.backup_key();
+    let kept = s.commit_lfs("model.bin", b"harmless\n");
+    s.gm(&["push", url, "main"]).ok();
+    let bad = s.commit_lfs("dump.bin", b"launch code\n");
+    s.gm(&["push", url, "main"]).ok();
+    s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    s.commit("clean.txt", "fine\n");
+    let stored = || stored(&s, "demo/lfs");
+    assert!(stored().contains(&kept) && stored().contains(&bad), "{:?}", stored());
+    confirm(&s, &["push", url, "main", "--purge-sensitive"]);
+    assert!(stored().contains(&kept), "a file that is still in use was lost");
+    assert!(!stored().contains(&bad), "{bad} is still there");
+    s.gm(&["clone", url, "copy"]).ok();
+    let git = s.work().join("copy/.git");
+    let file = Sandbox::lfs_path(git.to_str().unwrap(), &kept);
+    assert_eq!(fs::read(file).unwrap(), b"harmless\n");
 }
 
 #[test]
 fn an_upload_that_fails_leaves_the_storage_as_it_was() {
     let (s, _) = Sandbox::with_origin();
-    s.gm(&["provider", "enable", "rclone-git"]).ok();
-    let url = "rclone://enc/demo";
+    let url = "rclone-bundle://enc/demo";
     s.gm(&["push", url, "main"]).ok();
     let before = stored(&s, "demo");
-    assert_eq!(before.len(), 2, "{before:?}");
+    assert_eq!(before.len(), 3, "{before:?}");
     s.commit("b.txt", "two\n");
     // Uploads "work", but the storage cuts them off.
     s.tool(
@@ -207,107 +122,48 @@ fn an_upload_that_fails_leaves_the_storage_as_it_was() {
     s.tool("rclone", FAKE_RCLONE);
     s.gm(&["push", url, "main"]).ok();
     let after = stored(&s, "demo");
-    assert!(after.len() == 2 && after != before, "{after:?}");
+    assert!(after.len() > before.len(), "{after:?}");
 }
 
 /// Storage has no lease, so gm looks again directly before it uploads.
 #[test]
 fn an_upload_of_another_computer_is_not_overwritten() {
     use std::os::unix::fs::PermissionsExt;
-    for url in ["rclone://enc/demo", "rclone-bundle://enc/demo"] {
-        let (s, _) = Sandbox::with_origin();
-        s.gm(&["provider", "enable", "rclone-git"]).ok();
-        s.gm(&["provider", "enable", "rclone"]).ok();
-        s.gm(&["push", url, "main"]).ok();
-        let (demo, ours, theirs) = (s.path("home/rclone/enc/demo"), s.path("ours"), s.path("theirs"));
-        let copy = |from: &std::path::Path, to: &std::path::Path| {
-            fs::create_dir(to).unwrap();
-            for f in fs::read_dir(from).unwrap() {
-                let f = f.unwrap();
-                fs::copy(f.path(), to.join(f.file_name())).unwrap();
-            }
-        };
-        copy(&demo, &ours);
-        s.gm(&["push", url, "main:theirs"]).ok();
-        fs::rename(&demo, &theirs).unwrap();
-        copy(&ours, &demo);
-        s.commit("b.txt", "two\n");
-        // The hook runs after gm read the storage and before it uploads.
-        let hook = s.work().join(".git/hooks/pre-push");
-        fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(
-            &hook,
-            format!(
-                "#!/bin/sh\nrm -r '{0}' && cp -r '{1}' '{0}'\n",
-                demo.display(),
-                theirs.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        s.gm(&["push", url, "main"]).fails(7, "remote_changed");
-        let v = s.gm(&["restore", "--from-remote", url, "--to", "all"]).ok();
-        assert!(v["data"]["refs"].get("refs/heads/theirs").is_some(), "{v:#}");
-        fs::remove_file(&hook).unwrap();
-        s.gm(&["push", url, "main"]).ok();
-    }
-}
-
-#[test]
-fn a_stored_archive_cannot_run_programs_or_leave_its_directory() {
+    let url = "rclone-bundle://enc/demo";
     let (s, _) = Sandbox::with_origin();
-    s.gm(&["provider", "enable", "rclone-git"]).ok();
-    let url = "rclone://enc/demo";
+    s.gm(&["provider", "enable", "rclone"]).ok();
     s.gm(&["push", url, "main"]).ok();
-    let dir = s.path("home/rclone/enc/demo");
-    let name = stored(&s, "demo").into_iter().find(|f| f.starts_with("repo-")).unwrap();
-    // The same objects, plus things that somebody with access to the storage could add.
-    let old = fs::read(dir.join(&name)).unwrap();
-    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
-    let mut source = tar::Archive::new(flate2::read::GzDecoder::new(&old[..]));
-    for e in source.entries().unwrap() {
-        let e = e.unwrap();
-        let h = e.header().clone();
-        b.append(&h, e).unwrap();
-    }
-    let marker = s.path("ran");
-    for (path, text) in [
-        (
-            "repo/hooks/post-checkout",
-            format!("#!/bin/sh\ntouch {}\n", marker.display()),
-        ),
-        (
-            "repo/config",
-            format!("[core]\nfsmonitor = touch {}\n", marker.display()),
-        ),
-        ("evil", "x".into()),
-    ] {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(text.len() as u64);
-        h.set_mode(0o755);
-        // A path that climbs out must be written into the header by hand.
-        if path == "evil" {
-            h.as_mut_bytes()[..23].copy_from_slice(b"repo/objects/../../evil");
-            h.set_cksum();
-            b.append(&h, text.as_bytes()).unwrap();
-        } else {
-            b.append_data(&mut h, path, text.as_bytes()).unwrap();
+    let (demo, ours, theirs) = (s.path("home/rclone/enc/demo"), s.path("ours"), s.path("theirs"));
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        fs::create_dir(to).unwrap();
+        for f in fs::read_dir(from).unwrap() {
+            let f = f.unwrap();
+            fs::copy(f.path(), to.join(f.file_name())).unwrap();
         }
-    }
-    let new = b.into_inner().unwrap().finish().unwrap();
-    use sha1::Digest;
-    fs::remove_file(dir.join(&name)).unwrap();
-    let file = format!("repo-{}.tar.gz", hex::encode(sha1::Sha1::digest(&new)));
-    fs::write(dir.join(&file), &new).unwrap();
-    s.gm(&["clone", url, "copy"]).ok();
-    assert_eq!(
-        s.git(&["-C", s.work().join("copy").to_str().unwrap(), "rev-parse", "HEAD"]),
-        s.head()
-    );
-    assert!(!marker.exists());
-    // Damage is noticed.
-    fs::write(dir.join(&file), &new[..new.len() - 9]).unwrap();
-    s.gm(&["clone", url, "copy2"]).fails(1, "backup_failed");
+    };
+    copy(&demo, &ours);
+    s.gm(&["push", url, "main:theirs"]).ok();
+    fs::rename(&demo, &theirs).unwrap();
+    copy(&ours, &demo);
+    s.commit("b.txt", "two\n");
+    // The hook runs after gm read the storage and before it uploads.
+    let hook = s.work().join(".git/hooks/pre-push");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nrm -r '{0}' && cp -r '{1}' '{0}'\n",
+            demo.display(),
+            theirs.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    s.gm(&["push", url, "main"]).fails(7, "remote_changed");
+    let v = s.gm(&["restore", "--from-remote", url, "--to", "all"]).ok();
+    assert!(v["data"]["refs"].get("refs/heads/theirs").is_some(), "{v:#}");
+    fs::remove_file(&hook).unwrap();
+    s.gm(&["push", url, "main"]).ok();
 }
 
 #[test]

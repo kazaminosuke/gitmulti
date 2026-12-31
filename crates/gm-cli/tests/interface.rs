@@ -449,54 +449,6 @@ fn seen(mock: &Mock, start: &str) -> String {
 }
 
 #[test]
-fn gerrithub_uses_authenticated_paths_and_strips_the_json_prefix() {
-    let (s, mock) = hosted("gerrithub", |l, _| match l {
-        "GET /a/accounts/self" => (200, "", ")]}'\n{\"_account_id\":1,\"username\":\"alice\"}".into()),
-        "GET /a/projects/alice%2Fdemo" => (
-            200,
-            "",
-            ")]}'\n{\"id\":\"alice%2Fdemo\",\"name\":\"alice/demo\"}".into(),
-        ),
-        "GET /a/projects/?n=5" => (200, "", ")]}'\n{\"alice/demo\":{\"id\":\"alice%2Fdemo\"}}".into()),
-        "GET /projects/open%2Fdemo" => (200, "", ")]}'\n{\"name\":\"open/demo\"}".into()),
-        "PUT /a/projects/open%2Fdemo" => (201, "", ")]}'\n{}".into()),
-        _ => (404, "", "Not found".into()),
-    });
-    s.gm(&["config", "set", "--global", "providers.gerrithub.account", "alice"])
-        .ok();
-    assert_eq!(
-        s.gm(&["auth", "status", "gerrithub"]).ok()["data"]["providers"][0]["status"]["account"],
-        "alice"
-    );
-    assert!(
-        seen(&mock, "GET /a/accounts/self")
-            .to_lowercase()
-            .contains("authorization: basic ")
-    );
-    let v = s.gm(&["repo", "info", "https://review.gerrithub.io/alice/demo"]).ok();
-    assert_eq!(
-        v["data"]["repository"]["clone_url"],
-        "https://review.gerrithub.io/alice/demo"
-    );
-    // Only the owner sees this one. The next one answers without a password.
-    assert_eq!(v["data"]["repository"]["visibility"], "private");
-    let v = s.gm(&["repo", "info", "open/demo", "--provider", "gerrithub"]).ok();
-    assert_eq!(v["data"]["repository"]["visibility"], "public");
-    assert!(
-        !seen(&mock, "GET /projects/open%2Fdemo")
-            .to_lowercase()
-            .contains("authorization")
-    );
-    let v = s.gm(&["repo", "list", "--provider", "gerrithub", "--limit", "5"]).ok();
-    assert_eq!(v["data"]["repositories"][0]["name"], "alice/demo");
-    // The server decides who reads a new project, so gm must not promise a private one.
-    s.gm(&["repo", "create", "open/demo", "--provider", "gerrithub"])
-        .fails(9, "unsupported");
-    s.gm(&["repo", "create", "open/demo", "--provider", "gerrithub", "--public"])
-        .ok();
-}
-
-#[test]
 fn gitmoap_looks_up_the_group_and_follows_pages() {
     let repo = r#"{"full_path":"team/demo","visibility":"private","default_branch":"main"}"#;
     let (s, mock) = hosted("gitmoap", move |l, _| match l {

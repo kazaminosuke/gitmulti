@@ -45,15 +45,12 @@ pub fn segment(s: &str) -> String {
 pub enum Auth {
     None,
     Bearer(Secret),
-    Basic(String, Secret),
 }
 
 pub struct Api {
     client: reqwest::Client,
     base: String,
     auth: Auth,
-    /// Gerrit prefixes JSON with `)]}'`.
-    pub strip_xssi: bool,
     /// Keeps the waiting time that the service asks for.
     pub cooldown: Option<crate::cooldown::Cooldown>,
 }
@@ -79,7 +76,6 @@ impl Api {
             client,
             base,
             auth,
-            strip_xssi: false,
             cooldown: None,
         })
     }
@@ -95,9 +91,6 @@ impl Api {
         self.send(Method::POST, path, Some(body)).await
     }
 
-    pub async fn put(&self, path: &str, body: Value) -> Result<Reply> {
-        self.send(Method::PUT, path, Some(body)).await
-    }
     pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Reply> {
         if let Some(c) = &self.cooldown {
             c.check()?;
@@ -201,7 +194,6 @@ impl Api {
         request = match &self.auth {
             Auth::None => request,
             Auth::Bearer(t) => request.bearer_auth(t.expose()),
-            Auth::Basic(u, p) => request.basic_auth(u, Some(p.expose())),
         };
         if let Some(body) = body {
             request = request.json(body);
@@ -234,10 +226,7 @@ impl Api {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if self.strip_xssi {
-            text = text.trim_start_matches(")]}'").to_owned();
-        }
+        let text = String::from_utf8_lossy(&bytes);
         let json: Option<Value> = serde_json::from_str(&text).ok();
 
         if status.is_success() {

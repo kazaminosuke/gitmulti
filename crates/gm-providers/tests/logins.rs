@@ -81,5 +81,5 @@ async fn a_token_is_checked_and_then_stored() {
             assert_eq!(stored().as_deref(), Some("good-token-123"), "{} lost its token", d.id);
         }
     }
-    assert_eq!(seen, 7);
+    assert_eq!(seen, 6);
 }

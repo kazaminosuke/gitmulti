@@ -235,6 +235,13 @@ fn provider_tables_are_current() {
     for n in gm_providers::NOT_INCLUDED {
         let _ = writeln!(o, "| {} | {} |", n.name, n.reason);
     }
+    o.push_str(
+        "\n## No longer supported\n\nSettings that still name one of these stay readable; `gm config migrate` cleans them up. \
+         gm deletes no repository, key or token there.\n\n| Provider | Reading old data without gm |\n| --- | --- |\n",
+    );
+    for r in gm_core::retired::RETIRED {
+        let _ = writeln!(o, "| {} (`{}`) | {} |", r.name, r.id, r.read_with);
+    }
     check("PROVIDERS.md", &o.replace("`gm ", "`gmulti "));
 }
 
