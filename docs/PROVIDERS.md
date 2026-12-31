@@ -32,11 +32,11 @@ No provider was tested by writing to a real account. The table says `partial` wh
 | `freenet` | [Freenet Git](https://freenet.org) | decentralised | no | experimental | yes | source read |
 | `keybase` | [Keybase Git](https://keybase.io) | hosted | no | experimental | no | source read |
 | `rclone` | [rclone storage (crypt)](https://rclone.org/crypt/) | storage | yes | stable | no | round trip |
+| `rclone-git` | [git-remote-rclone format](https://github.com/redstreet/git-remote-rclone) | storage | no | experimental | no | round trip |
 | `filebase` | [Filebase and other hosted IPFS storage](https://filebase.com) | storage | no | experimental | no | docs only |
 | `gitflow` | [GitFlow Cloud](https://gitflow.cloud) | hosted | no | experimental | no | docs only |
 | `gosh` | [GOSH](https://gosh.sh) | decentralised | no | experimental | yes | docs only |
 | `ipfs` | [Git IPFS Remote Bridge](https://github.com/ElettraSciComp/Git-IPFS-Remote-Bridge) | remote helper | no | experimental | yes | source read |
-| `rclone-git` | [git-remote-rclone](https://github.com/redstreet/git-remote-rclone) | remote helper | no | experimental | no | source read |
 | `gitopia` | [Gitopia](https://gitopia.com) | decentralised | no | experimental | yes | docs only |
 | `reticulum` | [Reticulum Git](https://reticulum.network) | decentralised | no | experimental | no | source read |
 | `generic` | [Generic Git remote](https://git-scm.com) | remote helper | yes | stable | no | round trip |
@@ -62,11 +62,11 @@ Reasons for `partial` and `no` are listed below for each provider.
 | `freenet` | partial | no | no | partial | partial | no | no | no | partial |
 | `keybase` | partial | partial | no | partial | no | partial | no | partial | partial |
 | `rclone` | no | no | no | no | no | no | no | no | partial |
+| `rclone-git` | no | no | no | no | no | no | no | no | partial |
 | `filebase` | no | no | no | no | no | no | no | no | partial |
 | `gitflow` | no | no | no | no | no | no | no | no | partial |
 | `gosh` | no | no | no | no | no | no | no | no | partial |
 | `ipfs` | no | no | no | no | no | no | no | no | partial |
-| `rclone-git` | no | no | no | no | no | no | no | no | partial |
 | `gitopia` | no | no | no | no | no | no | no | no | partial |
 | `reticulum` | no | no | no | no | no | no | no | no | partial |
 | `generic` | no | no | no | no | no | no | no | no | yes |
@@ -88,11 +88,11 @@ Reasons for `partial` and `no` are listed below for each provider.
 | `freenet` | partial | partial | partial | partial | partial | partial | no | no |
 | `keybase` | partial | partial | partial | partial | partial | partial | partial | partial |
 | `rclone` | partial | yes | yes | yes | partial | yes | partial | yes |
+| `rclone-git` | partial | yes | yes | yes | partial | yes | partial | yes |
 | `filebase` | partial | partial | partial | partial | partial | partial | partial | partial |
 | `gitflow` | partial | partial | partial | partial | partial | partial | partial | no |
 | `gosh` | partial | partial | partial | partial | partial | partial | no | no |
 | `ipfs` | partial | partial | partial | partial | partial | partial | no | no |
-| `rclone-git` | partial | partial | no | partial | no | no | partial | no |
 | `gitopia` | partial | partial | partial | partial | partial | partial | no | no |
 | `reticulum` | partial | partial | partial | partial | partial | partial | partial | no |
 | `generic` | yes | yes | yes | yes | yes | yes | partial | partial |
@@ -352,6 +352,23 @@ Reasons for `partial` and `no` are listed below for each provider.
 - `branch_delete` partial: every bundle is a full copy; older ones keep deleted branches
 - `private_repos` partial: private only on an rclone crypt remote
 
+### git-remote-rclone format (`rclone-git`)
+
+- URL schemes: `rclone`
+- Needs `rclone`: pacman -S rclone, or https://rclone.org/downloads/
+- Limits: depends on the storage behind the rclone remote; each push uploads the whole repository again
+- URL: rclone://<rclone remote>/<path>. gm reads and writes the files itself, so git-remote-rclone is not needed, but it can read them.
+- Prefer the `rclone` provider: this format keeps only the newest state and has no protection against two computers that upload at the same time.
+- `auth_status`, `login`, `logout` no: rclone owns the credentials; run `rclone config`
+- `identities` no: storage has no identities
+- `identity_export` no: back up rclone.conf yourself; without the crypt passwords the data is lost
+- `repo_create` no: the first `gmulti sync` creates the directory
+- `repo_list`, `repo_info` no: this is a backup target, not a Git remote; use `gmulti sync` and `gmulti restore`
+- `clone` partial: use `gmulti restore --from-remote <url> --to <directory>`
+- `fetch` partial: use `gmulti restore --from-remote <url> --ref <ref>`
+- `branch_delete` partial: every bundle is a full copy; older ones keep deleted branches
+- `private_repos` partial: private only on an rclone crypt remote
+
 ### Filebase and other hosted IPFS storage (`filebase`)
 
 - Needs `rclone`: pacman -S rclone, or https://rclone.org/downloads/
@@ -406,21 +423,6 @@ Reasons for `partial` and `no` are listed below for each provider.
 - `clone`, `fetch`, `push`, `force_push`, `branch_create`, `branch_delete`, `tags` partial: passed to the installed remote helper; not tested
 - `private_repos` no: IPFS content is public
 - `lfs` no: the bridge does not support Git LFS
-
-### git-remote-rclone (`rclone-git`)
-
-- URL schemes: `rclone`
-- Needs `git-remote-rclone`: https://github.com/redstreet/git-remote-rclone
-- Needs `rclone`: pacman -S rclone, or https://rclone.org/downloads/
-- Limits: unknown
-- Prefer the `rclone` provider: this helper re-creates commits, so signed commits can change their ID, and it has no lock.
-- `auth_status`, `login`, `logout`, `identities`, `identity_export`, `repo_list`, `repo_info` no: gm has no interface for this; use the service's own tools
-- `repo_create` no: the first push creates the repository
-- `clone`, `fetch`, `push`, `branch_create` partial: branches only
-- `force_push`, `branch_delete` no: the helper uses fast-import and cannot replace or delete refs
-- `tags` no: the helper copies only refs/heads/*
-- `private_repos` partial: private only on an rclone crypt remote; declare the visibility yourself
-- `lfs` no: not supported by the helper
 
 ### Gitopia (`gitopia`)
 

@@ -22,6 +22,13 @@ pub struct Dest {
     pub push_arg: String,
 }
 
+impl Dest {
+    /// Whether the other side compares the old commit itself, and `push --dry-run` works.
+    pub fn is_native(&self) -> bool {
+        self.url.is_native() || crate::stage::is_stored(&self.url)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Keep the old commit in a rescue ref on the remote. A local one is always kept.
@@ -180,7 +187,7 @@ pub async fn apply(
     if !options.no_rescue {
         rescue(ctx, repo, dest, remote, changes, options, journal).await?;
     }
-    if !dest.url.is_native() {
+    if !dest.is_native() {
         // Helpers cannot be trusted to enforce a lease, so compare right before the push.
         let current = repo.git.ls_remote_all(dest.url.as_str()).await?;
         for c in changes {
@@ -400,7 +407,7 @@ async fn rescue(
         .await?;
 
     let mut cmd = repo.git.push().arg("--no-verify").timeout(ctx.timeout());
-    if dest.url.is_native() {
+    if dest.is_native() {
         cmd = cmd.args(remote_refs.iter().map(|(r, _)| format!("--force-with-lease={r}:")));
     }
     let out = cmd
@@ -446,7 +453,7 @@ async fn push_group(repo: &Repo, dest: &Dest, group: &[RefChange], options: &Opt
         args.push("--atomic".into());
     }
     args.extend(options.push_options.iter().map(|o| format!("--push-option={o}")));
-    let native = dest.url.is_native();
+    let native = dest.is_native();
     if native {
         args.extend(
             group

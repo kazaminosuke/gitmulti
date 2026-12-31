@@ -8,7 +8,7 @@ use std::sync::Arc;
 struct GitOnly(&'static Descriptor);
 
 pub fn all() -> Vec<Arc<dyn Provider>> {
-    [&GITFLOW, &GOSH, &IPFS, &RCLONE_GIT, &GITOPIA, &RETICULUM, &GENERIC]
+    [&GITFLOW, &GOSH, &IPFS, &GITOPIA, &RETICULUM, &GENERIC]
         .into_iter()
         .map(|d| Arc::new(GitOnly(d)) as Arc<dyn Provider>)
         .collect()
@@ -181,42 +181,6 @@ static IPFS: Descriptor = Descriptor {
         "`git ipfs install` replaces hooks and the origin remote; gm does not run it.",
         "Needs a running Kubo node.",
         "A push creates a new address and the helper edits the remote's URL. Only an address with an IPNS key can stay a fixed backup target.",
-    ],
-};
-
-static RCLONE_GIT: Descriptor = Descriptor {
-    id: "rclone-git",
-    name: "git-remote-rclone",
-    kind: Kind::Helper,
-    maturity: Maturity::Experimental,
-    evidence: Evidence::SourceRead,
-    default_enabled: false,
-    public_only: false,
-    hosts: &[],
-    schemes: &["rclone"],
-    homepage: "https://github.com/redstreet/git-remote-rclone",
-    tools: &[
-        Tool {
-            name: "git-remote-rclone",
-            install: "https://github.com/redstreet/git-remote-rclone",
-        },
-        Tool {
-            name: "rclone",
-            install: "pacman -S rclone, or https://rclone.org/downloads/",
-        },
-    ],
-    token: None,
-    limits: UNKNOWN,
-    capabilities: &caps(
-        Support::Partial("branches only"),
-        Support::No("the helper uses fast-import and cannot replace or delete refs"),
-        Support::No("the helper copies only refs/heads/*"),
-        Support::Partial("private only on an rclone crypt remote; declare the visibility yourself"),
-        Support::No("not supported by the helper"),
-        Support::No("the first push creates the repository"),
-    ),
-    notes: &[
-        "Prefer the `rclone` provider: this helper re-creates commits, so signed commits can change their ID, and it has no lock.",
     ],
 };
 

@@ -366,7 +366,14 @@ fn purging_a_deleted_branch_does_not_block_shared_history() {
     assert_eq!(report["remaining_remote_refs"].as_array().unwrap().len(), 0);
     assert!(report["required_actions"].to_string().contains("Older bundles"));
     s.commit("b.txt", "two\n");
-    s.gm(&["push"]).ok();
+    let v = s.gm(&["push"]).ok();
+    assert!(
+        v["warnings"].to_string().contains("older bundles still contain"),
+        "{v:#}"
+    );
+    // The branch in the bundles is up to date, so this only removes the older ones.
+    let v = s.gm(&["push", "cloud", "--purge-sensitive", "main"]).ok();
+    assert!(v["warnings"].to_string().contains("deleted 1 older bundle"), "{v:#}");
     s.gm(&["push", "origin", "leak"]).fails(5, "tainted_history");
     assert!(!s.refs(&origin).contains_key("refs/heads/leak"));
 }

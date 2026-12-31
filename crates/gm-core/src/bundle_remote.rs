@@ -52,12 +52,27 @@ impl Remote {
         let bad = |m: &str| {
             GmError::new(ErrorCode::InvalidUrl, m)
                 .target(url.as_str())
-                .hint("use rclone-bundle://<rclone remote>/<path>")
+                .hint("use rclone-bundle://<rclone remote>/<path>, or rclone://<rclone remote>/<path> for the format of git-remote-rclone")
         };
-        if url.scheme != SCHEME {
-            return Err(bad("not an rclone-bundle URL"));
-        }
-        let name = url.host.clone().unwrap_or_default();
+        let (name, path) = match url.scheme.as_str() {
+            SCHEME => (url.host.clone().unwrap_or_default(), url.path.clone()),
+            crate::stage::ARCHIVE_SCHEME => {
+                let raw = url.as_str();
+                let raw = raw.strip_prefix("rclone::").unwrap_or(raw);
+                match raw.strip_prefix("rclone://") {
+                    // git-remote-rclone keeps the slash, which matters for local disks and SFTP.
+                    Some(rest) => {
+                        let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
+                        (name.to_owned(), format!("/{path}"))
+                    }
+                    None => {
+                        let (name, path) = raw.split_once(':').ok_or_else(|| bad("no rclone remote"))?;
+                        (name.to_owned(), path.to_owned())
+                    }
+                }
+            }
+            _ => return Err(bad("not an address of rclone storage")),
+        };
         // A colon or comma would let the name carry an rclone connection string.
         if name.is_empty()
             || !name
@@ -66,13 +81,15 @@ impl Remote {
         {
             return Err(bad("invalid rclone remote name"));
         }
-        if url.path.is_empty() || url.path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        let path = path.trim_end_matches('/').to_owned();
+        let inner = path.strip_prefix('/').unwrap_or(&path);
+        if inner.is_empty() || inner.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
             return Err(bad("invalid path"));
         }
         Ok(Self {
             program: require("rclone", "pacman -S rclone, or https://rclone.org/downloads/")?,
             name,
-            path: url.path.clone(),
+            path,
             timeout: ctx.timeout(),
         })
     }
@@ -154,7 +171,7 @@ impl Remote {
         self.list("").await
     }
 
-    async fn list(&self, below: &str) -> Result<BTreeMap<String, u64>> {
+    pub(crate) async fn list(&self, below: &str) -> Result<BTreeMap<String, u64>> {
         let out = self
             .cmd()
             .args(["lsjson", "--files-only", "--no-modtime"])
@@ -267,54 +284,87 @@ impl Remote {
         Ok((Manifest { version: 1, bundles }, warnings))
     }
 
-    async fn put(&self, file: &str, value: &impl Serialize) -> Result<()> {
+    /// A small file, or nothing when it does not exist.
+    pub(crate) async fn read(&self, file: &str) -> Result<Option<String>> {
+        let out = self.cmd().arg("cat").arg(self.at(file)).output().await?;
+        match out.code {
+            Some(0) => Ok(Some(out.text())),
+            // 3 and 4: directory or file not found.
+            Some(3 | 4) => Ok(None),
+            _ => Err(self.fail("read the storage", &out.stderr)),
+        }
+    }
+
+    /// Uploads a file that did not exist before.
+    pub(crate) async fn store(&self, local: &Path, file: &str) -> Result<()> {
         let out = self
             .cmd()
-            .arg("rcat")
+            .args(["copyto", "--immutable"])
+            .arg(local)
             .arg(self.at(file))
-            .stdin(serde_json::to_vec_pretty(value)?)
             .output()
             .await?;
         if out.ok() {
             Ok(())
         } else {
-            Err(self.fail("write the backup manifest", &out.stderr))
+            Err(self.fail("upload to the storage", &out.stderr))
+        }
+    }
+
+    pub(crate) async fn delete(&self, file: &str) -> Result<bool> {
+        Ok(self.cmd().arg("deletefile").arg(self.at(file)).output().await?.ok())
+    }
+
+    async fn put(&self, file: &str, value: &impl Serialize) -> Result<()> {
+        self.write(file, serde_json::to_vec_pretty(value)?).await
+    }
+
+    pub(crate) async fn write(&self, file: &str, content: Vec<u8>) -> Result<()> {
+        let out = self
+            .cmd()
+            .arg("rcat")
+            .arg(self.at(file))
+            .stdin(content)
+            .output()
+            .await?;
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(self.fail("write to the storage", &out.stderr))
         }
     }
 
     /// Old bundles that hold nothing beyond the new one. The others stay, whatever their number.
-    async fn redundant(&self, repo: &Repo, all: &[Entry], refs: &Refs, keep: usize) -> Result<Vec<String>> {
+    async fn redundant(&self, git: &Git, all: &[Entry], refs: &Refs, keep: usize) -> Result<Vec<String>> {
         let newest: Vec<String> = refs.values().cloned().collect();
         let mut out = vec![];
         for entry in &all[..all.len().saturating_sub(keep)] {
             let tips: Vec<String> = entry.refs.values().cloned().collect();
-            let known = repo.git.existing(&tips).await?;
-            if tips.iter().all(|t| known.contains(t)) && repo.git.new_objects(&tips, &newest).await?.is_empty() {
+            let known = git.existing(&tips).await?;
+            if tips.iter().all(|t| known.contains(t)) && git.new_objects(&tips, &newest).await?.is_empty() {
                 out.push(entry.file.clone());
             }
         }
         Ok(out)
     }
 
-    /// Uploads one bundle with exactly `refs`.
-    pub async fn upload(&self, ctx: &Ctx, repo: &Repo, refs: &Refs, manifest: &Manifest) -> Result<Vec<String>> {
+    /// Uploads one bundle with exactly `refs`, whose commits are in the directory `objects`.
+    pub async fn upload(
+        &self,
+        ctx: &Ctx,
+        git: &Git,
+        objects: &Path,
+        refs: &Refs,
+        manifest: &Manifest,
+    ) -> Result<Vec<String>> {
         let mut warnings = vec![];
         let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
         let file = format!("gm-{}-{}.bundle", crate::journal::stamp(), random_hex(4)?);
         let local = work.path().join(&file);
-        make_bundle(repo, refs, work.path(), &local).await?;
+        make_bundle(git, objects, refs, work.path(), &local).await?;
         let (size, sha256) = crate::backup::sha256_file(&local)?;
 
-        let out = self
-            .cmd()
-            .args(["copyto", "--immutable"])
-            .arg(&local)
-            .arg(self.at(&file))
-            .output()
-            .await?;
-        if !out.ok() {
-            return Err(self.fail("upload the bundle", &out.stderr));
-        }
+        self.store(&local, &file).await?;
         if size <= READ_BACK {
             let copy = work.path().join("check");
             self.fetch(&file, &copy).await?;
@@ -350,7 +400,7 @@ impl Remote {
         let keep = ctx.config.backup.keep_bundles.max(1);
         let mut next = manifest.clone();
         next.bundles.push(entry);
-        let old = self.redundant(repo, &next.bundles, refs, keep).await?;
+        let old = self.redundant(git, &next.bundles, refs, keep).await?;
         // Another computer may write its own manifest at the same time. The records keep both
         // bundles; the loop makes it likely that the manifest also names both.
         let mut complete = false;
@@ -377,20 +427,7 @@ impl Remote {
                     .into(),
             );
         }
-        for name in &old {
-            let out = self.cmd().arg("deletefile").arg(self.at(name)).output().await?;
-            if !out.ok() {
-                warnings.push(format!("the old bundle {name} was not deleted"));
-                continue;
-            }
-            // Older gm versions wrote no record.
-            let _ = self
-                .cmd()
-                .arg("deletefile")
-                .arg(self.at(&format!("{name}.json")))
-                .output()
-                .await?;
-        }
+        warnings.extend(self.drop_files(&old).await?);
         if !old.is_empty() {
             warnings.push(format!(
                 "deleted {} older bundle(s), because the new one contains everything in them",
@@ -414,16 +451,8 @@ impl Remote {
         let there = self.list("lfs").await?;
         let store = lfs::store(repo).await?;
         for f in files.iter().filter(|f| there.get(&f.oid) != Some(&f.size)) {
-            let out = self
-                .cmd()
-                .args(["copyto", "--immutable"])
-                .arg(lfs::object_path(&store, &f.oid))
-                .arg(self.at(&format!("lfs/{}", f.oid)))
-                .output()
+            self.store(&lfs::object_path(&store, &f.oid), &format!("lfs/{}", f.oid))
                 .await?;
-            if !out.ok() {
-                return Err(self.fail("upload a Git LFS file", &out.stderr));
-            }
         }
         Ok(())
     }
@@ -458,7 +487,33 @@ impl Remote {
         Ok(missing)
     }
 
-    async fn fetch(&self, file: &str, to: &Path) -> Result<()> {
+    /// Deletes bundles and takes them out of the manifest.
+    pub(crate) async fn delete_bundles(&self, manifest: &Manifest, files: &[String]) -> Result<Vec<String>> {
+        if files.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut next = manifest.clone();
+        next.bundles.retain(|b| !files.contains(&b.file));
+        self.put(MANIFEST, &next).await?;
+        let mut notes = self.drop_files(files).await?;
+        notes.push(format!("deleted {} older bundle(s) with purged history", files.len()));
+        Ok(notes)
+    }
+
+    async fn drop_files(&self, files: &[String]) -> Result<Vec<String>> {
+        let mut warnings = vec![];
+        for name in files {
+            if self.delete(name).await? {
+                // Older gm versions wrote no record.
+                self.delete(&format!("{name}.json")).await?;
+            } else {
+                warnings.push(format!("the old bundle {name} was not deleted"));
+            }
+        }
+        Ok(warnings)
+    }
+
+    pub(crate) async fn fetch(&self, file: &str, to: &Path) -> Result<()> {
         let out = self.cmd().arg("copyto").arg(self.at(file)).arg(to).output().await?;
         if out.ok() {
             Ok(())
@@ -493,39 +548,28 @@ fn valid_file(f: &str) -> bool {
 }
 
 /// Uses a temporary repository that borrows the objects, so the bundle has the wanted ref names.
-async fn make_bundle(repo: &Repo, refs: &Refs, work: &Path, to: &Path) -> Result<()> {
+async fn make_bundle(git: &Git, objects: &Path, refs: &Refs, work: &Path, to: &Path) -> Result<()> {
     if refs.is_empty() {
         return err(ErrorCode::BackupFailed, "there are no refs to back up");
     }
     let dir = work.join("repo.git");
-    let format = repo.git.ok(["rev-parse", "--show-object-format"]).await?;
+    let format = git.ok(["rev-parse", "--show-object-format"]).await?;
     let path = dir.to_string_lossy().into_owned();
-    repo.git
-        .ok([
-            "init",
-            "--quiet",
-            "--bare",
-            "--template=",
-            &format!("--object-format={format}"),
-            "--",
-            &path,
-        ])
-        .await?;
-    std::fs::write(
-        dir.join("objects/info/alternates"),
-        format!("{}\n", repo.common_dir.join("objects").display()),
-    )
-    .or_else(|_| {
-        std::fs::create_dir_all(dir.join("objects/info"))?;
-        std::fs::write(
-            dir.join("objects/info/alternates"),
-            format!("{}\n", repo.common_dir.join("objects").display()),
-        )
-    })?;
+    git.ok([
+        "init",
+        "--quiet",
+        "--bare",
+        "--template=",
+        &format!("--object-format={format}"),
+        "--",
+        &path,
+    ])
+    .await?;
+    std::fs::create_dir_all(dir.join("objects/info"))?;
+    std::fs::write(dir.join("objects/info/alternates"), format!("{}\n", objects.display()))?;
     let input: String = refs.iter().map(|(n, o)| format!("create {n} {o}\n")).collect();
     let git = |args: &[&str]| {
-        repo.git
-            .cmd(args.iter().copied())
+        git.cmd(args.iter().copied())
             .env("GIT_DIR", &dir)
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")

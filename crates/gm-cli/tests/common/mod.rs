@@ -73,7 +73,7 @@ echo "[$found]" > "$report"
 "#;
 
 /// Imitates the rclone commands that gm uses, on a local directory.
-const FAKE_RCLONE: &str = r#"#!/bin/sh
+pub const FAKE_RCLONE: &str = r#"#!/bin/sh
 root=$HOME/rclone
 path() { echo "$root/$(echo "$1" | sed 's/:/\//')"; }
 [ -e "$HOME/rclone-offline" ] && { echo 'Failed: dial tcp: lookup storage.invalid: no such host' >&2; exit 1; }
@@ -259,6 +259,10 @@ impl Sandbox {
     #[track_caller]
     pub fn git(&self, args: &[&str]) -> String {
         self.git_at(&self.work(), args)
+    }
+
+    pub fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
     }
 
     pub fn commit(&self, file: &str, content: &str) -> String {

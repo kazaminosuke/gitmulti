@@ -12,8 +12,10 @@ use crate::journal::{self, Journal, RefChange, Status, now};
 use crate::lfs::{self, LfsFile};
 use crate::policy::{self, Taint};
 use crate::provider::{Capability, Provider, Registry, Support, require_enabled};
+use crate::push;
 use crate::remote_url::RemoteUrl;
 use crate::scan::{self, LfsMode};
+use crate::stage::{self, Stage};
 use crate::transfer::{self, Dest, Options, is_rescue_ref};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -436,6 +438,15 @@ impl Job {
         if url.scheme == bundle_remote::SCHEME {
             return self.bundle(&url, visibility, report).await;
         }
+        let stage = if stage::is_stored(&url) {
+            let objects = repo.common_dir.join("objects");
+            let mut s = Stage::open(ctx, &repo.git, Some(&objects), &url).await?;
+            report.warnings.append(&mut s.notes);
+            Some(s)
+        } else {
+            None
+        };
+        let via = &stage.as_ref().map_or_else(|| repo.clone(), |s| s.redirect_repo(repo));
         let dest = Dest {
             name: self.target.name.clone(),
             provider: provider.clone(),
@@ -450,7 +461,7 @@ impl Job {
                 report.warnings.push(format!("tags were not copied: {reason}"));
             }
         }
-        let all = transfer::with_retries(ctx, &mut report.attempts, || transfer::read_refs(repo, &dest)).await?;
+        let all = transfer::with_retries(ctx, &mut report.attempts, || transfer::read_refs(via, &dest)).await?;
         let remote = heads_and_tags(&all)?;
         let mut diff = transfer::diff(repo, &source, &remote).await?;
         let prefix = &ctx.config.backup.rescue_prefix;
@@ -474,9 +485,7 @@ impl Job {
                 .collect();
             let (hit, _) = Taint::load(ctx, repo)?.affected(repo, &old).await?;
             if !hit.is_empty() {
-                return Err(GmError::new(ErrorCode::TaintedHistory, "this backup still holds history that was purged from another remote")
-                    .details(serde_json::json!({ "refs": hit }))
-                    .hint(format!("clean it with `gm push {} --purge-sensitive <branch>`; a normal synchronisation would copy the old commits into a rescue ref", self.target.name)));
+                return Err(self.tainted(&hit));
             }
         }
         let files = self.scan(&diff.changes, &remote, visibility, d, report).await?;
@@ -509,10 +518,17 @@ impl Job {
         }
         let mut current = remote;
         loop {
-            match transfer::apply(ctx, repo, &dest, &current, &diff.changes, &options, &mut journal).await {
+            match transfer::apply(ctx, via, &dest, &current, &diff.changes, &options, &mut journal).await {
                 Ok(applied) => {
+                    let applied = match push::store(ctx, stage.as_ref(), None, applied, &mut journal).await {
+                        Ok(a) => a,
+                        Err(e) => {
+                            journal.finish(Status::Failed, Some(&e))?;
+                            return Err(e);
+                        }
+                    };
                     report.warnings.extend(applied.warnings);
-                    let after = repo
+                    let after = via
                         .git
                         .ls_remote(dest.url.as_str())
                         .await
@@ -532,7 +548,7 @@ impl Job {
                     report.attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_secs(1 << report.attempts.min(5))).await;
                     // `apply` already looked for a hidden success. Something else may have changed.
-                    match repo.git.ls_remote(dest.url.as_str()).await {
+                    match via.git.ls_remote(dest.url.as_str()).await {
                         Ok(r) => current = r,
                         Err(_) => {
                             journal.finish(transfer::failed_status(&e), Some(&e))?;
@@ -547,6 +563,18 @@ impl Job {
                 }
             }
         }
+    }
+
+    fn tainted(&self, refs: &[String]) -> GmError {
+        GmError::new(
+            ErrorCode::TaintedHistory,
+            "this backup still holds history that was purged from another remote",
+        )
+        .details(serde_json::json!({ "refs": refs }))
+        .hint(format!(
+            "clean it with `gm push {} --purge-sensitive <branch>`; a normal synchronisation would keep the old commits there",
+            self.target.name
+        ))
     }
 
     async fn scan(
@@ -630,6 +658,15 @@ impl Job {
                 diff.extra.len()
             ));
         }
+        let (hit, _) = Taint::load(ctx, repo)?.affected(repo, &last).await?;
+        if !hit.is_empty() {
+            // The new bundle is clean, but nobody asked gm to delete the older ones.
+            report.warnings.push(format!(
+                "older bundles still contain history that was purged elsewhere ({}); `gm push {} --purge-sensitive <branch>` deletes them",
+                hit.join(", "),
+                self.target.name
+            ));
+        }
         let changes = report.changes.clone();
         let d = self.registry.get(&self.target.provider)?.descriptor();
         let files = self.scan(&changes, &Refs::new(), visibility, d, report).await?;
@@ -639,7 +676,10 @@ impl Job {
         let mut journal = Journal::begin(ctx, repo, "sync", &self.target.name, &url.display(), changes)?;
         report.operation = Some(journal.op.id.clone());
         let done = match remote.upload_lfs(repo, &files).await {
-            Ok(()) => remote.upload(ctx, repo, &self.source, &manifest).await,
+            Ok(()) => {
+                let objects = repo.common_dir.join("objects");
+                remote.upload(ctx, &repo.git, &objects, &self.source, &manifest).await
+            }
             Err(e) => Err(e),
         };
         match done {
@@ -679,7 +719,7 @@ pub async fn destinations(
 async fn target_url(ctx: &Ctx, repo: &Repo, t: &BackupTarget) -> Result<RemoteUrl> {
     let schemes = &ctx.config.security.allowed_schemes;
     let url = RemoteUrl::parse(&t.url, schemes)?;
-    if url.scheme == bundle_remote::SCHEME {
+    if stage::is_stored(&url) {
         return Ok(url);
     }
     RemoteUrl::parse(&repo.git.resolve_url(&t.url).await?, schemes)
@@ -744,9 +784,8 @@ pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool)
 async fn remote_refs(ctx: &Ctx, registry: &Registry, repo: &Repo, b: &BackupTarget) -> Result<Refs> {
     require_enabled(ctx, registry.get(&b.provider)?.descriptor())?;
     let url = target_url(ctx, repo, b).await?;
-    if url.scheme == bundle_remote::SCHEME {
-        let (m, _) = bundle_remote::Remote::new(ctx, &url)?.manifest(ctx, &repo.git).await?;
-        return Ok(m.bundles.last().map(|b| b.refs.clone()).unwrap_or_default());
+    if stage::is_stored(&url) {
+        return stage::refs(ctx, &repo.git, &url).await;
     }
     repo.git.ls_remote(url.as_str()).await
 }

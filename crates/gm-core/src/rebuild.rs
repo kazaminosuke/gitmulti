@@ -1,6 +1,6 @@
 //! Fills a new, empty primary repository from a backup, after the old primary was lost.
 
-use crate::bundle_remote::{self, Remote};
+use crate::bundle_remote::Remote;
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::git::{Refs, Repo, heads_and_tags};
@@ -12,6 +12,7 @@ use crate::push;
 use crate::remote_url::RemoteUrl;
 use crate::restore::{self, LfsSource};
 use crate::scan::{self, LfsMode};
+use crate::stage::{self, Stage};
 use crate::transfer::{self, Options, is_rescue_ref};
 use serde::Serialize;
 use std::sync::Arc;
@@ -79,7 +80,14 @@ async fn rebuild(
             config.primary
         )));
     }
-    let remote = heads_and_tags(&transfer::read_refs(repo, &dest).await?)?;
+    let stage = if stage::is_stored(&dest.url) {
+        let objects = repo.common_dir.join("objects");
+        Some(Stage::open(ctx, &repo.git, Some(&objects), &dest.url).await?)
+    } else {
+        None
+    };
+    let via = &stage.as_ref().map_or_else(|| repo.clone(), |s| s.redirect_repo(repo));
+    let remote = heads_and_tags(&transfer::read_refs(via, &dest).await?)?;
 
     let prefix = &ctx.config.backup.rescue_prefix;
     let (left_out, source): (Refs, Refs) = fetch_source(ctx, repo, &r.source)
@@ -125,7 +133,7 @@ async fn rebuild(
     if copies_lfs {
         let store = lfs::store(repo).await?;
         let storage;
-        let from = if r.source.scheme == bundle_remote::SCHEME {
+        let from = if stage::is_stored(&r.source) {
             storage = Remote::new(ctx, &r.source)?;
             LfsSource::Storage(&storage)
         } else {
@@ -169,11 +177,20 @@ async fn rebuild(
         return Ok(done);
     }
     let mut journal = Journal::begin(ctx, repo, "rebuild", &dest.name, &done.url, changes.clone())?;
-    if let Err(e) = lfs::push(&repo.git, lfs::Server::Url(&dest.url), &report.lfs_files).await {
+    let sent = match &stage {
+        Some(s) => s.upload_lfs(repo, &report.lfs_files).await,
+        None => lfs::push(&repo.git, lfs::Server::Url(&dest.url), &report.lfs_files).await,
+    };
+    if let Err(e) = sent {
         journal.finish(Status::Failed, Some(&e))?;
         return Err(e.target(&dest.name));
     }
-    match transfer::apply(ctx, repo, &dest, &remote, &changes, &Options::default(), &mut journal).await {
+    let applied = transfer::apply(ctx, via, &dest, &remote, &changes, &Options::default(), &mut journal).await;
+    let applied = match applied {
+        Ok(a) => push::store(ctx, stage.as_ref(), None, a, &mut journal).await,
+        Err(e) => Err(e),
+    };
+    match applied {
         Ok(applied) => {
             done.verified = applied.verified;
             warnings.extend(applied.warnings);
@@ -194,18 +211,13 @@ async fn rebuild(
 
 /// Brings the backup's objects here and returns its branches and tags.
 async fn fetch_source(ctx: &Ctx, repo: &Repo, url: &RemoteUrl) -> Result<Refs> {
-    if url.scheme == bundle_remote::SCHEME {
-        let work = crate::fsutil::WorkDir::new(&ctx.paths.cache)?;
-        let (file, entry) = Remote::new(ctx, url)?
-            .download(ctx, &repo.git, work.path(), None)
-            .await?;
-        repo.git.ok(["bundle", "unbundle", &file.to_string_lossy()]).await?;
-        let refs = heads_and_tags(&entry.refs)?;
-        for (name, oid) in &refs {
-            repo.git.update_ref(&name.replacen("refs/", PLACE, 1), oid).await?;
-        }
-        return Ok(refs);
-    }
+    let objects = repo.common_dir.join("objects");
+    let stage = if stage::is_stored(url) {
+        Some(Stage::open(ctx, &repo.git, Some(&objects), url).await?)
+    } else {
+        None
+    };
+    let at = stage.as_ref().map_or(url, |s| s.at());
     repo.git
         .ok([
             "fetch",
@@ -216,7 +228,7 @@ async fn fetch_source(ctx: &Ctx, repo: &Repo, url: &RemoteUrl) -> Result<Refs> {
             "--refmap=",
             "--no-recurse-submodules",
             "--",
-            url.as_str(),
+            at.as_str(),
             "+refs/heads/*:refs/gm/rebuild/heads/*",
             "+refs/tags/*:refs/gm/rebuild/tags/*",
         ])

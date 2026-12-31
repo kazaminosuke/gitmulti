@@ -50,6 +50,22 @@ impl Git {
         self
     }
 
+    /// Adds a setting for this and every Git process that it starts.
+    pub fn with_config(mut self, key: &str, value: &str) -> Self {
+        let count = "GIT_CONFIG_COUNT";
+        let n: usize = self
+            .env
+            .iter()
+            .find(|(k, _)| k == count)
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(0);
+        self.env.retain(|(k, _)| k != count);
+        self.env.push((count.into(), (n + 1).to_string()));
+        self.env.push((format!("GIT_CONFIG_KEY_{n}"), key.into()));
+        self.env.push((format!("GIT_CONFIG_VALUE_{n}"), value.into()));
+        self
+    }
+
     /// A command with GM's environment but untouched locale, for delegation.
     pub fn delegate(&self, args: &[String]) -> Cmd {
         let mut c = Cmd::new(&self.program)

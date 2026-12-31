@@ -10,6 +10,7 @@ use crate::policy::{self, Taint};
 use crate::provider::{Capability, Registry, Support, require_enabled};
 use crate::remote_url::RemoteUrl;
 use crate::scan::{self, LfsMode, ScanReport};
+use crate::stage::{self, Stage};
 use crate::transfer::{self, Dest, Options, is_destructive};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -200,7 +201,7 @@ async fn make_updates(repo: &Repo, dest: &Dest, remote: &Refs, r: &PushRequest) 
             return err(ErrorCode::Usage, format!("invalid refspec: {s:?}"));
         }
     }
-    let updates = if dest.url.is_native() {
+    let updates = if dest.is_native() {
         updates_from_git(repo, dest, remote, r).await?
     } else {
         updates_from_refspecs(repo, remote, r).await?
@@ -449,24 +450,41 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
             "operation {id} was interrupted earlier; see `gm history show {id}`"
         ));
     }
-    let (dest, declared, is_primary) = resolve_destination(ctx, registry, repo, r.destination.as_deref()).await?;
+    let (mut dest, declared, is_primary) = resolve_destination(ctx, registry, repo, r.destination.as_deref()).await?;
     let d = dest.provider.descriptor();
     require_enabled(ctx, d)?;
     d.require(Capability::Push)?;
-    if dest.url.scheme == crate::bundle_remote::SCHEME {
-        return Err(GmError::new(
-            ErrorCode::Unsupported,
-            "an rclone bundle is a backup target, not a Git remote",
-        )
-        .hint("add it with `gm backup add` and run `gm sync`"));
-    }
-
     let cooldown = crate::cooldown::Cooldown::for_url(ctx, d, &dest.url);
     cooldown.check()?;
-    let remote = transfer::read_refs(repo, &dest)
+    let stage = if stage::is_stored(&dest.url) {
+        let objects = repo.common_dir.join("objects");
+        let mut s = Stage::open(ctx, &repo.git, Some(&objects), &dest.url)
+            .await
+            .map_err(|e| e.target(&dest.name))
+            .inspect_err(|e| cooldown.note(e))?;
+        warnings.append(&mut s.notes);
+        Some(s)
+    } else {
+        None
+    };
+    // Everything that reads or changes the destination goes through this one. Questions about
+    // other remotes use `repo`, which knows nothing about the stage.
+    let via = &stage.as_ref().map_or_else(|| repo.clone(), |s| s.redirect_repo(repo));
+    if let Some(s) = &stage
+        && dest.push_arg != dest.url.as_str()
+    {
+        let used = via
+            .git
+            .output(["remote", "get-url", "--push", "--", &dest.push_arg])
+            .await?;
+        if used.text().trim() != s.at().as_str() {
+            dest.push_arg = dest.url.as_str().into();
+        }
+    }
+    let remote = transfer::read_refs(via, &dest)
         .await
         .inspect_err(|e| cooldown.note(e))?;
-    let updates = make_updates(repo, &dest, &remote, r).await?;
+    let updates = make_updates(via, &dest, &remote, r).await?;
     let changes: Vec<RefChange> = updates.iter().map(|u| u.change.clone()).collect();
     let destructive = changes.iter().any(|c| c.destructive);
     if destructive {
@@ -556,6 +574,11 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
     };
     if changes.is_empty() {
         outcome.verified = true;
+        if let (Some(s), true, false) = (&stage, r.purge_sensitive, r.dry_run) {
+            // The refs are clean already, but older copies may still hold what was purged.
+            let taint = Taint::load(ctx, repo)?;
+            outcome.warnings.extend(s.purge_older(ctx, repo, &taint).await?);
+        }
         if r.set_upstream && !r.dry_run {
             set_upstream(repo, &dest, r, &[]).await?;
         }
@@ -635,7 +658,11 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         name if name != dest.url.as_str() => lfs::Server::Remote(name),
         _ => lfs::Server::Url(&dest.url),
     };
-    if let Err(e) = lfs::push(&repo.git, server, files).await {
+    let sent = match &stage {
+        Some(s) => s.upload_lfs(repo, files).await,
+        None => lfs::push(&repo.git, server, files).await,
+    };
+    if let Err(e) = sent {
         journal.step("upload_lfs_files", false, Some(e.to_string()))?;
         journal.finish(Status::Failed, Some(&e))?;
         return Err(e.target(&dest.name));
@@ -644,13 +671,26 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         journal.step("upload_lfs_files", true, Some(format!("{} file(s)", files.len())))?;
     }
     let result = if r.purge_sensitive {
-        purge(ctx, repo, &dest, &remote, &changes, &options, &mut journal)
-            .await
-            .map(|(a, p)| (a, Some(p)))
+        purge(
+            ctx,
+            via,
+            &dest,
+            stage.as_ref(),
+            &remote,
+            &changes,
+            &options,
+            &mut journal,
+        )
+        .await
+        .map(|(a, p)| (a, Some(p)))
     } else {
-        transfer::apply(ctx, repo, &dest, &remote, &changes, &options, &mut journal)
-            .await
-            .map(|a| (a, None))
+        let done = transfer::apply(ctx, via, &dest, &remote, &changes, &options, &mut journal).await;
+        match done {
+            Ok(a) => store(ctx, stage.as_ref(), None, a, &mut journal)
+                .await
+                .map(|a| (a, None)),
+            Err(e) => Err(e),
+        }
     };
     match result {
         Ok((applied, report)) => {
@@ -744,10 +784,42 @@ async fn set_upstream(repo: &Repo, dest: &Dest, r: &PushRequest, updates: &[Upda
     Ok(())
 }
 
+/// Uploads the result when the destination is a stage. Until then the storage is unchanged.
+pub(crate) async fn store(
+    ctx: &Ctx,
+    stage: Option<&Stage>,
+    taint: Option<(&Repo, &Taint)>,
+    mut applied: transfer::Applied,
+    journal: &mut Journal,
+) -> Result<transfer::Applied> {
+    let Some(stage) = stage else { return Ok(applied) };
+    if !applied.verified {
+        let e = GmError::new(
+            ErrorCode::Internal,
+            "the prepared state is not the planned one; nothing was uploaded",
+        );
+        journal.step("upload", false, Some(e.to_string()))?;
+        return Err(e);
+    }
+    match stage.commit(ctx, taint).await {
+        Ok(notes) => {
+            applied.warnings.extend(notes);
+            journal.step("upload", true, None)?;
+            Ok(applied)
+        }
+        Err(e) => {
+            journal.step("upload", false, Some(e.to_string()))?;
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn purge(
     ctx: &Ctx,
     repo: &Repo,
     dest: &Dest,
+    stage: Option<&Stage>,
     remote: &Refs,
     changes: &[RefChange],
     options: &Options,
@@ -801,14 +873,19 @@ async fn purge(
 
     // Recorded first: even if this process dies, no later step may copy these commits.
     Taint::add(ctx, repo, &id, &removed, files)?;
-    let applied = match transfer::apply(ctx, repo, dest, remote, changes, options, journal).await {
+    let mut done = transfer::apply(ctx, repo, dest, remote, changes, options, journal).await;
+    if let (Ok(a), Some(_)) = (&done, stage) {
+        let taint = Taint::load(ctx, repo)?;
+        done = store(ctx, stage, Some((repo, &taint)), a.clone(), journal).await;
+    }
+    let applied = match done {
         Ok(a) => a,
         Err(e) => {
-            let unchanged = repo
-                .git
-                .ls_remote_all(dest.url.as_str())
-                .await
-                .is_ok_and(|now| now == *remote);
+            let now = match stage {
+                Some(_) => stage::refs(ctx, &repo.git, &dest.url).await,
+                None => repo.git.ls_remote_all(dest.url.as_str()).await,
+            };
+            let unchanged = now.is_ok_and(|now| now == *remote);
             if unchanged {
                 Taint::remove(ctx, repo, &id)?;
             }
@@ -859,12 +936,9 @@ async fn purge(
         actions.push("Clean the refs in `remaining_remote_refs` the same way.".into());
     }
     if others.iter().any(|o| o["keeps_old_bundles"] == true) {
-        actions.push("Older bundles on rclone storage still contain the removed commits. Delete them with rclone after the next successful `gm sync`.".into());
+        actions.push("Older bundles on rclone storage still contain the removed commits. `gm push <target> --purge-sensitive <refs>` deletes them.".into());
     }
-    if others
-        .iter()
-        .any(|o| o["keeps_old_bundles"] == false && o["contains_removed_commits"] != false)
-    {
+    if others.iter().any(|o| o["contains_removed_commits"] != false) {
         actions.push("Repeat the purge for each backup target: `gm push <target> --purge-sensitive <refs>`. `gm sync` refuses to touch them until then.".into());
     }
     if !local.is_empty() {

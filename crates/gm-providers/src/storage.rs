@@ -11,7 +11,10 @@ use std::sync::Arc;
 struct Bundles(&'static Descriptor);
 
 pub fn all() -> Vec<Arc<dyn Provider>> {
-    vec![Arc::new(Bundles(&RCLONE)), Arc::new(Bundles(&FILEBASE))]
+    [&RCLONE, &RCLONE_GIT, &FILEBASE]
+        .into_iter()
+        .map(|d| Arc::new(Bundles(d)) as Arc<dyn Provider>)
+        .collect()
 }
 
 const NOT_GIT: Support = Support::No("this is a backup target, not a Git remote; use `gm sync` and `gm restore`");
@@ -86,6 +89,32 @@ static RCLONE: Descriptor = Descriptor {
         "Tested with rclone 1.76.1 and a crypt remote on a local directory.",
         "URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.",
         "Back up rclone.conf separately: its passwords are the only way to read the data.",
+    ],
+};
+
+static RCLONE_GIT: Descriptor = Descriptor {
+    id: "rclone-git",
+    name: "git-remote-rclone format",
+    kind: Kind::Storage,
+    maturity: Maturity::Experimental,
+    evidence: Evidence::LocalRoundTrip,
+    default_enabled: false,
+    public_only: false,
+    hosts: &[],
+    schemes: &[gm_core::stage::ARCHIVE_SCHEME],
+    homepage: "https://github.com/redstreet/git-remote-rclone",
+    tools: &[TOOL],
+    token: None,
+    limits: Limits {
+        max_push_bytes: None,
+        max_object_bytes: None,
+        max_repo_bytes: None,
+        note: "depends on the storage behind the rclone remote; each push uploads the whole repository again",
+    },
+    capabilities: &caps(Support::Yes),
+    notes: &[
+        "URL: rclone://<rclone remote>/<path>. gm reads and writes the files itself, so git-remote-rclone is not needed, but it can read them.",
+        "Prefer the `rclone` provider: this format keeps only the newest state and has no protection against two computers that upload at the same time.",
     ],
 };
 

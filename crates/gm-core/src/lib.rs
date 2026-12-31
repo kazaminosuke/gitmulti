@@ -27,6 +27,7 @@ pub mod remote_url;
 pub mod restore;
 pub mod scan;
 pub mod secretstore;
+pub mod stage;
 pub mod sync;
 pub mod transfer;
 pub mod unpack;

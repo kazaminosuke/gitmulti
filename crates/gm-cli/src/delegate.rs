@@ -6,6 +6,7 @@ use gm_core::error::{ErrorCode, GmError, Result};
 use gm_core::git::{Git, classify};
 use gm_core::provider::require_enabled;
 use gm_core::remote_url::RemoteUrl;
+use gm_core::stage::{self, Stage};
 use serde_json::{Value, json};
 
 /// Takes gm's own flags out of arguments that otherwise go to Git.
@@ -46,8 +47,9 @@ pub async fn run(app: &App, command: &str, mut args: Vec<String>) -> Result<Repl
         return help(app, command).await;
     }
     let ctx = &app.ctx;
+    let mut stored = vec![];
     match command {
-        "clone" => check_clone(app, &args)?,
+        "clone" => stored.extend(check_clone(app, &args)?),
         "remote" => check_remote(app, &args)?,
         "fetch" | "pull" => check_fetch(app, &args).await?,
         _ => {}
@@ -59,9 +61,131 @@ pub async fn run(app: &App, command: &str, mut args: Vec<String>) -> Result<Repl
             return Ok(Reply::planned(format!("run git {command} {}", args.join(" "))));
         }
     }
-    let git = Git::new(ctx, &app.cwd)?;
+    let mut git = Git::new(ctx, &app.cwd)?;
+    let lfs = LfsTarget::of(command, &args);
+    if matches!(command, "fetch" | "pull" | "remote") {
+        stored = stored_remotes(app, &git, command, &args).await?;
+    }
+    // Storage without a Git server: Git talks to a private copy of what is stored there.
+    let mut stages = vec![];
+    for url in stored {
+        let objects = match lfs {
+            LfsTarget::Here => Some(
+                gm_core::git::Repo::discover(ctx, &app.cwd)
+                    .await?
+                    .common_dir
+                    .join("objects"),
+            ),
+            _ => None,
+        };
+        let stage = Stage::open(ctx, &git, objects.as_deref(), &url).await?;
+        git = stage.redirect(git).with_env("GIT_LFS_SKIP_SMUDGE", "1");
+        stages.push(stage);
+    }
+    let mut reply = execute(app, &git, command, args).await?;
+    let done = reply.error.is_none() && reply.exit.is_none_or(|c| c == 0);
+    for stage in stages.iter().filter(|_| done) {
+        reply.warnings.extend(stage.notes.iter().cloned());
+        reply.warnings.extend(finish_lfs(app, stage, &lfs).await?);
+    }
+    Ok(reply)
+}
+
+/// The repository that receives the files of Git LFS.
+enum LfsTarget {
+    Here,
+    Clone(String),
+    Nowhere,
+}
+
+impl LfsTarget {
+    fn of(command: &str, args: &[String]) -> Self {
+        match command {
+            "fetch" | "pull" => Self::Here,
+            "clone" => match parse(&CLONE, args) {
+                Ok((_, rest)) => Self::Clone(rest.get(1).cloned().unwrap_or_else(|| {
+                    // The same name that Git derives.
+                    let url = rest.first().map_or("", |u| u.trim_end_matches('/'));
+                    let last = url.rsplit(['/', ':']).next().unwrap_or("");
+                    last.strip_suffix(".git").unwrap_or(last).to_owned()
+                })),
+                Err(_) => Self::Nowhere,
+            },
+            _ => Self::Nowhere,
+        }
+    }
+}
+
+async fn finish_lfs(app: &App, stage: &Stage, target: &LfsTarget) -> Result<Vec<String>> {
+    let dir = match target {
+        LfsTarget::Here => app.cwd.clone(),
+        LfsTarget::Clone(d) => app.cwd.join(d),
+        LfsTarget::Nowhere => return Ok(vec![]),
+    };
+    let Ok(repo) = gm_core::git::Repo::discover(&app.ctx, &dir).await else {
+        return Ok(vec![]);
+    };
+    let store = gm_core::lfs::store(&repo).await?;
+    let mut notes = gm_core::restore::stage_lfs(stage, &repo.git, &store).await?;
+    if store.exists()
+        && notes.is_empty()
+        && repo.git.ok(["rev-parse", "--is-bare-repository"]).await? == "false"
+        && !repo.git.output(["lfs", "checkout"]).await?.ok()
+    {
+        notes.push("the work tree has Git LFS pointers; run `git lfs install` and `git lfs checkout` in it".into());
+    }
+    Ok(notes)
+}
+
+/// The remotes in this command whose address is file storage.
+async fn stored_remotes(app: &App, git: &Git, command: &str, args: &[String]) -> Result<Vec<RemoteUrl>> {
+    let out = git
+        .output(["config", "--null", "--get-regexp", r"^remote\..*\.url$"])
+        .await?
+        .text();
+    let schemes = &app.ctx.config.security.allowed_schemes;
+    let parsed = |raw: &str| RemoteUrl::parse(raw, schemes).ok().filter(stage::is_stored);
+    let all: Vec<(String, RemoteUrl)> = out
+        .split('\0')
+        .filter_map(|e| e.split_once('\n'))
+        .filter_map(|(k, v)| {
+            let name = k.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some((name.to_owned(), parsed(v)?))
+        })
+        .collect();
+    let mut words: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let every = args.iter().any(|a| a == "--all" || a == "--multiple") || words.first() == Some(&"update");
+    if command == "remote" {
+        if !every && words.first() != Some(&"show") {
+            return Ok(vec![]);
+        }
+        words.remove(0);
+    }
+    if every {
+        return Ok(all.into_iter().map(|(_, u)| u).collect());
+    }
+    let mut chosen: Vec<RemoteUrl> = words.iter().filter_map(|w| parsed(w)).collect();
+    let named = |n: &str| all.iter().find(|(name, _)| name == n).map(|(_, u)| u.clone());
+    chosen.extend(words.iter().filter_map(|w| named(w)));
+    if words.is_empty() {
+        let head = git.output(["symbolic-ref", "--quiet", "--short", "HEAD"]).await?.text();
+        let remote = git.config_get(&format!("branch.{}.remote", head.trim())).await?;
+        chosen.extend(named(remote.as_deref().unwrap_or("origin")));
+    }
+    for url in &chosen {
+        checked_url(app, url.as_str())?;
+    }
+    Ok(chosen)
+}
+
+async fn execute(app: &App, git: &Git, command: &str, args: Vec<String>) -> Result<Reply> {
+    let ctx = &app.ctx;
     if app.global.json {
-        if let Some(reply) = structured(&git, command, &args).await? {
+        if let Some(reply) = structured(git, command, &args).await? {
             return Ok(reply);
         }
         let mut full = vec![command.to_owned()];
@@ -272,7 +396,8 @@ fn harmless_setting(entry: &str) -> bool {
             .is_some_and(|(s, _)| SECTIONS.contains(&s) && (parts == 2 || s == "branch"))
 }
 
-fn check_clone(app: &App, args: &[String]) -> Result<()> {
+/// Returns the address when it is file storage.
+fn check_clone(app: &App, args: &[String]) -> Result<Option<RemoteUrl>> {
     let (options, rest) = parse(&CLONE, args)?;
     for (name, value) in &options {
         let value = value.as_deref().unwrap_or("");
@@ -299,13 +424,7 @@ fn check_clone(app: &App, args: &[String]) -> Result<()> {
         return Err(GmError::new(ErrorCode::Usage, "gm clone needs a repository URL"));
     };
     let url = checked_url(app, raw)?;
-    if url.scheme == gm_core::bundle_remote::SCHEME {
-        return Err(
-            GmError::new(ErrorCode::Unsupported, "a bundle backup is not a Git remote")
-                .hint(format!("run `gm restore --from-remote {raw} --to <directory>`")),
-        );
-    }
-    Ok(())
+    Ok(Some(url).filter(stage::is_stored))
 }
 
 /// Options of `git fetch` and `git pull` that take a separate value.

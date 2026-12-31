@@ -357,7 +357,7 @@ async fn any_url(app: &App, repo: Option<&Repo>, name: &str) -> Result<(RemoteUr
     };
     let schemes = &app.ctx.config.security.allowed_schemes;
     let mut url = RemoteUrl::parse(&raw, schemes)?;
-    if url.scheme != gm_core::bundle_remote::SCHEME {
+    if !gm_core::stage::is_stored(&url) {
         let git = match repo {
             Some(r) => r.git.clone(),
             None => Git::new(&app.ctx, &app.cwd)?,

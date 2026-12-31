@@ -8,6 +8,7 @@ use crate::git::{Git, Refs, Repo, check_ref_name};
 use crate::journal;
 use crate::lfs;
 use crate::remote_url::RemoteUrl;
+use crate::stage::{self, Stage};
 use serde::Serialize;
 use std::path::Path;
 
@@ -36,6 +37,13 @@ pub(crate) enum LfsSource<'a> {
     Storage(&'a bundle_remote::Remote),
     Git(&'a RemoteUrl),
     Nowhere,
+}
+
+/// Gets the files of Git LFS that a clone or fetch from a stage needs.
+pub async fn stage_lfs(stage: &Stage, git: &Git, store: &Path) -> Result<Vec<String>> {
+    let tips = git.existing(stage.refs.values()).await?;
+    let source = LfsSource::Storage(stage.storage());
+    Ok(fetch_lfs(git, store, &tips, &source).await?.1)
 }
 
 /// Gets the files of Git LFS for `tips` into `store`. Returns their number and what is missing.
@@ -302,14 +310,32 @@ pub async fn from_remote(
         r.warnings.extend(notes);
         return Ok(r);
     }
-    let refs = repo.git.ls_remote(url.as_str()).await?;
+    let objects = repo.common_dir.join("objects");
+    let stage = stage_for(ctx, &repo.git, Some(&objects), url).await?;
+    let (at, files) = source_of(stage.as_ref(), url);
+    let refs = repo.git.ls_remote(at.as_str()).await?;
     let (original, oid) = pick(&refs, name)?;
-    fetch_exact(repo, url.as_str(), original, oid).await?;
+    fetch_exact(repo, at.as_str(), original, oid).await?;
     let store = lfs::store(repo).await?;
-    let (_, notes) = fetch_lfs(&repo.git, &store, std::slice::from_ref(oid), &LfsSource::Git(url)).await?;
+    let (_, notes) = fetch_lfs(&repo.git, &store, std::slice::from_ref(oid), &files).await?;
     let mut r = create_branch(repo, label, original, oid, branch).await?;
     r.warnings.extend(notes);
     Ok(r)
+}
+
+async fn stage_for(ctx: &Ctx, git: &Git, objects: Option<&Path>, url: &RemoteUrl) -> Result<Option<Stage>> {
+    Ok(if stage::is_stored(url) {
+        Some(Stage::open(ctx, git, objects, url).await?)
+    } else {
+        None
+    })
+}
+
+fn source_of<'a>(stage: Option<&'a Stage>, url: &'a RemoteUrl) -> (&'a RemoteUrl, LfsSource<'a>) {
+    match stage {
+        Some(s) => (s.at(), LfsSource::Storage(s.storage())),
+        None => (url, LfsSource::Git(url)),
+    }
 }
 
 fn check_new_dir(dir: &Path) -> Result<()> {
@@ -359,7 +385,9 @@ pub async fn remote_bundle_to_dir(ctx: &Ctx, url: &RemoteUrl, file: Option<&str>
 pub async fn remote_to_dir(ctx: &Ctx, url: &RemoteUrl, dir: &Path) -> Result<RestoredDir> {
     check_new_dir(dir)?;
     let outer = Git::new(ctx, std::env::current_dir()?)?;
-    let refs = outer.ls_remote(url.as_str()).await?;
+    let stage = stage_for(ctx, &outer, None, url).await?;
+    let (at, files) = source_of(stage.as_ref(), url);
+    let refs = outer.ls_remote(at.as_str()).await?;
     if refs.is_empty() {
         return Err(GmError::new(ErrorCode::NotFound, "the remote has no branches or tags").target(url.display()));
     }
@@ -370,12 +398,12 @@ pub async fn remote_to_dir(ctx: &Ctx, url: &RemoteUrl, dir: &Path) -> Result<Res
         "--no-tags",
         "--no-write-fetch-head",
         "--",
-        url.as_str(),
+        at.as_str(),
         "+refs/heads/*:refs/gm/restore/heads/*",
         "+refs/tags/*:refs/gm/restore/tags/*",
     ])
     .await?;
-    let restored = finish_dir(&git, &refs, &path, &url.display(), LfsSource::Git(url)).await?;
+    let restored = finish_dir(&git, &refs, &path, &url.display(), files).await?;
     for name in git.local_refs("refs/gm/restore/").await?.keys() {
         git.delete_ref(name).await?;
     }
@@ -450,11 +478,7 @@ pub(crate) async fn finish_dir(
     let store = Path::new(path).join(".git/lfs/objects");
     let (lfs_files, mut warnings) = fetch_lfs(git, &store, &tips, &files).await?;
     restore_stash(git, refs).await?;
-    let head = ["refs/heads/main", "refs/heads/master"]
-        .iter()
-        .find(|h| refs.contains_key(**h))
-        .map(|h| (*h).to_owned())
-        .or_else(|| refs.keys().find(|n| n.starts_with("refs/heads/")).cloned());
+    let head = stage::default_branch(refs);
     if let Some(h) = &head {
         git.ok(["symbolic-ref", "HEAD", h]).await?;
         // A filter that cannot find a file would stop the checkout, so the files follow after it.
