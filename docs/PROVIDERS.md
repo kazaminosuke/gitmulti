@@ -226,6 +226,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `git-remote-nostr` 3.0.0 or later (tested: 3.3.0): installed together with ngit
 - Limits: depends on the GRASP servers that store the repository
 - Tested with ngit 3.3.0 and an ngit-grasp server on this computer, with and without GRASP-08.
+- After a push gm asks the Git servers of a public repository which of them have the commits.
 - Events cannot be withdrawn: relays may keep and forward them.
 - Your npub is public. The nsec is the identity itself; whoever has it is you, and nobody can reset it.
 - gittr and other NIP-34 clients use the same repositories.
@@ -242,10 +243,10 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `rad` 1.1.0 or later (tested: 1.12.0): pacman -S radicle, or the official programs from https://radicle.dev/download
 - Needs `git-remote-rad` 1.1.0 or later (tested: 1.12.0): installed together with rad
 - Limits: depends on the nodes that seed the repository
-- Tested with rad 1.12.0 on local storage, without contacting other nodes.
+- Tested with rad 1.12.0 and two nodes on one computer, without the public network.
 - A push URL needs your node ID: rad://<repository>/<node>. `gmulti repo create` prints it.
 - Private repositories are refused: an attacker can pose as an allowed node and fetch them. See https://radicle.dev/2026/09/23/disclosure-of-vulnerability-in-network-protocol
-- Data reaches other computers only while a node runs and the repository is seeded.
+- A push alone stays on this computer. gm then seeds the repository, announces it and counts the other nodes that report the present state.
 - `login`: starts `rad auth`, which unlocks the key or creates the first identity
 - `clone`, `fetch`, `restore`: a repository that is not on this computer yet needs a running node (`rad node start`)
 - `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
@@ -260,6 +261,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: depends on the node
 - Addresses with gitlawb:// need the old program git-remote-gitlawb; twigpine:// with the same path names the same repository.
 - providers.twigpine.endpoint selects the node for gm, the twigpine CLI and its Git helper; without it gm uses TWIGPINE_NODE or https://node.twigpine.com.
+- A node on this computer does not count as a backup.
 - The identity is one unencrypted key file (~/.twigpine/identity.pem). Back it up; it cannot be recovered.
 - `login`: registers your identity at the node
 - `private_repos`: the operator of the node can read the data
@@ -272,6 +274,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `htree` 0.5.0 or later (tested: 0.5.39): the official programs from https://github.com/mmalmi/hashtree/releases (both are in the archive), or cargo install hashtree-cli git-remote-htree
 - Needs `git-remote-htree` (tested: 0.4.27): installed together with htree
 - Limits: depends on the Blossom servers that store the data
+- Only `gmulti sync --verify` shows that the servers have the data, because the helper also keeps it on this computer.
 - Identities are Nostr keys: the npub is public, the nsec is secret.
 - Encrypted data of a #private repository stays on public servers. Whoever gets your key later can read all of it.
 - The list shows the names of private repositories too, but the service does not say which ones are private.
@@ -290,6 +293,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `freenet` 1.0.0 or later (tested: 1.0.2): the official program from https://freenet.org/quickstart
 - Limits: nodes drop data that nobody requests, so a repository can disappear
 - Needs a local Freenet node.
+- Nobody can tell whether other nodes have the data: the local node answers for the network.
 - Not a safe only backup: unused data is evicted from the network.
 - The Git helper reads the passphrase of the key from FREENET_GIT_PASSPHRASE.
 - `login` impossible: there is no session: a key is the account; use `gmulti account create freenet` or `gmulti account import freenet`
@@ -304,6 +308,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Needs `keybase` 6.0.0 or later: the official packages from https://keybase.io/download
 - Needs `git-remote-keybase`: installed together with keybase
 - Limits: the announcement from 2017 names 100 GB in total; the current value was not confirmed
+- gm cannot tell whether the servers have the data: the local Keybase program answers for them.
 - Losing every device and paper key makes the repositories unreadable.
 - Keybase has only private and team repositories; its tools cannot create public ones.
 - `login`: starts `keybase login`; there you can also use a paper key to recover the account on a new computer

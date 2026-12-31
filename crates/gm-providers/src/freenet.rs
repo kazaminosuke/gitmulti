@@ -59,6 +59,7 @@ static D: Descriptor = Descriptor {
     },
     notes: &[
         "Needs a local Freenet node.",
+        "Nobody can tell whether other nodes have the data: the local node answers for the network.",
         "Not a safe only backup: unused data is evicted from the network.",
         "The Git helper reads the passphrase of the key from FREENET_GIT_PASSPHRASE.",
     ],
@@ -220,6 +221,19 @@ impl Provider for Freenet {
 
     fn repo_name(&self, url: &RemoteUrl) -> String {
         url.as_str().to_owned()
+    }
+
+    async fn replication(&self, _ctx: &Ctx, _url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        Ok(Replication::new(
+            CopyState::Unknown,
+            "the node on this computer accepted the data. Freenet does not say which other nodes keep it, or for how long",
+        ))
+    }
+
+    async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, _work: &Path) -> Result<ReadBack> {
+        Ok(ReadBack::Impossible(
+            "the node on this computer answers, and does not say whether from its own copy".into(),
+        ))
     }
 
     async fn diagnose(&self, ctx: &Ctx, online: bool) -> Result<Vec<Step>> {

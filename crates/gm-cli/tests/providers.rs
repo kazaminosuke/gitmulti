@@ -215,32 +215,10 @@ fn tangled() {
     complete(&w, "tangled", &["--create", NAME, "--public"], &[]);
 }
 
-fn radicle_world() -> World {
-    let w = World::new("radicle");
-    w.helper("rad");
-    std::fs::create_dir_all(w.s.path("home/.radicle/keys")).unwrap();
-    std::fs::write(w.s.path("home/.radicle/keys/radicle.pub"), "ssh-ed25519 AAAA\n").unwrap();
-    w.script(
-        "rad",
-        &format!(
-            r#"home=$HOME/.radicle; id=z3gqcJUoA1n9HaHKufZs5FCSGazv5
-case "$1 $2" in
-  'path ') echo "$home";;
-  'self --did') echo did:key:z6Mkabc;;
-  'init --name') [ "$3" = {NAME} ] || exit 9; mk "$id"; mkdir -p "$home/storage/$id"
-    git config remote.rad.pushurl "rad://$id/z6Mkabc";;
-  "inspect rad:$id") case "$3" in --visibility) echo public;;
-    --payload) echo '{{"xyz.radicle.project":{{"defaultBranch":"{NAME}"}}}}';; esac;;
-  *) echo "unexpected $*" >&2; exit 9;;
-esac"#
-        ),
-    );
-    w
-}
-
 #[test]
 fn radicle() {
-    let w = radicle_world();
+    let w = World::new("radicle");
+    w.rad();
     complete(&w, "radicle", &["--create", NAME, "--public"], &[]);
 }
 
@@ -361,9 +339,12 @@ fn nostr_world(private: bool) -> Nostr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let (open, asked) = (w.s.path("open"), w.s.path("asked"));
-    let clone = format!("http://{host}/{npub}/{NAME}.git");
+    let mut clone = vec!["clone".to_owned(), format!("http://{host}/{npub}/{NAME}.git")];
+    if !private {
+        clone.push(format!("https://grasp.invalid/{npub}/{NAME}.git"));
+    }
     let event = move |name: &str, signed: bool| {
-        let mut tags = json!([["d", name], ["name", name], ["clone", clone]]);
+        let mut tags = json!([["d", name], ["name", name], clone]);
         if private {
             tags.as_array_mut().unwrap().push(json!(["private", "true"]));
         }
@@ -499,6 +480,37 @@ fn nostr_keeps_a_private_repository_only_on_servers_that_refuse_strangers() {
     assert_eq!(count(&n.w.srv), 0);
 }
 
+/// The relays tell what a repository should be. Only a Git server can show that it has the commits.
+#[test]
+fn nostr_counts_the_servers_that_have_the_commits() {
+    let n = nostr_world(false);
+    let s = &n.w.s;
+    s.gm(&["repo", "create", NAME, "--provider", "nostr", "--public"]).ok();
+    let origin = s.bare("origin.git");
+    s.git(&["remote", "add", "origin", &origin]);
+    s.gm(&["config", "set", "primary_visibility", "public"]).ok();
+    s.gm(&["backup", "add", "far", &format!("nostr://{}/{NAME}", n.npub)])
+        .ok();
+    let v = s.gm(&["push", "origin", "HEAD"]).ok();
+    let t = &v["data"]["sync"]["targets"][0];
+    assert_eq!(
+        (&t["status"], &t["replication"]["state"]),
+        (&json!("waiting"), &json!("waiting"))
+    );
+
+    let there = n.w.srv.join("grasp.invalid").join(&n.npub);
+    std::fs::create_dir_all(&there).unwrap();
+    std::os::unix::fs::symlink(n.w.srv.join(&n.npub).join(NAME), there.join(NAME)).unwrap();
+    let v = s.gm(&["sync", "--retry-failed"]).ok();
+    let t = &v["data"]["targets"][0];
+    assert_eq!(
+        (&t["status"], &t["replication"]["copies"]),
+        (&json!("up_to_date"), &json!(1))
+    );
+    let v = s.gm(&["sync", "--verify"]).ok();
+    assert_eq!(v["data"]["targets"][0]["replication"]["state"], "confirmed");
+}
+
 /// Outside of a repository Git does not set `GIT_DIR`, and some helpers stop without it.
 #[test]
 fn a_helper_works_outside_of_a_repository() {
@@ -530,7 +542,8 @@ fn creating_a_repository_sends_nothing_that_was_not_scanned() {
     assert_eq!(s.git(&["config", "--default", "none", "nostr.repo"]), "none");
 
     // `rad init` has no such way out, so the branch is scanned before.
-    let w = radicle_world();
+    let w = World::new("radicle");
+    w.rad();
     w.s.commit("key.txt", &format!("TOKEN={}\n", fake_token()));
     w.s.gm(&["repo", "create", NAME, "--provider", "radicle", "--public"])
         .fails(5, "secrets_detected");

@@ -38,6 +38,7 @@ static D: Descriptor = Descriptor {
         _ => Feature::MOCK,
     },
     notes: &[
+        "gm cannot tell whether the servers have the data: the local Keybase program answers for them.",
         "Losing every device and paper key makes the repositories unreadable.",
         "Keybase has only private and team repositories; its tools cannot create public ones.",
     ],
@@ -125,6 +126,19 @@ impl Provider for Keybase {
             .hint("pass --private"));
         }
         Ok(())
+    }
+
+    async fn replication(&self, _ctx: &Ctx, _url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        Ok(Replication::new(
+            CopyState::Unknown,
+            "the Keybase program on this computer accepted the data. It alone talks to the servers, and does not say what they have",
+        ))
+    }
+
+    async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, _work: &Path) -> Result<ReadBack> {
+        Ok(ReadBack::Impossible(
+            "the Keybase program on this computer answers, and does not say whether from its own copy".into(),
+        ))
     }
 
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {

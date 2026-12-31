@@ -240,6 +240,7 @@ fn without_identities() -> Sandbox {
     );
     s.tool("htree", &format!("#!/bin/sh\n{note}"));
     s.tool("keybase", "#!/bin/sh\necho '{\"LoggedIn\":false}'");
+    s.tool("git-remote-keybase", "#!/bin/sh\n");
     s
 }
 

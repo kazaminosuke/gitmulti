@@ -116,6 +116,42 @@ case "$1 $2" in
 esac
 "#;
 
+/// What `rad` 1.12.0 printed with two nodes on one computer. The other node keeps its copy in
+/// `$HOME/bob.git`. It is there if `$HOME/bob` exists, and the user's own node runs if `$HOME/node`
+/// exists. `$HOME/bob-lies` makes it report a state that it does not have.
+const RAD: &str = r#"
+main=$HOME/.radicle; home=${RAD_HOME:-$main}; id=z3gqcJUoA1n9HaHKufZs5FCSGazv5; bob=z6MkbobAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAbbbbbb
+echo "$*" >> "$HOME/rad.log"
+own=$(at "$id")
+state() { git --git-dir="$1" for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags 2>/dev/null; }
+take() { git init -q --bare "$HOME/bob.git"; git --git-dir="$HOME/bob.git" fetch -q --prune "$own" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'; }
+second() { [ "$home" != "$main" ] && [ -z "$SSH_AUTH_SOCK" ] || { echo "the user's own profile was used" >&2; exit 9; }; }
+case "$*" in
+  path) echo "$home";;
+  'self --did') echo did:key:z6Mkabc;;
+  'node status') if [ -e "$HOME/node" ]; then printf '✓ Node is running with Node ID z6Mkabc.\n│ Node ID   Address   ?   ⤭   Since │\n'
+      [ -e "$HOME/bob" ] && echo "│ $bob   127.0.0.1:9102   ✓   ↗   1 second(s) │"
+    else printf 'Node is stopped.\nTo start it, run `rad node start`.\n'; fi; exit 0;;
+  'node status --only nid') second; echo z6Mkcheck;;
+  "node connect $bob@127.0.0.1:9102"*) second;;
+  'auth --alias gmulti-check --stdin') second; mkdir -p "$home"; echo '{"node":{"alias":"gmulti-check"}}' > "$home/config.json";;
+  "clone rad:$id --seed $bob "*) second; to=$home/storage/$id; git init -q --bare "$to"
+    git --git-dir="$to" fetch -q "$HOME/bob.git" '+refs/heads/*:refs/namespaces/z6Mkabc/refs/heads/*' '+refs/tags/*:refs/namespaces/z6Mkabc/refs/tags/*';;
+  "init --name NAME "*) mk "$id"; mkdir -p "$home/storage/$id"; git config remote.rad.pushurl "rad://$id/z6Mkabc";;
+  "inspect rad:$id --visibility") echo public;;
+  "inspect rad:$id --payload") echo '{"xyz.radicle.project":{"defaultBranch":"NAME"}}';;
+  "inspect rad:$id --policy") if [ -e "$HOME/seeded" ]; then echo "Repository rad:$id is being seeded with scope \`followed\`"; else echo "Repository rad:$id is not being seeded"; fi;;
+  "seed rad:$id --no-fetch") touch "$HOME/seeded";;
+  "sync --announce rad:$id") [ -e "$HOME/node" ] || { echo '✗ Error: to sync a repository, your node must be running' >&2; exit 1; }
+    if [ -e "$HOME/seeded" ] && [ -e "$HOME/bob" ]; then take; else echo "✗ No seeds found for rad:$id."; fi; exit 0;;
+  "sync status rad:$id") [ -e "$HOME/node" ] || { echo '✗ Error: to sync a repository, your node must be running' >&2; exit 1; }
+    echo '│ Node ID           Alias   ?   SigRefs   Timestamp │'; echo '│ (you)             alice   ✓   b2e9cad   now       │'
+    [ -d "$HOME/bob.git" ] || exit 0
+    m=✗; { [ -e "$HOME/bob-lies" ] || [ "$(state "$HOME/bob.git")" = "$(state "$own")" ]; } && m=✓
+    echo "│ z6Mkbob…bbbbbb   bob     $m   b2e9cad   now       │";;
+  *) echo "unexpected $*" >&2; exit 9;;
+esac"#;
+
 /// The answers that only `gm-providers` needs. Everything else goes to the script of the parent.
 const RCLONE_MORE: &str = r#"
 root=$HOME/rclone
@@ -209,6 +245,17 @@ impl World {
     }
     pub fn helper(&self, scheme: &str) {
         self.script(&format!("git-remote-{scheme}"), CONNECT);
+    }
+    /// Radicle with a stopped node.
+    pub fn rad(&self) {
+        self.helper("rad");
+        std::fs::create_dir_all(self.s.path("home/.radicle/keys")).unwrap();
+        std::fs::write(self.s.path("home/.radicle/keys/radicle.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        self.script("rad", &RAD.replace("NAME", NAME));
+        self.script(
+            "radicle-node",
+            "[ -f \"$RAD_HOME/config.json\" ] || exit 9\nexec sleep 60",
+        );
     }
     pub fn helper_by_name(&self, scheme: &str) {
         self.script(&format!("git-remote-{scheme}"), BY_NAME);

@@ -55,6 +55,7 @@ static D: Descriptor = Descriptor {
         Capability::Lfs => NO_LFS,
     },
     notes: &[
+        "Only `gm sync --verify` shows that the servers have the data, because the helper also keeps it on this computer.",
         "Identities are Nostr keys: the npub is public, the nsec is secret.",
         "Encrypted data of a #private repository stays on public servers. Whoever gets your key later can read all of it.",
         "The list shows the names of private repositories too, but the service does not say which ones are private.",
@@ -64,6 +65,17 @@ static D: Descriptor = Descriptor {
 
 fn keys_file() -> Result<PathBuf> {
     Ok(home()?.join(".hashtree").join("keys"))
+}
+
+/// Where a daemon of Hashtree on this computer would listen.
+fn daemon() -> Result<String> {
+    let config = std::fs::read_to_string(home()?.join(".hashtree").join("config.toml")).unwrap_or_default();
+    Ok(config
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("bind_address")?.trim_start().strip_prefix('='))
+        .map(|v| v.trim().trim_matches('"').replace("0.0.0.0", "127.0.0.1"))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8080".into()))
 }
 
 #[async_trait]
@@ -157,6 +169,26 @@ impl Provider for Iris {
     fn check_create(&self, r: &CreateRepo) -> Result<()> {
         check_repo_name(&r.name)?;
         is_private(&D, r).map(drop)
+    }
+
+    async fn replication(&self, _ctx: &Ctx, _url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        Ok(Replication::new(
+            CopyState::Unknown,
+            "the helper of Hashtree reported success. It also keeps the data here, so only a read from outside shows what the servers have",
+        ))
+    }
+
+    async fn read_back(&self, ctx: &Ctx, _url: &RemoteUrl, work: &Path) -> Result<ReadBack> {
+        let at = daemon()?;
+        let open = tokio::time::timeout(ctx.timeout(), tokio::net::TcpStream::connect(&at)).await;
+        if matches!(open, Ok(Ok(_))) {
+            return Ok(ReadBack::Impossible(format!(
+                "a program on this computer answers at {at}, where Hashtree looks first; stop it for this check"
+            )));
+        }
+        // Without its data the helper has to ask the servers.
+        let empty = work.join("htree").to_string_lossy().into_owned();
+        Ok(ReadBack::Restore(vec![("HTREE_DATA_DIR".into(), empty)]))
     }
 
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {

@@ -53,10 +53,10 @@ static D: Descriptor = Descriptor {
         Capability::Lfs => NO_LFS,
     },
     notes: &[
-        "Tested with rad 1.12.0 on local storage, without contacting other nodes.",
+        "Tested with rad 1.12.0 and two nodes on one computer, without the public network.",
         "A push URL needs your node ID: rad://<repository>/<node>. `gm repo create` prints it.",
         "Private repositories are refused: an attacker can pose as an allowed node and fetch them. See https://radicle.dev/2026/09/23/disclosure-of-vulnerability-in-network-protocol",
-        "Data reaches other computers only while a node runs and the repository is seeded.",
+        "A push alone stays on this computer. gm then seeds the repository, announces it and counts the other nodes that report the present state.",
     ],
 };
 
@@ -103,6 +103,154 @@ async fn inspect(ctx: &Ctx, id: &str) -> Result<RepoInfo> {
         info.default_branch = payload["xyz.radicle.project"]["defaultBranch"].as_str().map(Into::into);
     }
     Ok(info)
+}
+
+async fn node_runs(ctx: &Ctx) -> Result<bool> {
+    let out = tool(ctx, &D, &["node", "status"]).await?;
+    Ok(out.ok() && !out.text().contains("Node is stopped"))
+}
+
+/// Another node that has the repository, as `rad sync status` lists it.
+#[derive(Debug, PartialEq)]
+struct Other {
+    /// The first and the last characters of the node ID.
+    nid: String,
+    current: bool,
+}
+
+impl Other {
+    fn is(&self, nid: &str) -> bool {
+        match self.nid.split_once('…') {
+            Some((start, end)) => !start.is_empty() && nid.starts_with(start) && nid.ends_with(end),
+            None => self.nid == nid,
+        }
+    }
+}
+
+/// The cells of a table that `rad` drew.
+fn rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix('│')?.strip_suffix('│'))
+        .map(|l| l.split_whitespace().collect())
+}
+
+async fn others(ctx: &Ctx, full: &str) -> Result<Vec<Other>> {
+    let out = done(&D, "ask who has it", tool_cmd(ctx, &D)?.args(["sync", "status", full])).await?;
+    Ok(parse_others(&out.text()))
+}
+
+fn parse_others(text: &str) -> Vec<Other> {
+    let mark = |w: &&str| matches!(*w, "✓" | "✗" | "!" | "•");
+    rows(text)
+        .filter(|r| r.first().is_some_and(|n| n.starts_with('z')))
+        .filter_map(|r| {
+            // A node without a name has no second cell. The name itself may look like a mark.
+            let state = r.get(2).filter(|w| mark(w)).or(r.get(1).filter(|w| mark(w)))?;
+            Some(Other {
+                nid: r[0].into(),
+                current: *state == "✓",
+            })
+        })
+        .collect()
+}
+
+/// The ID and the address of each node that is connected.
+fn connections(text: &str) -> Vec<(String, String)> {
+    rows(text)
+        .filter(|r| r.len() > 2 && r[0].starts_with('z') && r[2] == "✓" && !r[1].starts_with('-'))
+        .map(|r| (r[0].to_owned(), r[1].to_owned()))
+        .collect()
+}
+
+async fn fetch_elsewhere(
+    ctx: &Ctx,
+    full: &str,
+    owner: &str,
+    peers: &[(String, String)],
+    work: &Path,
+) -> Result<gm_core::git::Refs> {
+    let home = work.join("rad");
+    let rad = |args: &[&str]| -> Result<Cmd> {
+        Ok(tool_cmd(ctx, &D)?
+            .args(args)
+            .env("RAD_HOME", &home)
+            .env("RAD_PASSPHRASE", "")
+            // The key of this node must not enter the user's agent.
+            .env_remove("SSH_AUTH_SOCK")
+            .cwd(work))
+    };
+    let key = rad(&["auth", "--alias", "gmulti-check", "--stdin"])?.stdin("\n");
+    done(&D, "prepare a second node", key).await?;
+    // It talks only to the nodes below, and nobody can reach it.
+    let file = home.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file)?).map_err(|_| unknown_format(&D))?;
+    config["preferredSeeds"] = serde_json::json!([]);
+    config["node"]["listen"] = serde_json::json!([]);
+    config["node"]["connect"] = serde_json::json!([]);
+    config["node"]["peers"] = serde_json::json!({ "type": "static" });
+    std::fs::write(&file, config.to_string())?;
+
+    let node = Cmd::new(require("radicle-node", D.tools[0].install)?)
+        .env("RAD_HOME", &home)
+        .env("RAD_PASSPHRASE", "")
+        .env_remove("SSH_AUTH_SOCK")
+        .cwd(work)
+        .timeout(std::time::Duration::from_secs(300));
+    let get = async {
+        let mut problem = None;
+        for _ in 0..50 {
+            if rad(&["node", "status", "--only", "nid"])?.output().await?.ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        for (nid, address) in peers.iter().take(3) {
+            let at = format!("{nid}@{address}");
+            let connect = rad(&["node", "connect", &at, "--timeout", "15s"])?;
+            let clone = rad(&[
+                "clone",
+                full,
+                "--seed",
+                nid,
+                "--scope",
+                "all",
+                "--bare",
+                "--timeout",
+                "60s",
+            ])?
+            .timeout(std::time::Duration::from_secs(90));
+            let result = async {
+                done(&D, "connect to another node", connect).await?;
+                done(&D, "get the repository from another node", clone).await
+            };
+            match result.await {
+                Ok(_) => return Ok(()),
+                Err(e) => problem = Some(e.target(at)),
+            }
+        }
+        Err(problem.unwrap_or_else(|| GmError::new(ErrorCode::Network, "no other node answered")))
+    };
+    // The node ends when this future is dropped, whatever happened.
+    tokio::select! {
+        ended = node.output() => {
+            let out = ended?;
+            return Err(tool_error(&D, "run a second node", &out));
+        }
+        got = get => got?,
+    }
+    let store = home.join("storage").join(full.trim_start_matches("rad:"));
+    let git = gm_core::git::Git::new(ctx, &store)?;
+    let space = format!("refs/namespaces/{owner}/");
+    let mut refs = gm_core::git::Refs::new();
+    for kind in ["refs/heads/", "refs/tags/"] {
+        for (name, oid) in git.local_refs(&format!("{space}{kind}")).await? {
+            // Reads the commit and everything below it.
+            git.ok(["rev-list", "--objects", "--quiet", &oid, "--"]).await?;
+            refs.insert(name[space.len()..].to_owned(), oid);
+        }
+    }
+    Ok(refs)
 }
 
 /// The tool keeps the public key next to the private one.
@@ -286,9 +434,110 @@ impl Provider for Radicle {
         Ok(())
     }
 
+    /// `git push` only fills the storage on this computer. The node offers it to others, but only
+    /// repositories that it seeds, and `gm repo create` leaves that out until something was scanned.
+    async fn replication(&self, ctx: &Ctx, url: &RemoteUrl, announce: bool) -> Result<Replication> {
+        let id = rid(url.as_str())?;
+        let full = format!("rad:{id}");
+        if !node_runs(ctx).await? {
+            return Ok(Replication::new(
+                CopyState::LocalOnly,
+                "the Radicle node is stopped; `rad node start` lets others fetch the commits",
+            )
+            .copies(0));
+        }
+        let policy = tool_cmd(ctx, &D)?.args(["inspect", &full, "--policy"]);
+        let policy = done(&D, "read whether the node offers the repository", policy).await?;
+        // Otherwise it says "is not being seeded".
+        let mut offered = policy.text().contains(" is being seeded");
+        let mut others = others(ctx, &full).await?;
+        if announce && !others.iter().any(|n| n.current) {
+            let first = !offered;
+            if first {
+                let seed = tool_cmd(ctx, &D)?.args(["seed", &full, "--no-fetch"]);
+                done(&D, "offer the repository to other nodes", seed).await?;
+                offered = true;
+            }
+            // It ends without an error when nobody took the commits, so only the list counts.
+            let sync = tool_cmd(ctx, &D)?.args(["sync", "--announce", &full]);
+            done(&D, "announce the commits", sync).await?;
+            others = self::others(ctx, &full).await?;
+            // The tool waits for nodes that have the repository. The first time there is none, and
+            // a node that wants it needs a moment.
+            for _ in 0..5 {
+                if !first || others.iter().any(|n| n.current) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                others = self::others(ctx, &full).await?;
+            }
+        }
+        let current = others.iter().filter(|n| n.current).count();
+        Ok(if current > 0 {
+            let detail = format!("{current} of {} other node(s) report the present state", others.len());
+            Replication::new(CopyState::Sent, detail)
+        } else if !offered {
+            Replication::new(
+                CopyState::LocalOnly,
+                "the node does not offer this repository to others; `gm sync` starts that",
+            )
+        } else if others.is_empty() {
+            Replication::new(
+                CopyState::Waiting,
+                "announced, but no other node has the repository yet. Each node decides itself what it keeps",
+            )
+        } else {
+            let detail = format!(
+                "announced, but {} other node(s) still have an older state",
+                others.len()
+            );
+            Replication::new(CopyState::Waiting, detail)
+        }
+        .copies(current))
+    }
+
+    /// A second node with its own directory and key gets the repository from one of the others.
+    async fn read_back(&self, ctx: &Ctx, url: &RemoteUrl, work: &Path) -> Result<ReadBack> {
+        let id = rid(url.as_str())?;
+        let full = format!("rad:{id}");
+        if !node_runs(ctx).await? {
+            return Ok(ReadBack::Impossible("the Radicle node is stopped".into()));
+        }
+        let have: Vec<Other> = others(ctx, &full).await?.into_iter().filter(|n| n.current).collect();
+        if have.is_empty() {
+            return Ok(ReadBack::Impossible("no other node reports the present state".into()));
+        }
+        let status = done(&D, "list its connections", tool_cmd(ctx, &D)?.args(["node", "status"])).await?;
+        let peers: Vec<(String, String)> = connections(&status.text())
+            .into_iter()
+            .filter(|(nid, _)| have.iter().any(|o| o.is(nid)))
+            .collect();
+        if peers.is_empty() {
+            return Ok(ReadBack::Impossible(
+                "none of the nodes that have it is connected at the moment".into(),
+            ));
+        }
+        let me = self
+            .identities(ctx)
+            .await?
+            .first()
+            .and_then(|i| i.id.strip_prefix("did:key:"))
+            .unwrap_or_default()
+            .to_owned();
+        let owner = url
+            .path
+            .split('/')
+            .nth(1)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&me)
+            .to_owned();
+        fetch_elsewhere(ctx, &full, &owner, &peers, work)
+            .await
+            .map(ReadBack::Done)
+    }
+
     async fn diagnose(&self, ctx: &Ctx, _online: bool) -> Result<Vec<Step>> {
-        let out = tool(ctx, &D, &["node", "status"]).await?;
-        Ok(vec![if out.ok() && !out.text().contains("stopped") {
+        Ok(vec![if node_runs(ctx).await? {
             Step::ok("node", "running")
         } else {
             Step::note(
@@ -297,5 +546,48 @@ impl Provider for Radicle {
                 "run `rad node start`",
             )
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Printed by rad 1.12.0 with two nodes on one computer.
+    const SYNC: &str = "╭──╮
+│ Node ID           Alias   ?   SigRefs   Timestamp      │
+├──┤
+│ (you)             alice   ✓   b2e9cad   11 seconds ago │
+│ z6Mkgo4…zPdJgsn   bob     ✗   f86666b   12 seconds ago │
+│ z6MkaaA…zzzzzzz   ✗       ✓   b2e9cad   now            │
+│ z6MkbbB…yyyyyyy           ✓   b2e9cad   now            │
+╰──╯
+✗ Hint:
+   ? … Status:
+       ✓ … in sync          ✗ … out of sync";
+
+    #[test]
+    fn only_other_nodes_with_the_present_state_count() {
+        let all = parse_others(SYNC);
+        let state: Vec<_> = all.iter().map(|o| (o.nid.as_str(), o.current)).collect();
+        assert_eq!(
+            state,
+            [
+                ("z6Mkgo4…zPdJgsn", false),
+                ("z6MkaaA…zzzzzzz", true),
+                ("z6MkbbB…yyyyyyy", true)
+            ]
+        );
+        assert!(all[0].is("z6Mkgo4Fbf2pBq7iGRGdgBUsFzMzodgJLQs2sd6sxzPdJgsn"));
+        assert!(!all[1].is("z6Mkgo4Fbf2pBq7iGRGdgBUsFzMzodgJLQs2sd6sxzPdJgsn"));
+    }
+
+    #[test]
+    fn only_open_connections_can_be_asked() {
+        let text = "✓ Node is running with Node ID z6MkMe.
+│ Node ID   Address                  ?   ⤭   Since           │
+│ z6MkA     seed.example.org:8776    ✓   ↗   27.83 minute(s) │
+│ z6MkB     other.example.org:8776   ✗   ↗   1 minute(s)     │";
+        assert_eq!(connections(text), [("z6MkA".into(), "seed.example.org:8776".into())]);
     }
 }

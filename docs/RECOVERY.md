@@ -118,6 +118,41 @@ gmulti restore --from-file ~/.local/share/gm/backups/<リポジトリID>/<ファ
 次の場所からは、完全に消せるとは限りません。第三者のCloneとFork、Nostr・Radicle・Freenetなどの分散型
 ネットワーク、Software Heritage、検索エンジンやアーカイブの写し。
 
+## rcloneの古い版を選んで戻す
+
+Force Pushやブランチ削除の前の状態は、古いBundleに残っています。
+
+```sh
+gmulti restore --from-remote <バックアップ名> --versions                          # 残っている版の一覧
+gmulti restore --from-remote <バックアップ名> --at-version <ファイル名> --to ./old
+```
+
+## バックアップが端末の外にあるか
+
+Radicleなどの分散型では、Pushの成功は「この端末に保存した」という意味しか持たないことがあります。gmultiは、公式ツールや
+ネットワークの答えを次の状態に分けます。`gmulti sync --status` で確認できます。
+
+| 状態 | 意味 | 同期の結果 |
+|---|---|---|
+| `local_only` | この端末にだけある | 分散型では失敗(終了コード11)。ディレクトリへのバックアップでは成功 |
+| `waiting` | 公開したが、現在の内容を持つ相手がまだいない | 待機。警告を出し、次の同期で再確認 |
+| `sent` | サービスか他のノードが、現在の内容を持つと答えた | 成功 |
+| `confirmed` | 端末の外から全部取得し、一致した | `gmulti sync --verify` だけが付ける |
+| `failed` | 公式ツールか確認が失敗した | 失敗 |
+| `unknown` | 確かめる方法がない | 送信は成功。バックアップがあるとは言えない |
+
+`gmulti sync --verify [名前]` は、手元の写しを使わずに空のディレクトリへ取得します。Cloneと同じ時間がかかります。
+`confirmed` 以外の送信先があれば終了コード11で、確かめる方法がないもの(`unknown`)は警告になります。
+
+| プロバイダー | 確かめ方 |
+|---|---|
+| Radicle | `rad sync status` で現在の内容を持つノードを数える。`--verify` は一時的な別ノードを作り、相手のノードから取得する |
+| Nostr | 公開リポジトリのGitサーバーに、認証なしで1つずつ尋ねる |
+| Iris | 送信後は `unknown`。`--verify` は手元のデータを使わずに取得する。端末内のHashtreeデーモンが動いていると確認できない |
+| Twigpine | 接続先のノードが端末の外にあるか。ほかのノードへの複製は分からない |
+| Tangled | リポジトリを持つKnotに尋ねる |
+| Freenet、Keybase | 端末内のプログラムが代わりに答えるため、常に `unknown` |
+
 ## rcloneのBundleが減る条件
 
 同期のたびに新しいBundleを追加します。`backup.keep_bundles`(標準は10)を超えたときだけ、古いBundleを消します。消すのは、

@@ -1,13 +1,14 @@
 //! `gm push`: plan, check, confirm, protect, push, record.
 
 use crate::config::Visibility;
+use crate::copies::{self, CopyState, Replication};
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
 use crate::git::{Refs, Repo, check_ref_name, git_error};
 use crate::journal::{self, Journal, Operation, RefChange, Status};
 use crate::lfs;
 use crate::policy::{self, Taint};
-use crate::provider::{Capability, Registry, Support, require_enabled};
+use crate::provider::{Capability, Kind, Registry, Support, require_enabled};
 use crate::remote_url::RemoteUrl;
 use crate::scan::{self, LfsMode, ScanReport};
 use crate::stage::{self, Stage};
@@ -72,6 +73,26 @@ pub struct PushOutcome {
     /// The destination is the primary, so backups should follow.
     pub is_primary: bool,
     pub warnings: Vec<String>,
+    /// Whether the commits exist outside of this computer. Absent if nothing was sent.
+    pub replication: Option<Replication>,
+}
+
+impl PushOutcome {
+    /// On some networks a push ends on this computer, which nobody would expect of a push.
+    async fn follow(&mut self, ctx: &Ctx, dest: &Dest) {
+        let r = copies::after_push(ctx, dest.provider.as_ref(), &dest.url).await;
+        let elsewhere = dest.provider.descriptor().kind == Kind::Decentralized;
+        let missing = match r.state {
+            CopyState::LocalOnly if elsewhere => "the commits are only on this computer",
+            CopyState::Waiting => "nobody else has said yet that they have the commits",
+            CopyState::Failed => "it is not known whether anybody else got the commits",
+            _ => "",
+        };
+        if !missing.is_empty() {
+            self.warnings.push(format!("{missing}: {}", r.detail));
+        }
+        self.replication = Some(r);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -564,6 +585,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         purge_report: None,
         is_primary,
         warnings,
+        replication: None,
     };
     if changes.is_empty() {
         outcome.verified = true;
@@ -574,6 +596,9 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
         }
         if r.set_upstream && !r.dry_run {
             set_upstream(repo, &dest, r, &[]).await?;
+        }
+        if !r.dry_run {
+            outcome.follow(ctx, &dest).await;
         }
         return Ok(outcome);
     }
@@ -700,6 +725,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
                 Status::Partial
             };
             outcome.operation = Some(journal.finish(status, None)?);
+            outcome.follow(ctx, &dest).await;
             Ok(outcome)
         }
         Err(e) => {

@@ -41,6 +41,7 @@ gmulti push -u origin main                       # 検査してPushし、結果�
 gmulti backup add mirror git@example.org:me/project.git
 gmulti backup add cloud rclone-bundle://my-crypt-remote/project
 gmulti sync --status                             # 実際のRemote Refと比較
+gmulti sync --verify                             # 全バックアップを端末の外から取得して確認
 ```
 
 以後は `gmulti push` のたびに、サービスの種類を問わず、有効なバックアップ先もすべて更新されます。差分がなければ何も
@@ -66,6 +67,7 @@ gmulti primary rebuild --from <バックアップ名>     # 新しい空のプ�
 | [docs/RECOVERY.md](docs/RECOVERY.md) | 失ったとき、漏えいしたときの手順 |
 | [docs/SECURITY.md](docs/SECURITY.md) | セキュリティ設計とその限界 |
 | [docs/AGENT_TEMPLATE.md](docs/AGENT_TEMPLATE.md) | AIエージェントの指示ファイルに加える文面 |
+| [docs/BACKUP_COMPARISON.md](docs/BACKUP_COMPARISON.md) | rcloneを使うバックアップ方式の比較 |
 | [docs/PLAN.md](docs/PLAN.md) | 設計判断 |
 | [AGENTS.md](AGENTS.md) | このコードを変更する人とエージェント向け |
 

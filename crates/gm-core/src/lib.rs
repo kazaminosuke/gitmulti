@@ -8,6 +8,7 @@ pub mod backup;
 pub mod bundle_remote;
 pub mod config;
 pub mod cooldown;
+pub mod copies;
 pub mod ctx;
 pub mod error;
 pub mod exec;

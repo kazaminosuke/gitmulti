@@ -53,6 +53,7 @@ static D: Descriptor = Descriptor {
     notes: &[
         "Addresses with gitlawb:// need the old program git-remote-gitlawb; twigpine:// with the same path names the same repository.",
         "providers.twigpine.endpoint selects the node for gm, the twigpine CLI and its Git helper; without it gm uses TWIGPINE_NODE or https://node.twigpine.com.",
+        "A node on this computer does not count as a backup.",
         "The identity is one unencrypted key file (~/.twigpine/identity.pem). Back it up; it cannot be recovered.",
     ],
 };
@@ -107,6 +108,12 @@ impl Twigpine {
 /// The node knows owners by the last part of the DID.
 fn short(did: &str) -> &str {
     did.rsplit(':').next().unwrap_or(did)
+}
+
+fn on_this_computer(node: &str) -> bool {
+    let host = node.split_once("://").map_or(node, |(_, h)| h);
+    let host = host.split('/').next().unwrap_or("");
+    host.starts_with("127.") || host.starts_with("[::1]") || host.split(':').next() == Some("localhost")
 }
 
 #[async_trait]
@@ -236,6 +243,28 @@ impl Provider for Twigpine {
 
     fn repo_name(&self, url: &RemoteUrl) -> String {
         url.as_str().to_owned()
+    }
+
+    async fn replication(&self, ctx: &Ctx, _url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        let at = node(ctx);
+        Ok(if on_this_computer(&at) {
+            Replication::new(CopyState::LocalOnly, format!("the node {at} runs on this computer"))
+        } else {
+            Replication::new(
+                CopyState::Sent,
+                format!("{at} has the commits; nobody says whether other nodes do"),
+            )
+            .copies(1)
+        })
+    }
+
+    async fn read_back(&self, ctx: &Ctx, _url: &RemoteUrl, _work: &Path) -> Result<ReadBack> {
+        let at = node(ctx);
+        Ok(if on_this_computer(&at) {
+            ReadBack::Impossible(format!("the node {at} runs on this computer"))
+        } else {
+            ReadBack::Restore(vec![])
+        })
     }
 
     async fn diagnose(&self, ctx: &Ctx, online: bool) -> Result<Vec<Step>> {

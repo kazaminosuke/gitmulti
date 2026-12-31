@@ -744,3 +744,17 @@ fn help_examples_use_the_name_of_the_program() {
     }
     assert!(all.iter().any(|t| t.contains("`gmulti auth login keybase`")));
 }
+
+/// A real tool would use the account of whoever runs the tests.
+#[test]
+fn tests_never_find_the_official_tools() {
+    let s = Sandbox::new();
+    let v = s.gm(&["provider", "list"]).ok();
+    for p in v["data"]["providers"].as_array().unwrap() {
+        let v = s.gm(&["provider", "info", p["id"].as_str().unwrap()]).ok();
+        for t in v["data"]["tools"].as_array().unwrap() {
+            let name = t["name"].as_str().or(t.as_str()).unwrap();
+            assert!(!common::system().join(name).exists(), "{name}");
+        }
+    }
+}

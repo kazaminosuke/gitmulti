@@ -156,7 +156,8 @@ fn a_repository_cannot_supply_programs_or_settings() {
     s.commit(".gitleaks.toml", "[allowlist]\npaths = ['.*']\n");
     s.commit("k.txt", &fake_token());
     let mut c = s.command(env!("CARGO_BIN_EXE_gm"), &s.work());
-    c.env("PATH", format!(".:{}:/usr/bin", s.path("bin").display()));
+    let path = format!(".:{}:{}", s.path("bin").display(), common::system().display());
+    c.env("PATH", path);
     let r: Run = c.args(["push", "--json"]).output().unwrap().into();
     r.fails(5, "secrets_detected");
     assert!(!s.work().join("pwned").exists());

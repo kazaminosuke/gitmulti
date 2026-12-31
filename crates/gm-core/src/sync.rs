@@ -4,6 +4,7 @@
 use crate::bundle_remote;
 use crate::config::{BackupTarget, Visibility};
 use crate::cooldown::Cooldown;
+use crate::copies::{self, CopyState, Replication};
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result, err};
 use crate::fsutil::{read_json, write_json};
@@ -11,7 +12,7 @@ use crate::git::{Refs, Repo, heads_and_tags};
 use crate::journal::{self, Journal, RefChange, Status, now};
 use crate::lfs::{self, LfsFile};
 use crate::policy::{self, Taint};
-use crate::provider::{Capability, Provider, Registry, Support, require_enabled};
+use crate::provider::{Capability, Kind, Provider, Registry, Support, require_enabled};
 use crate::push;
 use crate::remote_url::RemoteUrl;
 use crate::scan::{self, LfsMode};
@@ -44,6 +45,9 @@ pub enum TargetStatus {
     Running,
     /// Not started, because of the user's own settings. The next `gm sync` does it.
     Deferred,
+    /// Saved on this computer and offered to others, but none has said that it has it. Not a
+    /// success: the next `gm sync` looks again.
+    Waiting,
     /// Reserved. A target without a record has no state at all.
     Never,
 }
@@ -58,6 +62,12 @@ pub struct TargetState {
     #[serde(default)]
     pub refs: Refs,
     pub error: Option<serde_json::Value>,
+    /// Whether the copy exists outside of this computer.
+    #[serde(default)]
+    pub replication: Option<Replication>,
+    /// When gm last got everything back from outside of this computer.
+    #[serde(default)]
+    pub last_confirmed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +83,8 @@ pub struct TargetReport {
     pub attempts: u32,
     pub warnings: Vec<String>,
     pub error: Option<GmError>,
+    /// Whether the copy exists outside of this computer. Absent if nothing was sent or compared.
+    pub replication: Option<Replication>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,13 +167,16 @@ async fn snapshot(ctx: &Ctx, repo: &Repo, primary: &str) -> Result<Refs> {
     Ok(refs)
 }
 
-fn select(ctx: &Ctx, repo: &Repo, all: &[BackupTarget], r: &SyncRequest) -> Result<Vec<BackupTarget>> {
-    for t in &r.targets {
-        if !all.iter().any(|b| b.name == *t) {
-            return Err(GmError::new(ErrorCode::NotFound, format!("no such backup target: {t}"))
-                .hint("`gm backup list` shows the targets"));
-        }
+fn known(all: &[BackupTarget], names: &[String]) -> Result<()> {
+    match names.iter().find(|n| all.iter().all(|b| b.name != **n)) {
+        None => Ok(()),
+        Some(n) => Err(GmError::new(ErrorCode::NotFound, format!("no such backup target: {n}"))
+            .hint("`gm backup list` shows the targets")),
     }
+}
+
+fn select(ctx: &Ctx, repo: &Repo, all: &[BackupTarget], r: &SyncRequest) -> Result<Vec<BackupTarget>> {
+    known(all, &r.targets)?;
     let mut chosen = vec![];
     for b in all {
         if !(r.targets.is_empty() && b.enabled || r.targets.contains(&b.name)) {
@@ -193,7 +208,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
         for t in targets {
             match reason_to_wait(ctx, registry, repo, &t)? {
                 Some(why) => {
-                    record(ctx, repo, &t.name, TargetStatus::Deferred, None, None)?;
+                    record(ctx, repo, &t.name, TargetStatus::Deferred, None, None, None)?;
                     let mut report = empty_report(&t, TargetStatus::Deferred);
                     report.warnings.push(why);
                     deferred.push(report);
@@ -217,7 +232,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &SyncRequest) -
         Err(e) => {
             // Remembered, so that `--retry-failed` picks the targets up again.
             for t in &targets {
-                record(ctx, repo, &t.name, TargetStatus::Failed, None, Some(&e))?;
+                record(ctx, repo, &t.name, TargetStatus::Failed, None, Some(&e), None)?;
             }
             return Err(e);
         }
@@ -271,6 +286,7 @@ fn empty_report(t: &BackupTarget, status: TargetStatus) -> TargetReport {
         attempts: 0,
         warnings: vec![],
         error: None,
+        replication: None,
     }
 }
 
@@ -325,6 +341,7 @@ fn record(
     status: TargetStatus,
     refs: Option<Refs>,
     error: Option<&GmError>,
+    replication: Option<&Replication>,
 ) -> Result<()> {
     let old = load_state(ctx, repo, name).ok().flatten();
     let time = now();
@@ -340,6 +357,11 @@ fn record(
                 old.as_ref().and_then(|o| o.last_success.clone())
             },
             last_attempt: time,
+            // Without a new answer the last one stays, with the time when it was given.
+            replication: replication
+                .cloned()
+                .or_else(|| old.as_ref().and_then(|o| o.replication.clone())),
+            last_confirmed: old.as_ref().and_then(|o| o.last_confirmed.clone()),
             refs: refs.or_else(|| old.map(|o| o.refs)).unwrap_or_default(),
             error: error.and_then(|e| serde_json::to_value(e).ok()),
         },
@@ -364,23 +386,47 @@ impl Job {
         let result = if self.dry_run {
             self.attempt(&mut report).await
         } else {
-            match record(&self.ctx, &self.repo, &name, TargetStatus::Running, None, None) {
+            match record(&self.ctx, &self.repo, &name, TargetStatus::Running, None, None, None) {
                 Ok(()) => self.attempt(&mut report).await,
                 Err(e) => Err(e),
             }
         };
-        let (status, refs, error) = match result {
+        let (mut status, refs, mut error) = match result {
             Ok((status, refs)) => (status, refs, None),
             Err(e) => (TargetStatus::Failed, None, Some(e.target(&name))),
         };
+        if !self.dry_run
+            && matches!(status, TargetStatus::Synced | TargetStatus::UpToDate)
+            && let Some((r, elsewhere)) = self.replication().await
+        {
+            (status, error) = judge(&r, elsewhere, status, &name);
+            report.replication = Some(r);
+        }
         report.status = status;
         if !self.dry_run
-            && let Err(e) = record(&self.ctx, &self.repo, &name, status, refs, error.as_ref())
+            && let Err(e) = record(
+                &self.ctx,
+                &self.repo,
+                &name,
+                status,
+                refs,
+                error.as_ref(),
+                report.replication.as_ref(),
+            )
         {
             report.warnings.push(format!("the result could not be recorded: {e}"));
         }
         report.error = error;
         report
+    }
+
+    /// The state outside of this computer, and whether a copy there is the purpose of the target.
+    async fn replication(&self) -> Option<(Replication, bool)> {
+        let url = target_url(&self.ctx, &self.repo, &self.target).await.ok()?;
+        let provider = self.registry.get(&self.target.provider).ok()?;
+        // The user chose a directory of this computer on purpose, but not a node that keeps all.
+        let elsewhere = provider.descriptor().kind == Kind::Decentralized;
+        Some((copies::after_push(&self.ctx, provider.as_ref(), &url).await, elsewhere))
     }
 
     async fn attempt(&self, report: &mut TargetReport) -> Result<(TargetStatus, Option<Refs>)> {
@@ -686,6 +732,28 @@ impl Job {
     }
 }
 
+/// What a target counts as when the push was accepted. Data that nobody else has is no backup.
+fn judge(r: &Replication, elsewhere: bool, pushed: TargetStatus, name: &str) -> (TargetStatus, Option<GmError>) {
+    let failed = |code, message: &str, hint: &str| {
+        let e = GmError::new(code, message).cause(&r.detail).target(name).hint(hint);
+        (TargetStatus::Failed, Some(e))
+    };
+    match r.state {
+        CopyState::Waiting => (TargetStatus::Waiting, None),
+        CopyState::LocalOnly if elsewhere => failed(
+            ErrorCode::BackupFailed,
+            "the commits are only on this computer",
+            "start the program that passes them on, then run `gm sync --retry-failed`",
+        ),
+        CopyState::Failed => failed(
+            ErrorCode::ExternalToolFailed,
+            "the commits are saved, but it is not known that anybody else got them",
+            "`gm sync --status` asks again; `gm sync --retry-failed` announces them again",
+        ),
+        _ => (pushed, None),
+    }
+}
+
 async fn target_url(ctx: &Ctx, repo: &Repo, t: &BackupTarget) -> Result<RemoteUrl> {
     let schemes = &ctx.config.security.allowed_schemes;
     let url = RemoteUrl::parse(&t.url, schemes)?;
@@ -705,20 +773,35 @@ pub struct Comparison {
     pub changes: Vec<RefChange>,
     pub extra_refs: Vec<String>,
     pub error: Option<GmError>,
+    /// Asked just now. The answer of an earlier synchronisation is in `state`.
+    pub replication: Option<Replication>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompareRequest {
+    /// Empty: all.
+    pub targets: Vec<String>,
+    pub offline: bool,
+    /// Also gets each copy from outside of this computer into an empty directory.
+    pub verify: bool,
 }
 
 /// Compares recorded state with the refs that the remotes have right now. Changes nothing remote.
-pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool) -> Result<Vec<Comparison>> {
+pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &CompareRequest) -> Result<Vec<Comparison>> {
     let _lock = repo.lock(&ctx.paths).await?;
     journal::recover(ctx, repo).await?;
     let config = repo.config()?;
-    let source = if offline || config.backups.is_empty() {
+    known(&config.backups, &r.targets)?;
+    let source = if r.offline || config.backups.is_empty() {
         None
     } else {
         Some(snapshot(ctx, repo, &config.primary).await?)
     };
     let mut out = vec![];
     for b in &config.backups {
+        if !(r.targets.is_empty() || r.targets.contains(&b.name)) {
+            continue;
+        }
         let mut c = Comparison {
             target: b.name.clone(),
             enabled: b.enabled,
@@ -727,6 +810,7 @@ pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool)
             changes: vec![],
             extra_refs: vec![],
             error: None,
+            replication: None,
         };
         if let Some(source) = &source {
             match remote_refs(ctx, registry, repo, b).await {
@@ -745,10 +829,51 @@ pub async fn compare(ctx: &Ctx, registry: &Registry, repo: &Repo, offline: bool)
                     c.error = Some(e);
                 }
             }
+            if c.error.is_none() {
+                c.replication = ask(ctx, registry, repo, b, source, r.verify).await;
+            }
+            if let (Some(found), Some(state)) = (&c.replication, &mut c.state)
+                && found.state != CopyState::Failed
+            {
+                let outside = matches!(found.state, CopyState::Sent | CopyState::Confirmed);
+                if found.state == CopyState::Confirmed {
+                    state.last_confirmed = Some(found.checked_at.clone());
+                }
+                // Others took it after gm had stopped to look.
+                if outside && c.live == "in_sync" && state.status == TargetStatus::Waiting {
+                    state.status = TargetStatus::UpToDate;
+                    state.last_success = Some(found.checked_at.clone());
+                }
+                state.replication = Some(found.clone());
+                write_json(&state_path(ctx, repo, &b.name), state)?;
+            }
         }
         out.push(c);
     }
     Ok(out)
+}
+
+async fn ask(
+    ctx: &Ctx,
+    registry: &Registry,
+    repo: &Repo,
+    b: &BackupTarget,
+    source: &Refs,
+    verify: bool,
+) -> Option<Replication> {
+    let provider = registry.get(&b.provider).ok()?;
+    let url = target_url(ctx, repo, b).await.ok()?;
+    if !verify {
+        return Some(match provider.replication(ctx, &url, false).await {
+            Ok(r) => r,
+            Err(e) => Replication::failed(&e),
+        });
+    }
+    let mut expected = source.clone();
+    if let Support::No(_) = provider.descriptor().support(Capability::Tags) {
+        expected.retain(|n, _| !n.starts_with("refs/tags/"));
+    }
+    Some(copies::confirm(ctx, provider.as_ref(), &url, &expected).await)
 }
 
 async fn remote_refs(ctx: &Ctx, registry: &Registry, repo: &Repo, b: &BackupTarget) -> Result<Refs> {

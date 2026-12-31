@@ -40,6 +40,7 @@ gmulti push -u origin main                       # scan, push, verify
 gmulti backup add mirror git@example.org:me/project.git
 gmulti backup add cloud rclone-bundle://my-crypt-remote/project
 gmulti sync --status                             # compares the real remote refs
+gmulti sync --verify                             # reads every backup back from outside this computer
 ```
 
 After that, `gmulti push` also updates every enabled backup target, whatever kind of service it is. Nothing is sent when
@@ -65,6 +66,7 @@ gmulti primary rebuild --from <BACKUP>           # copies a backup to a new, emp
 | [docs/RECOVERY.md](docs/RECOVERY.md) | What to do when something is lost or leaked (Japanese) |
 | [docs/SECURITY.md](docs/SECURITY.md) | Security design and its limits (Japanese) |
 | [docs/AGENT_TEMPLATE.md](docs/AGENT_TEMPLATE.md) | Text for the instruction files of AI agents |
+| [docs/BACKUP_COMPARISON.md](docs/BACKUP_COMPARISON.md) | Ways to back up through rclone, compared (Japanese) |
 | [docs/PLAN.md](docs/PLAN.md) | Design decisions (Japanese) |
 | [AGENTS.md](AGENTS.md) | For people and agents who change this code |
 

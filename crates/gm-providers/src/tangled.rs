@@ -213,6 +213,11 @@ impl Provider for Tangled {
         is_private(&D, r).map(drop)
     }
 
+    async fn replication(&self, _ctx: &Ctx, _url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        // A knot is an ordinary Git server; there is one for each repository.
+        Ok(Replication::new(CopyState::Sent, "the knot of the repository shows the commits").copies(1))
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
         self.check_create(r)?;
         let (_, name) = check_repo_name(&r.name)?;

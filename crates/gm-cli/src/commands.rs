@@ -8,6 +8,7 @@ use crate::{delegate, doctor};
 use gm_core::archive;
 use gm_core::backup;
 use gm_core::config::{self, BackupTarget, GlobalConfig, RepoConfig, Versioned, Visibility};
+use gm_core::copies::CopyState;
 use gm_core::error::{ErrorCode, GmError, Result, err};
 use gm_core::fsutil;
 use gm_core::git::{Git, Repo};
@@ -21,7 +22,7 @@ use gm_core::remote_url::RemoteUrl;
 use gm_core::restore;
 use gm_core::retired;
 use gm_core::scan;
-use gm_core::sync::{self, SyncReport, SyncRequest, TargetStatus};
+use gm_core::sync::{self, CompareRequest, SyncReport, SyncRequest, TargetStatus};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -235,6 +236,7 @@ fn sync_text(r: &SyncReport) -> String {
             TargetStatus::Synced => format!("synchronised, {} ref(s) changed", t.changes.len()),
             TargetStatus::UpToDate => "up to date".into(),
             TargetStatus::Deferred => "not synchronised now".into(),
+            TargetStatus::Waiting => "saved on this computer, WAITING for others to take it".into(),
             TargetStatus::Planned => format!(
                 "would change {} ref(s)\n{}",
                 t.changes.len(),
@@ -246,6 +248,18 @@ fn sync_text(r: &SyncReport) -> String {
             ),
         };
         s.push_str(&format!("Backup {}: {state}\n", t.target));
+        // The answer of an ordinary server says nothing new.
+        if let Some(r) = t
+            .replication
+            .as_ref()
+            .filter(|r| r.state != CopyState::Sent || r.copies.is_some())
+        {
+            s.push_str(&format!(
+                "  outside of this computer: {} ({})\n",
+                r.state.as_str(),
+                r.detail
+            ));
+        }
         if !t.extra_refs.is_empty() {
             s.push_str(&format!(
                 "  kept, although the primary does not have them: {}\n",
@@ -265,6 +279,13 @@ fn sync_warnings(r: &SyncReport) -> Vec<String> {
                 .iter()
                 .flat_map(|t| t.warnings.iter().map(move |w| format!("{}: {w}", t.target))),
         )
+        .chain(r.targets.iter().filter(|t| t.status == TargetStatus::Waiting).map(|t| {
+            let detail = t.replication.as_ref().map_or("", |r| r.detail.as_str());
+            format!(
+                "{}: no backup yet, because nobody else has the commits: {detail}. `gm sync --status` asks again",
+                t.target
+            )
+        }))
         .collect()
 }
 
@@ -291,16 +312,30 @@ fn sync_error(r: &SyncReport) -> Option<GmError> {
 
 async fn sync_command(app: &App, a: SyncArgs) -> Result<Reply> {
     let repo = repo(app).await?;
-    if a.status {
-        let list = sync::compare(&app.ctx, &app.registry, &repo, a.offline).await?;
+    if a.status || a.verify {
+        let request = CompareRequest {
+            targets: a.targets,
+            offline: a.offline,
+            verify: a.verify,
+        };
+        let list = sync::compare(&app.ctx, &app.registry, &repo, &request).await?;
         let mut rows = vec![row([
             "TARGET",
             "NOW",
             "LAST SUCCESS",
             "DIFFERENT REFS",
             "ONLY ON TARGET",
+            "OUTSIDE",
         ])];
+        let mut notes = String::new();
         for c in &list {
+            // Offline, the last answer. A target that did not answer now must not look fine.
+            let copy = c.replication.as_ref().or_else(|| {
+                c.state
+                    .as_ref()
+                    .filter(|_| a.offline)
+                    .and_then(|s| s.replication.as_ref())
+            });
             let last = c
                 .state
                 .as_ref()
@@ -312,9 +347,39 @@ async fn sync_command(app: &App, a: SyncArgs) -> Result<Reply> {
                 &last,
                 &c.changes.len().to_string(),
                 &c.extra_refs.len().to_string(),
+                copy.map_or("-", |r| r.state.as_str()),
             ]));
+            if let Some(r) = copy {
+                notes.push_str(&format!("{}: {}\n", c.target, r.detail));
+                if let Some(t) = c.state.as_ref().and_then(|s| s.last_confirmed.as_deref()) {
+                    notes.push_str(&format!("  last read back from outside: {t}\n"));
+                }
+            }
         }
-        return Ok(Reply::new(json!({ "targets": list }), table(&rows)));
+        let mut reply = Reply::new(json!({ "targets": list }), format!("{}\n{notes}", table(&rows)));
+        if a.verify {
+            let state = |c: &&sync::Comparison| c.replication.as_ref().map(|r| r.state);
+            reply.warnings.extend(
+                list.iter()
+                    .filter(|c| state(c) == Some(CopyState::Unknown))
+                    .map(|c| format!("{}: nobody can confirm this copy, so do not rely on it alone", c.target)),
+            );
+            let bad: Vec<&str> = list
+                .iter()
+                .filter(|c| !matches!(state(c), Some(CopyState::Confirmed | CopyState::Unknown)))
+                .map(|c| c.target.as_str())
+                .collect();
+            if !bad.is_empty() {
+                reply.error = Some(
+                    GmError::new(
+                        ErrorCode::PartialFailure,
+                        format!("not confirmed from outside: {}", bad.join(", ")),
+                    )
+                    .hint("`data.targets[].replication` and `error` have the reason of each target"),
+                );
+            }
+        }
+        return Ok(reply);
     }
     let request = SyncRequest {
         targets: a.targets,

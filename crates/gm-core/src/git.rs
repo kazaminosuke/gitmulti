@@ -358,7 +358,7 @@ fn rev_input(include: &[String], exclude: &[String]) -> String {
     s
 }
 
-fn parse_refs(text: &str) -> Refs {
+pub(crate) fn parse_refs(text: &str) -> Refs {
     text.lines()
         .filter_map(|l| l.split_once(['\t', ' ']))
         .filter(|(o, _)| is_oid(o))

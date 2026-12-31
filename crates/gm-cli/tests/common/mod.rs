@@ -201,7 +201,7 @@ impl Sandbox {
     pub fn command(&self, program: &str, cwd: &Path) -> Command {
         let mut c = Command::new(program);
         c.env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", self.path("bin").display()))
+            .env("PATH", format!("{}:{}", self.path("bin").display(), system().display()))
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("home/.config"))
             .env("XDG_STATE_HOME", self.path("home/.local/state"))
@@ -359,6 +359,58 @@ impl Sandbox {
 }
 
 /// Never a real token: assembled here so that scanners do not flag this file.
+/// Programs that would act for the real user. Some start a service that stays after the test.
+pub const OFFICIAL: &[&str] = &[
+    "betterleaks",
+    "freenet",
+    "freenet-git",
+    "gh",
+    "git-remote-freenet",
+    "git-remote-htree",
+    "git-remote-keybase",
+    "git-remote-nostr",
+    "git-remote-rad",
+    "git-remote-twigpine",
+    "gitleaks",
+    "htree",
+    "keybase",
+    "ngit",
+    "rad",
+    "radicle-node",
+    "rclone",
+    "sf",
+    "tangled",
+    "twigpine",
+];
+
+/// `/usr/bin` without them. Tests of other programs and of the next run share the directory.
+pub fn system() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let changed = fs::metadata("/usr/bin").unwrap().modified().unwrap();
+        let stamp = changed.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = base.join(format!("usr-bin-{stamp}-{}", OFFICIAL.len()));
+        if !dir.exists() {
+            let new = tempfile::Builder::new()
+                .prefix("usr-bin-new-")
+                .tempdir_in(base)
+                .unwrap();
+            for f in fs::read_dir("/usr/bin").unwrap().flatten() {
+                if !OFFICIAL.iter().any(|o| f.file_name() == *o) {
+                    std::os::unix::fs::symlink(f.path(), new.path().join(f.file_name())).unwrap();
+                }
+            }
+            // Another test program may have been faster, and its directory is as good.
+            let new = new.keep();
+            if fs::rename(&new, &dir).is_err() {
+                fs::remove_dir_all(&new).unwrap();
+            }
+        }
+        dir
+    })
+}
+
 pub fn fake_token() -> String {
     format!("ghp_{}", "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5")
 }

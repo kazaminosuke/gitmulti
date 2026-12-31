@@ -1,6 +1,7 @@
 //! The contract between the core and hosting services.
 
 use crate::config::Visibility;
+use crate::copies::{ReadBack, Replication};
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::remote_url::RemoteUrl;
@@ -416,6 +417,16 @@ pub trait Provider: Send + Sync {
     async fn before_read(&self, _ctx: &Ctx, _url: &RemoteUrl) -> Result<()> {
         Ok(())
     }
+    /// Whether the present state of the repository exists outside of this computer, as the official
+    /// tool or the network says. With `announce`, others are told about it first.
+    async fn replication(&self, _ctx: &Ctx, url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        Ok(crate::copies::usual(self.descriptor().kind, url))
+    }
+    /// How to read the repository from outside, without anything that this computer has kept. `work`
+    /// is an empty directory.
+    async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, _work: &Path) -> Result<ReadBack> {
+        Ok(ReadBack::Restore(vec![]))
+    }
     /// Whether the login state can be read without asking a server.
     fn auth_is_local(&self) -> bool {
         self.descriptor().kind != Kind::Hosted
@@ -483,8 +494,16 @@ impl Step {
 /// Asks a server for the refs without any credential. If it answers, everyone can read them.
 /// Silence proves nothing: the repository can be private, missing or out of reach.
 pub async fn anonymous_visibility(ctx: &Ctx, url: &RemoteUrl) -> Result<Visibility> {
+    Ok(match anonymous_refs(ctx, url).await? {
+        Some(_) => Visibility::Public,
+        None => Visibility::Unknown,
+    })
+}
+
+/// What a stranger sees there, or `None` without an answer.
+pub async fn anonymous_refs(ctx: &Ctx, url: &RemoteUrl) -> Result<Option<crate::git::Refs>> {
     if url.scheme != "https" {
-        return Ok(Visibility::Unknown);
+        return Ok(None);
     }
     // No settings, no helpers and no home directory, where libcurl looks for passwords.
     let out = crate::exec::Cmd::new(crate::exec::require("git", "https://git-scm.com/downloads")?)
@@ -501,11 +520,7 @@ pub async fn anonymous_visibility(ctx: &Ctx, url: &RemoteUrl) -> Result<Visibili
         .timeout(ctx.timeout())
         .output()
         .await?;
-    Ok(if out.ok() {
-        Visibility::Public
-    } else {
-        Visibility::Unknown
-    })
+    Ok(out.ok().then(|| crate::git::parse_refs(&out.text())))
 }
 
 #[derive(Clone)]

@@ -22,6 +22,8 @@ Paths can differ between versions of a tool, so check its documentation.
   use `gmulti scan allow` only after I confirm that the finding is false.
 - Exit code 6 means that something could not be scanned, so nothing was sent. For `uninspectable`, show me the files
   in `error.details`; only I decide whether an encrypted or damaged file may be sent.
+- `"status": "waiting"` or `"replication": {"state": "unknown"}` is not a confirmed backup. Report it as it is, and do
+  not call it finished. `gmulti sync --verify` reads the copies back.
 - Exit code 11 after a push means that the push worked and a backup failed. Run `gmulti sync --retry-failed`, and tell
   me if it fails again.
 - If a provider does not work, `gmulti provider setup <id> --json` names what is missing and how to get it. Logins and

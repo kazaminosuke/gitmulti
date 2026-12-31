@@ -16,6 +16,7 @@ mod tangled;
 mod twigpine;
 
 use gm_core::config::Visibility;
+use gm_core::copies::{CopyState, ReadBack, Replication};
 use gm_core::exec::{Cmd, Output, require};
 use gm_core::provider::*;
 use gm_core::remote_url::RemoteUrl;

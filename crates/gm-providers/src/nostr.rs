@@ -81,6 +81,7 @@ static D: Descriptor = Descriptor {
     },
     notes: &[
         "Tested with ngit 3.3.0 and an ngit-grasp server on this computer, with and without GRASP-08.",
+        "After a push gm asks the Git servers of a public repository which of them have the commits.",
         "Events cannot be withdrawn: relays may keep and forward them.",
         "Your npub is public. The nsec is the identity itself; whoever has it is you, and nobody can reset it.",
         "gittr and other NIP-34 clients use the same repositories.",
@@ -696,6 +697,52 @@ impl Provider for Nostr {
     async fn visibility(&self, ctx: &Ctx, url: &RemoteUrl) -> Result<Visibility> {
         let found = self.find(ctx, url.as_str()).await?;
         Ok(found.map_or(Visibility::Unknown, |a| a.info.visibility))
+    }
+
+    /// The state on the relays says what the repository should be. Whether a server has the commits
+    /// only the server itself can tell.
+    async fn replication(&self, ctx: &Ctx, url: &RemoteUrl, _announce: bool) -> Result<Replication> {
+        let Some(found) = self.find(ctx, url.as_str()).await? else {
+            return Ok(Replication::new(
+                CopyState::Waiting,
+                "the relays do not show the repository yet",
+            ));
+        };
+        if found.private {
+            return Ok(Replication::new(
+                CopyState::Unknown,
+                "the helper reported success; the servers of a private repository do not answer strangers",
+            ));
+        }
+        let (_work, git) = gm_core::git::Git::scratch(ctx).await?;
+        let expected = git.ls_remote(url.as_str()).await?;
+        let servers: Vec<&String> = found.servers.iter().take(MAX_SERVERS).collect();
+        let (mut asked, mut have) = (0, 0);
+        for s in &servers {
+            let Ok(at) = RemoteUrl::parse(s, &[]) else { continue };
+            // The addresses come from the network. They get no credential.
+            if at.scheme != "https" {
+                continue;
+            }
+            asked += 1;
+            let there = anonymous_refs(ctx, &at).await?.unwrap_or_default();
+            have += usize::from(!expected.is_empty() && expected.iter().all(|(n, o)| there.get(n) == Some(o)));
+        }
+        if asked == 0 {
+            return Ok(Replication::new(
+                CopyState::Unknown,
+                "the relays show the repository, but none of its Git servers can be asked over HTTPS",
+            ));
+        }
+        let detail = format!("{have} of {} Git server(s) show all branches and tags", servers.len());
+        let state = if have > 0 { CopyState::Sent } else { CopyState::Waiting };
+        Ok(Replication::new(state, detail).copies(have))
+    }
+
+    async fn read_back(&self, _ctx: &Ctx, _url: &RemoteUrl, work: &Path) -> Result<ReadBack> {
+        // ngit remembers what relays said.
+        let empty = work.join("ngit").to_string_lossy().into_owned();
+        Ok(ReadBack::Restore(vec![("XDG_CACHE_HOME".into(), empty)]))
     }
 
     fn repo_name(&self, url: &RemoteUrl) -> String {

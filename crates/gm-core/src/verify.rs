@@ -2,6 +2,7 @@
 //! exists only for this purpose. Writes nowhere else.
 
 use crate::config::{self, BackupTarget, RepoConfig, Visibility};
+use crate::copies::{self, CopyState};
 use crate::ctx::Ctx;
 use crate::error::{ErrorCode, GmError, Result};
 use crate::fsutil::{WorkDir, read_json, write_json};
@@ -121,6 +122,7 @@ pub const STEPS: &[&str] = &[
     "branch_deletion_is_protected",
     "failed_sync_is_retried",
     "primary_is_rebuilt",
+    "copy_outside",
     "cleanup",
 ];
 
@@ -432,7 +434,9 @@ impl Run<'_> {
             ..Default::default()
         };
         let second = sync::run(self.ctx, self.registry, &self.repo, &again).await?;
-        if let Some(e) = second.targets.iter().find_map(|t| t.error.clone()) {
+        // Whether others have a copy already is the question of another step.
+        let sent = |t: &&sync::TargetReport| t.replication.is_none();
+        if let Some(e) = second.targets.iter().filter(sent).find_map(|t| t.error.clone()) {
             return Err(e);
         }
         if second.targets.is_empty() {
@@ -440,7 +444,8 @@ impl Run<'_> {
         }
         self.expect(LATER, Some(&want)).await?;
         let third = sync::run(self.ctx, self.registry, &self.repo, &again).await?;
-        if !third.targets.is_empty() {
+        let done = |t: &sync::TargetReport| matches!(t.status, TargetStatus::Synced | TargetStatus::UpToDate);
+        if second.targets.iter().all(done) && !third.targets.is_empty() {
             return Err(broken("a successful target was tried again"));
         }
         Ok("the second attempt sent what the first one could not".into())
@@ -480,6 +485,28 @@ impl Run<'_> {
             return Err(broken("the new primary has other commits than the backup"));
         }
         Ok(format!("{} branches and tags with the same commit IDs", want.len()))
+    }
+
+    /// Reads everything back from outside of this computer, where that is possible.
+    async fn outside(&mut self) {
+        let name = "copy_outside";
+        let expected = match self.refs().await {
+            Ok(r) => r,
+            Err(e) => {
+                self.check(name, &[], Err(e)).await;
+                return;
+            }
+        };
+        let r = copies::confirm(self.ctx, self.provider.as_ref(), &self.url, &expected).await;
+        match r.state {
+            CopyState::Confirmed => self.check(name, &[], Ok(r.detail)).await,
+            CopyState::Failed => self.check(name, &[], Err(broken(r.detail))).await,
+            // Others may need time, and some networks never tell. gm cannot call either a failure.
+            s => {
+                self.skip(name, &[], &format!("{}: {}", s.as_str(), r.detail));
+                true
+            }
+        };
     }
 
     fn configure(&self, change: impl FnOnce(&mut RepoConfig)) -> Result<()> {
@@ -886,6 +913,7 @@ async fn steps(t: &mut Run<'_>) -> Result<()> {
     t.check("failed_sync_is_retried", &[C::Push], outcome).await;
     let outcome = t.rebuild_primary().await;
     t.check("primary_is_rebuilt", &[C::Restore], outcome).await;
+    t.outside().await;
     if can(C::BranchDelete) {
         let outcome = t.cleanup().await;
         t.check("cleanup", &[C::BranchDelete], outcome).await;

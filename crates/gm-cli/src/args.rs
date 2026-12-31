@@ -240,6 +240,10 @@ pub struct SyncArgs {
     /// With --status: show only what gm recorded, without network access
     #[arg(long, requires = "status")]
     pub offline: bool,
+    /// Like --status, and also get each copy from outside of this computer into an empty directory and compare it.
+    /// Takes as long as a clone of each target
+    #[arg(long, conflicts_with_all = ["retry_failed", "offline"])]
+    pub verify: bool,
 }
 
 #[derive(Debug, Args)]

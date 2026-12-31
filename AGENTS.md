@@ -28,6 +28,10 @@ GM_TEST_REAL_TOOLS=/path/to/bin cargo test -p gm-cli # uses the real gitleaks in
 - Tests use `Sandbox` from `crates/gm-cli/tests/common`. It has its own HOME, PATH and configuration and no D-Bus
   session. Never let a test reach real repositories, credentials or services. `World` in `common/world.rs` adds
   substitutes for the services; every provider has a test in `providers.rs` that runs `gmulti provider verify` on them.
+- A push that ended on this computer is no backup. `Provider::replication` says only what the official tool or the
+  network says; when nothing can tell, it is `CopyState::Unknown`.
+- Tests find no official tool of the real system (`common::system`). Experiments by hand need their own `XDG_*`
+  directories too, not only `HOME`.
 - Do not guess an API or a command. Use upstream source code or the real tool. If only documentation was available,
   set `Evidence::DocsOnly`.
 - A `Feature` says two things that do not depend on each other: whether gm does it, and how that was tested.

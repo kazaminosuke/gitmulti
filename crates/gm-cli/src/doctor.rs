@@ -2,6 +2,7 @@
 
 use crate::App;
 use crate::output::{Reply, row, table};
+use gm_core::copies::CopyState;
 use gm_core::exec::which;
 use gm_core::git::{Git, MIN_VERSION, Repo};
 use gm_core::journal::{self, Status};
@@ -321,13 +322,26 @@ async fn repository(app: &App, repo: &Repo, r: &mut Report) {
         let name = format!("backup {}", b.name);
         match load_state(ctx, repo, &b.name) {
             Ok(Some(s)) if matches!(s.status, TargetStatus::Synced | TargetStatus::UpToDate) => {
-                r.add("ok", &name, format!("last success {}", s.last_attempt), None)
+                let mut text = format!("last success {}", s.last_attempt);
+                if let Some(c) = s.replication.as_ref().filter(|c| c.state == CopyState::Unknown) {
+                    text.push_str(&format!("; whether it left this computer is unknown: {}", c.detail));
+                }
+                r.add("ok", &name, text, None)
             }
             Ok(Some(s)) if s.status == TargetStatus::Deferred => r.add(
                 "warning",
                 &name,
                 format!("not synchronised since the push of {}", s.last_attempt),
                 Some("`gm sync` updates it now"),
+            ),
+            Ok(Some(s)) if s.status == TargetStatus::Waiting => r.add(
+                "warning",
+                &name,
+                format!(
+                    "saved on this computer, but not confirmed outside: {}",
+                    s.replication.as_ref().map_or("no answer", |r| r.detail.as_str())
+                ),
+                Some("`gm sync --status` asks again"),
             ),
             Ok(Some(s)) => r.add(
                 "warning",
