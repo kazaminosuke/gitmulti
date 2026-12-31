@@ -63,7 +63,7 @@ static RCLONE: Descriptor = Descriptor {
     notes: &[
         "Tested with a crypt remote on a local directory.",
         "URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.",
-        "Back up rclone.conf separately with `gm account export rclone`: its passwords are the only way to read the data.",
+        "Back up rclone.conf separately with `gm account export rclone --to <file> --confirm-secret-export`: its passwords are the only way to read the data.",
     ],
 };
 
@@ -93,6 +93,7 @@ static FILEBASE: Descriptor = Descriptor {
         _ => feature(c),
     },
     notes: &[
+        "On hold until the way of the backups through rclone is decided; docs/BACKUP_COMPARISON.md compares the ways.",
         "Configure an rclone S3 remote for the service and a crypt remote on top of it, then use the crypt remote.",
         "Without crypt, content pinned to IPFS is public and cannot be withdrawn.",
         "Tested with rclone's S3 client against an S3 server on this computer, not with Filebase.",
@@ -279,7 +280,14 @@ impl Provider for Bundles {
         write_secret(to, &conf)
     }
 
-    async fn import_identity(&self, ctx: &Ctx, from: &Path, _new: &NewIdentity) -> Result<LoginOutcome> {
+    fn account_help(&self) -> Option<&'static str> {
+        Some(
+            "run `rclone config` and make a remote for the storage, and then a remote of the type crypt on top of it. For settings from another computer: `gm account import rclone --from <rclone.conf>`",
+        )
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, _new: &NewIdentity, from: Option<&Path>) -> Result<()> {
+        let Some(from) = from else { return Ok(()) };
         let to = config_file(ctx).await?;
         if to.exists() {
             return Err(
@@ -288,16 +296,25 @@ impl Provider for Bundles {
                     .hint("they were not changed; copy the missing sections by hand"),
             );
         }
-        let conf = std::fs::read(from)?;
         // An encrypted file has no readable sections, but says so in its first lines.
-        if !conf.contains(&b'[') && !conf.starts_with(b"# Encrypted rclone configuration") {
-            return Err(GmError::new(ErrorCode::Usage, "this is not an rclone.conf").target(from.display().to_string()));
-        }
+        key_file(from, "an rclone.conf", |c| {
+            c.contains(&b'[') || c.starts_with(b"# Encrypted rclone configuration")
+        })
+    }
+
+    async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, Some(from)).await?;
+        let to = config_file(ctx).await?;
+        let conf = std::fs::read(from)?;
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
         write_secret(&to, &conf)?;
         Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
+    }
+
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        self.address(&r.name).map(drop)
     }
 
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {

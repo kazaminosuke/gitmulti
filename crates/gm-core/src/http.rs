@@ -9,6 +9,52 @@ use std::time::Duration;
 const MAX_BODY: usize = 16 << 20;
 const MAX_WAIT: u64 = 10;
 
+/// What to do when the service cannot be reached. Such a failure says nothing about the account.
+pub const OUT_OF_REACH: &str =
+    "the connection or the server has a problem, not your account; try again later or from another network";
+
+/// Whether a message of Git or of an official tool says that no service answered: the network, a
+/// proxy, or the server behind one. Such a message often comes together with a complaint about the
+/// login, which is only a consequence.
+pub fn out_of_reach(message: &str) -> bool {
+    let s = message.to_ascii_lowercase();
+    let status = |before: &str| {
+        s.match_indices(before).any(|(i, m)| {
+            let rest = s[i + m.len()..].trim_start_matches([':', ' ', '=']);
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits == 3 && rest.starts_with('5')
+        })
+    };
+    [
+        "could not resolve host",
+        "could not resolve proxy",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "dns error",
+        "connection refused",
+        "connection timed out",
+        "network is unreachable",
+        "no route to host",
+        "failed to connect",
+        "couldn't connect",
+        "error sending request",
+        "bad gateway",
+        "service unavailable",
+        "gateway time",
+        "from proxy after connect",
+        // The words of `sf`.
+        "transport_failure",
+        "transport failed",
+        "edge_rejected",
+        "transient_infrastructure_failure",
+    ]
+    .iter()
+    .any(|w| s.contains(w))
+        || ["returned error", "http", "status", "status code", "error code"]
+            .iter()
+            .any(|w| status(w))
+}
+
 /// Tokens go to this address, so it must be HTTPS. Loopback HTTP exists for tests.
 pub fn validate_endpoint(endpoint: &str) -> Result<url::Url> {
     let bad = |m: &str| GmError::new(ErrorCode::InvalidConfig, m).target(endpoint);
@@ -205,9 +251,10 @@ impl Api {
                 ErrorCode::Network
             };
             (
-                GmError::new(code, "the request failed")
+                GmError::new(code, "the service could not be reached")
                     .cause(e.without_url())
-                    .target(&url),
+                    .target(&url)
+                    .hint(OUT_OF_REACH),
                 None,
             )
         };
@@ -251,6 +298,8 @@ impl Api {
         }
 
         let message = json.as_ref().and_then(api_message);
+        // A service answers its own refusals with JSON. This page came from the network in front of it.
+        let at_the_edge = status == StatusCode::FORBIDDEN && json.is_none() && headers.contains_key("cf-ray");
         let limited = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
                 && ["x-ratelimit-remaining", "ratelimit-remaining"]
@@ -263,6 +312,14 @@ impl Api {
                 401 => (
                     ErrorCode::AuthFailed,
                     "the token is missing, expired or revoked; run `gm auth login <provider>`",
+                ),
+                403 if at_the_edge => (
+                    ErrorCode::Network,
+                    "the network in front of the service refused the request before the service saw it, which says nothing about your account; try again later or from another network",
+                ),
+                407 | 511 => (
+                    ErrorCode::Network,
+                    "a proxy or the login page of this network stands in between",
                 ),
                 403 => (
                     ErrorCode::AuthFailed,
@@ -281,7 +338,7 @@ impl Api {
                     ErrorCode::ExternalToolFailed,
                     "the API moved; check the configured endpoint",
                 ),
-                500..=599 => (ErrorCode::Network, "the service has a problem; retry later"),
+                500..=599 => (ErrorCode::Network, OUT_OF_REACH),
                 _ => (ErrorCode::ExternalToolFailed, "unexpected answer from the service"),
             }
         };
@@ -320,6 +377,31 @@ fn api_message(body: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_that_nobody_reached_is_recognised() {
+        for text in [
+            "fatal: unable to access 'https://x/': The requested URL returned error: 502",
+            "fatal: unable to access 'https://x/': Could not resolve host: x",
+            "error code: 522",
+            "HTTP 503 from https://x",
+            "authentication failed: error sending request for url (https://x)",
+            "Error [TRANSPORT_FAILURE]: Forge API transport failed: fetch failed",
+            "Received HTTP code 407 from proxy after CONNECT",
+        ] {
+            assert!(out_of_reach(text), "{text}");
+        }
+        for text in [
+            "The requested URL returned error: 401",
+            "The requested URL returned error: 403",
+            "HTTP 404",
+            "status 5",
+            "error code: 5000",
+            "Authentication failed for 'https://x/'",
+        ] {
+            assert!(!out_of_reach(text), "{text}");
+        }
+    }
 
     #[test]
     fn tokens_only_go_to_https_or_loopback() {

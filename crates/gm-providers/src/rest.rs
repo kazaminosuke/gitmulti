@@ -15,7 +15,6 @@ enum Flavor {
     GitLab,
     Rebasely,
     Gitmoap,
-    SmolForge,
     Gitly,
 }
 
@@ -36,11 +35,6 @@ pub fn all() -> Vec<Arc<dyn Provider>> {
             d: &GITMOAP,
             api: "https://api.gitmoap.com",
             flavor: Flavor::Gitmoap,
-        }),
-        Arc::new(Rest {
-            d: &SMOLFORGE,
-            api: "https://forge.smol.ai",
-            flavor: Flavor::SmolForge,
         }),
         Arc::new(Rest {
             d: &REBASELY,
@@ -135,41 +129,6 @@ static GITMOAP: Descriptor = Descriptor {
     ],
 };
 
-static SMOLFORGE: Descriptor = Descriptor {
-    id: "smolforge",
-    name: "SmolForge",
-    kind: Kind::Hosted,
-    maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
-    default_enabled: false,
-    public_only: false,
-    permanent: false,
-    hosts: &["forge.smol.ai"],
-    schemes: &[],
-    homepage: "https://forge.smol.ai",
-    tools: &[],
-    token: Some(TokenAuth {
-        env: "GM_SMOLFORGE_TOKEN",
-        git_host: "forge.smol.ai",
-        git_user: Some("gm"),
-        help: "a personal access token (forge_pat_...) from the SmolForge settings",
-    }),
-    limits: Limits {
-        max_push_bytes: Some(500 << 20),
-        max_object_bytes: None,
-        max_repo_bytes: None,
-        note: "the documentation states 500 MiB per push",
-    },
-    features: |c| match c {
-        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
-        _ => hosted(c),
-    },
-    notes: &[
-        "The service calls itself a preview; do not keep the only copy there.",
-        "Unlisted repositories can be read by anyone who has the URL.",
-    ],
-};
-
 static REBASELY: Descriptor = Descriptor {
     id: "rebasely",
     name: "Rebasely",
@@ -242,15 +201,15 @@ static GITLY: Descriptor = Descriptor {
         _ => hosted(c),
     },
     notes: &[
-        "gitly.org did not answer on 2026-12-30 and 2026-12-31. For your own server, set providers.gitly.endpoint.",
+        "On hold: gitly.org answered with Cloudflare's error 502 on 2026-12-30 and 2026-12-31, and later on the second day it answered again. That is a problem of the connection or the server, not the end of the service. For your own server, set providers.gitly.endpoint.",
     ],
 };
 
-fn text(v: &Value, key: &str) -> Option<String> {
+pub(crate) fn text(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn visibility(v: &Value) -> Visibility {
+pub(crate) fn visibility(v: &Value) -> Visibility {
     match v["visibility"].as_str() {
         Some("public") => Visibility::Public,
         Some("unlisted") => Visibility::Unlisted,
@@ -291,7 +250,6 @@ impl Rest {
     async fn whoami(&self, api: &Api) -> Result<String> {
         let path = match self.flavor {
             Flavor::GitLab | Flavor::Rebasely | Flavor::Gitmoap => "/user",
-            Flavor::SmolForge => "/api/auth/whoami",
             Flavor::Gitly => "/me",
         };
         let body = api.get(path).await?.body;
@@ -316,17 +274,6 @@ impl Rest {
                 (
                     path.clone(),
                     text(v, "clone_url").or_else(|| path.map(|p| format!("{git}/{p}.git"))),
-                    None,
-                    visibility(v),
-                )
-            }
-            Flavor::SmolForge => {
-                let name = text(&v["owner"], "username")
-                    .zip(text(v, "name"))
-                    .map(|(o, n)| format!("{o}/{n}"));
-                (
-                    name.clone(),
-                    name.map(|n| format!("{git}/{n}.git")),
                     None,
                     visibility(v),
                 )
@@ -415,8 +362,16 @@ impl Provider for Rest {
         }
     }
 
+    fn check_login(&self, ctx: &Ctx, _with_token: bool) -> Result<()> {
+        match self.d.token {
+            Some(t) if t.git_user.is_none() => crate::need_account(ctx, self.d),
+            _ => Ok(()),
+        }
+    }
+
     async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
         self.d.require(Capability::Login)?;
+        self.check_login(ctx, token.is_some())?;
         let token = token.filter(|t| !t.is_empty()).ok_or_else(|| {
             GmError::new(ErrorCode::Usage, "a token is required").hint(self.d.token.map_or("", |t| t.help))
         })?;
@@ -442,24 +397,20 @@ impl Provider for Rest {
         }])
     }
 
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        let (owner, _) = check_repo_name(&r.name)?;
+        crate::is_private(self.d, r)?;
+        if owner.is_none() && matches!(self.flavor, Flavor::Rebasely | Flavor::Gitmoap) {
+            return Err(GmError::new(ErrorCode::Usage, format!("{} needs OWNER/NAME", self.d.name)).target(&r.name));
+        }
+        Ok(())
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
         self.d.require(Capability::RepoCreate)?;
+        self.check_create(r)?;
         let (owner, name) = check_repo_name(&r.name)?;
-        let need_owner = || GmError::new(ErrorCode::Usage, format!("{} needs OWNER/NAME", self.d.name)).target(&r.name);
         let vis = r.visibility.as_str();
-        let refused = |why: &str| {
-            Err(GmError::new(
-                ErrorCode::Unsupported,
-                format!("{} cannot create {vis} repositories", self.d.name),
-            )
-            .cause(why))
-        };
-        if r.visibility == Visibility::Unknown {
-            return Err(GmError::new(ErrorCode::Usage, "choose a visibility"));
-        }
-        if r.visibility == Visibility::Unlisted && self.flavor != Flavor::SmolForge {
-            return refused("the service has no unlisted repositories");
-        }
         let api = self.signed_in(ctx)?;
         let mut body = json!({ "name": name, "visibility": vis });
         if let Some(d) = &r.description {
@@ -479,7 +430,7 @@ impl Provider for Rest {
                 api.post("/projects", body).await?.body
             }
             Flavor::Rebasely => {
-                let org = owner.ok_or_else(need_owner)?;
+                let org = owner.unwrap_or_default();
                 body.as_object_mut().expect("object").remove("visibility");
                 api.post(&format!("/orgs/{}/repos", segment(org)), body).await?;
                 if r.visibility == Visibility::Public {
@@ -492,21 +443,13 @@ impl Provider for Rest {
                 return self.repo_info(ctx, &r.name).await;
             }
             Flavor::Gitmoap => {
-                let group = owner.ok_or_else(need_owner)?;
+                let group = owner.unwrap_or_default();
                 let found = api.get(&format!("/groups/by-path/{}", segment(group))).await?.body;
                 let id = text(&found, "group_id")
                     .ok_or_else(|| GmError::new(ErrorCode::NotFound, format!("no such group: {group}")))?;
                 let request =
                     json!({ "repository_name": name, "group_id": id, "visibility": vis, "description": r.description });
                 api.post("/repositories", request).await?.body
-            }
-            Flavor::SmolForge => {
-                let path = match owner {
-                    // Organisations have an address of their own.
-                    Some(o) if o != self.whoami(&api).await? => format!("/api/orgs/{}/repos", segment(o)),
-                    _ => "/api/repos".into(),
-                };
-                api.post(&path, body).await?.body["repository"].clone()
             }
             Flavor::Gitly => return Err(self.d.unsupported(Capability::RepoCreate)),
         };
@@ -557,16 +500,6 @@ impl Provider for Rest {
                     }
                 }
             }
-            Flavor::SmolForge => {
-                let body = api.get("/api/repos").await?.body;
-                out.extend(
-                    body["repositories"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|v| self.info(v, &git)),
-                );
-            }
             Flavor::Gitly => {
                 let me = self.whoami(&api).await?;
                 let body = api.get(&format!("/users/{}/repos", segment(&me))).await?.body;
@@ -596,11 +529,6 @@ impl Provider for Rest {
                 .body
             }
             Flavor::Gitmoap => api.get(&format!("/repositories/by-path/{}", segment(name))).await?.body,
-            Flavor::SmolForge => api
-                .get(&format!("/api/repos/{}/{}", segment(owner()?), segment(short)))
-                .await?
-                .body["repository"]
-                .clone(),
             Flavor::Rebasely | Flavor::Gitly => {
                 api.get(&format!("/repos/{}/{}", segment(owner()?), segment(short)))
                     .await?

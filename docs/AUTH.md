@@ -5,7 +5,7 @@
 | 種類 | 保存する場所 | ログアウト |
 | --- | --- | --- |
 | GitGudなど、トークンを使うサービス | OSの資格情報ストア(gmultiが保存) | `gmulti auth logout <provider>` |
-| GitHub、Tangled、Keybase、ngit | それぞれの公式ツール | `gmulti auth logout <provider>`(公式ツールのログアウトを実行) |
+| GitHub、SmolForge、Tangled、Keybase、ngit | それぞれの公式ツール(`gh`、`sf` など) | `gmulti auth logout <provider>`(公式ツールのログアウトを実行) |
 | rclone | rclone.conf | `gmulti account use rclone <remote>` の後に `gmulti auth logout rclone`。対応するストレージだけ |
 | Radicle、Hashtree、Freenet、Twigpine | それぞれの公式ツール | ない。鍵そのものがアカウントのため |
 | SSH鍵、Gitのcredential helper | これまでどおり | gmultiは関与しない |
@@ -17,9 +17,16 @@ gmultiが、頼まれていないのにほかのツールの認証情報を変�
 
 ```sh
 gmulti auth login github                      # gh の画面に進む
+gmulti auth login smolforge                   # sf の画面に進む。sf でログイン済みなら不要
+gmulti auth login tangled --account <ハンドル名>   # tangled はハンドル名を尋ねない
 gmulti auth login gitgud --token-stdin        # トークンを標準入力から読む
 gmulti auth status                            # 有効なプロバイダーの状態
 ```
+
+ログインとプロバイダーの有効化は別の操作です。ログインしても `gmulti provider enable` するまで何も送られず、有効に
+してもログインしたことにはなりません。`gmulti provider setup <ID> --online` は、有効か、ツールがあるか、ログイン済みかを
+分けて表示します。JSONでは `enabled`、`installed`、`authenticated`、`reachable` です。確かめられなかった項目は `null` に
+なります。サービスに接続できないときは `connection` の問題として表示し、ログインの失敗とは扱いません。
 
 トークンはコマンドラインの引数では受け取りません。履歴やプロセス一覧に残るためです。パスワード管理ツールの出力を
 渡すか、端末で `gmulti auth login gitgud` を実行して入力します。保存する前にサービスへ問い合わせ、無効なトークンなら保存済みのものを
@@ -28,6 +35,17 @@ gmulti auth status                            # 有効なプロバイダーの�
 自動処理では、`GM_GITGUD_TOKEN` のような環境変数を使えます。変数名は [PROVIDERS.md](PROVIDERS.md) にあります。
 
 Gitへは、対象のホストに限って応答するcredential helper経由でトークンを渡します。
+
+### SmolForge
+
+`sf` のログインをそのまま使います。gmultiはトークンを受け取らず、保存もしません。Gitの認証には `sf` 自身の
+credential helperを使い、gmultiがGitを動かす間だけ、`forge.smol.ai` に限って指定します。グローバルのGit設定は
+変わりません。`sf` は、必要になったときにリポジトリごとの資格情報(有効期間は7日)を作ります。
+
+`gmulti auth logout smolforge` は `sf auth logout` を実行します。`sf` が作ったGitの資格情報もすべて失効します。
+
+以前のgmultiに個人アクセストークンを保存した場合、そのトークンはもう使われません。`gmulti auth logout smolforge` が
+一緒に取り除きます。環境変数 `GM_SMOLFORGE_TOKEN` も読みません。
 
 ## 公開IDと秘密鍵
 
@@ -46,16 +64,32 @@ Gitへは、対象のホストに限って応答するcredential helper経由で
 | --- | --- | --- |
 | gmultiのバックアップ鍵 | `gmulti backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
 | rclone cryptのパスワード | `rclone config file` が示すファイルを保管 | クラウド上のBundleを読めない |
-| Nostr(ngit) | `gmulti account export nostr` | そのnpubでは二度と更新できない |
-| Radicle | `gmulti account export radicle` とパスフレーズ | そのDIDのリポジトリを更新できない |
-| Hashtree(Iris)、Twigpine、Freenet | `gmulti account export <provider>` | 同上 |
-| rclone | `gmulti account export rclone` | 上の「rclone crypt」と同じ |
+| Nostr(ngit) | `gmulti account export nostr`(※) | そのnpubでは二度と更新できない |
+| Radicle | `gmulti account export radicle`(※)とパスフレーズ | そのDIDのリポジトリを更新できない |
+| Hashtree(Iris)、Twigpine、Freenet | `gmulti account export <provider>`(※) | 同上 |
+| rclone | `gmulti account export rclone`(※) | 上の「rclone crypt」と同じ |
 | Keybase | `keybase paperkey` で紙の鍵を追加 | 全端末を失うと暗号化リポジトリを読めない |
+
+※ どれも `--to <file> --confirm-secret-export` が必要です。
 
 ```sh
 gmulti account export nostr --to nostr-key.txt --confirm-secret-export
 gmulti account import nostr --from nostr-key.txt        # 新しい端末で
 ```
+
+作成とインポートに必要な引数は、プロバイダーによって違います。
+
+| プロバイダー | 新しく作る | 既存の鍵を使う |
+| --- | --- | --- |
+| Radicle | `account create radicle --name <名前>` | `account import radicle --from <鍵> --name <名前>`。`<鍵>.pub` を隣に置く |
+| Freenet | `account create freenet --name <名前> --email <アドレス>` | `account import freenet --from <file>` |
+| Nostr(ngit) | `account create nostr --name <名前>` | `account import nostr --from <nsecの入ったファイル>` |
+| Hashtree(Iris) | `account create iris` | `account import iris --from <nsecの入ったファイル> --name <短い名前>` |
+| Twigpine | `account create twigpine` の後に `auth login twigpine` | `account import twigpine --from <file>` |
+
+名前は公開されます。**Freenetではメールアドレスも公開され、取り消せません。** 公開してよいアドレスを使ってください。
+
+`--dry-run` を付けると、引数、ファイルの形式、既存のIdentityの有無を確かめ、何も変えずに終わります。
 
 どれを実物のツールで確認し、どれが代役でのテストだけかは、[PROVIDERS.md](PROVIDERS.md) の `identity_export` と
 `identity_import` の欄にあります。Keybaseの行は公式の文書で確認しただけです。

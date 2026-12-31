@@ -515,6 +515,7 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
             entries.push((key, format!("!'{exe}' git-credential {provider}")));
         }
     }
+    entries.extend(ctx.git_config.iter().cloned());
     let start: usize = std::env::var("GIT_CONFIG_COUNT")
         .ok()
         .and_then(|c| c.parse().ok())
@@ -561,6 +562,19 @@ pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
             ErrorCode::GitFailed,
             Some("there is no local branch, tag or commit with this name; see `gm branch --all` and `gm tag`"),
         )
+    } else if crate::http::out_of_reach(stderr) {
+        (ErrorCode::Network, Some(crate::http::OUT_OF_REACH))
+    } else if has(&[
+        "ssl certificate problem",
+        "certificate verify failed",
+        "certificate verification failed",
+    ]) {
+        (
+            ErrorCode::Network,
+            Some(
+                "somebody else may answer in place of the server, such as the login page of this network; nothing was sent. Do not switch the check off",
+            ),
+        )
     } else if has(&["error: 429", "http 429", "rate limit", "too many requests"]) {
         (ErrorCode::RateLimited, Some("wait for the limit to reset, then retry"))
     } else if has(&[
@@ -588,7 +602,9 @@ pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
     ]) {
         (
             ErrorCode::AuthFailed,
-            Some("check `gm auth status`; the account may lack access to this repository"),
+            Some(
+                "check `gm auth status`; the account may lack access to this repository. A 403 can also come from a protection in front of the server",
+            ),
         )
     } else if has(&["host key verification failed"]) {
         (
@@ -628,21 +644,10 @@ pub fn classify(stderr: &str) -> (ErrorCode, Option<&'static str>) {
             Some("check the URL and your access; private repositories look missing without permission"),
         )
     } else if has(&[
-        "could not resolve host",
-        "connection refused",
-        "connection timed out",
         "connection reset",
-        "network is unreachable",
-        "failed to connect",
-        "couldn't connect",
         "early eof",
         "hung up unexpectedly",
         "operation timed out",
-        "error: 500",
-        "error: 502",
-        "error: 503",
-        "error: 504",
-        "no route to host",
     ]) {
         (
             ErrorCode::Network,

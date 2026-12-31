@@ -18,7 +18,11 @@ static D: Descriptor = Descriptor {
     schemes: &["rad"],
     homepage: "https://radicle.dev",
     tools: &[
-        Tool::new("rad", "https://radicle.dev/download").version(&["--version"], "1.1.0", "1.12.0"),
+        Tool::new(
+            "rad",
+            "pacman -S radicle, or the official programs from https://radicle.dev/download",
+        )
+        .version(&["--version"], "1.1.0", "1.12.0"),
         Tool::new("git-remote-rad", "installed together with rad").version(&["--version"], "1.1.0", "1.12.0"),
     ],
     token: None,
@@ -101,6 +105,13 @@ async fn inspect(ctx: &Ctx, id: &str) -> Result<RepoInfo> {
     Ok(info)
 }
 
+/// The tool keeps the public key next to the private one.
+fn public_part(key: &Path) -> PathBuf {
+    let mut name = key.as_os_str().to_owned();
+    name.push(".pub");
+    name.into()
+}
+
 #[async_trait]
 impl Provider for Radicle {
     fn descriptor(&self) -> &'static Descriptor {
@@ -124,8 +135,38 @@ impl Provider for Radicle {
         Ok(vec![identity(out.text().trim(), None, true)])
     }
 
-    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+    fn account_help(&self) -> Option<&'static str> {
+        Some(
+            "run `gm account create radicle --name <public name>`, or for an existing key `gm account import radicle --from <key file> --name <public name>`. The file `<key file>.pub` must stand next to it",
+        )
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, new: &NewIdentity, from: Option<&Path>) -> Result<()> {
         refuse_second(&D, &self.identities(ctx).await?)?;
+        if let Some(from) = from {
+            key_file(from, "a private SSH key as Radicle keeps it", |c| {
+                c.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+            })?;
+            key_file(&public_part(from), "the public part of an Ed25519 key", |c| {
+                c.starts_with(b"ssh-ed25519 ")
+            })?;
+            // The name stands in the settings of the node, not in the key.
+            if home_dir(ctx).await?.join("config.json").exists() {
+                return Ok(());
+            }
+        }
+        let name = need_name(new)?;
+        // The rules of Radicle for an alias.
+        if name.len() > 32 || name.contains(char::is_whitespace) {
+            return Err(
+                GmError::new(ErrorCode::Usage, "a Radicle name has at most 32 bytes and no spaces").target(name),
+            );
+        }
+        Ok(())
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, None).await?;
         let phrase = new.passphrase.as_ref().map_or("", Secret::expose);
         let cmd = tool_cmd(ctx, &D)?
             .args(["auth", "--alias", need_name(new)?, "--stdin"])
@@ -135,10 +176,8 @@ impl Provider for Radicle {
     }
 
     async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
-        refuse_second(&D, &self.identities(ctx).await?)?;
-        let mut public = from.as_os_str().to_owned();
-        public.push(".pub");
-        let (key, public) = (std::fs::read(from)?, std::fs::read(&public)?);
+        self.check_identity(ctx, new, Some(from)).await?;
+        let (key, public) = (std::fs::read(from)?, std::fs::read(public_part(from))?);
         let home = home_dir(ctx).await?;
         let dir = home.join("keys");
         std::fs::create_dir_all(&dir)?;
@@ -171,13 +210,11 @@ impl Provider for Radicle {
                 .map_err(|e| GmError::new(ErrorCode::AuthRequired, "no Radicle identity was found").cause(e))
         };
         write_secret(to, &read("radicle")?)?;
-        let mut public = to.as_os_str().to_owned();
-        public.push(".pub");
-        write_secret(Path::new(&public), &read("radicle.pub")?)
+        write_secret(&public_part(to), &read("radicle.pub")?)
     }
 
-    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
-        let (_, name) = check_repo_name(&r.name)?;
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
         if r.visibility != Visibility::Public {
             return Err(GmError::new(
                 ErrorCode::VisibilityPolicy,
@@ -186,6 +223,12 @@ impl Provider for Radicle {
             .cause(PRIVATE)
             .hint("pass --public if everything in the repository may be published permanently"));
         }
+        need_dir(&D, r).map(drop)
+    }
+
+    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
+        let (_, name) = check_repo_name(&r.name)?;
         let dir = need_dir(&D, r)?;
         let git = gm_core::git::Git::new(ctx, &dir)?;
         let branch = git.ok(["symbolic-ref", "--short", "HEAD"]).await?;

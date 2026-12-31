@@ -20,7 +20,14 @@ pub struct ToolState {
 #[derive(Debug, Clone, Serialize)]
 pub struct Setup {
     pub provider: &'static str,
+    /// Whether gm may use it. Says nothing about an account, and a login does not change it.
     pub enabled: bool,
+    /// Whether all programs are here.
+    pub installed: bool,
+    /// Whether an account or a key works. `None`: not checked, or nobody answered.
+    pub authenticated: Option<bool>,
+    /// Whether the service answered. `None`: not asked.
+    pub reachable: Option<bool>,
     /// Nothing is left to do, as far as this check can see.
     pub ready: bool,
     pub tools: Vec<ToolState>,
@@ -99,18 +106,29 @@ fn failure(name: &str, e: &GmError, fix: &str) -> Step {
 /// How a person gets an account, in the words of the command line.
 fn account_fix(p: &dyn Provider) -> String {
     let d = p.descriptor();
+    if let Some(help) = p.account_help() {
+        return help.into();
+    }
     let can = |c| d.feature(c).implementation == Implementation::Implemented;
     match d.token {
-        Some(t) => format!("run `gm auth login {}`. Token: {}", d.id, t.help),
-        None if can(Capability::IdentityCreate) => {
+        Some(t) => {
+            let user = if t.git_user.is_none() {
+                " --account <user name>"
+            } else {
+                ""
+            };
             format!(
-                "run `gm account create {0}`, or `gm account import {0} --from <file>` for an existing one",
-                d.id
+                "run `gm auth login {}{user}` and paste the token, or add --token-stdin. Token: {}",
+                d.id, t.help
             )
         }
         None if can(Capability::Login) => format!("run `gm auth login {}`", d.id),
-        None => format!("run `gm account import {} --from <file>`", d.id),
+        None => format!("see `gm provider info {}`", d.id),
     }
+}
+
+fn nobody_answered(e: &GmError) -> bool {
+    matches!(e.code, ErrorCode::Network | ErrorCode::Timeout | ErrorCode::RateLimited)
 }
 
 /// `online` allows questions to the service. Without it nothing leaves this computer.
@@ -128,6 +146,7 @@ pub async fn inspect(ctx: &Ctx, p: &dyn Provider, online: bool) -> Setup {
         };
         steps.push(Step::todo("enabled", why, format!("run `gm provider enable {}`", d.id)));
     }
+    let (mut authenticated, mut reachable) = (None, None);
     let mut tools = vec![];
     for t in d.tools {
         let state = tool_state(ctx, t).await;
@@ -138,7 +157,20 @@ pub async fn inspect(ctx: &Ctx, p: &dyn Provider, online: bool) -> Setup {
     let has_accounts = d.feature(Capability::AuthStatus).implementation == Implementation::Implemented;
     if usable && has_accounts {
         if online || p.auth_is_local() {
-            steps.push(match p.auth_status(ctx).await {
+            let status = p.auth_status(ctx).await;
+            let asked = !p.auth_is_local();
+            match &status {
+                Ok(s) => authenticated = Some(s.authenticated),
+                Err(e) if e.code == ErrorCode::AuthRequired => authenticated = Some(false),
+                Err(_) => {}
+            }
+            if asked {
+                reachable = match &status {
+                    Ok(_) => Some(true),
+                    Err(e) => nobody_answered(e).then_some(false),
+                };
+            }
+            steps.push(match status {
                 Ok(s) if s.authenticated => Step::ok(
                     "account",
                     [s.account, s.detail]
@@ -153,6 +185,8 @@ pub async fn inspect(ctx: &Ctx, p: &dyn Provider, online: bool) -> Setup {
                     account_fix(p),
                 ),
                 Err(e) if e.code == ErrorCode::AuthRequired => failure("account", &e, &account_fix(p)),
+                // Nobody knows whether the account works, so this must not look like a login problem.
+                Err(e) if nobody_answered(&e) => failure("connection", &e, crate::http::OUT_OF_REACH),
                 Err(e) => failure("account", &e, "solve this problem first"),
             });
         } else {
@@ -172,6 +206,9 @@ pub async fn inspect(ctx: &Ctx, p: &dyn Provider, online: bool) -> Setup {
     Setup {
         provider: d.id,
         enabled,
+        installed: usable,
+        authenticated,
+        reachable,
         ready: steps.iter().all(|s| s.status != StepStatus::Todo),
         tools,
         steps,

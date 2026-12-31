@@ -154,14 +154,29 @@ impl Provider for Twigpine {
             .collect())
     }
 
-    async fn create_identity(&self, ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
+    fn account_help(&self) -> Option<&'static str> {
+        Some(
+            "run `gm account create twigpine`, or `gm account import twigpine --from <file>` for an existing one, and then `gm auth login twigpine`, which registers it at the node",
+        )
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, _new: &NewIdentity, from: Option<&Path>) -> Result<()> {
         refuse_second(&D, &self.identities(ctx).await?)?;
+        from.map_or(Ok(()), |from| {
+            key_file(from, "an identity backup of twigpine", |c| {
+                serde_json::from_slice::<serde_json::Value>(c).is_ok_and(|v| v["identity_pem"].is_string())
+            })
+        })
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, None).await?;
         done(&D, "create the identity", cli(ctx)?.args(["identity", "new"])).await?;
         Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
     }
 
-    async fn import_identity(&self, ctx: &Ctx, from: &Path, _new: &NewIdentity) -> Result<LoginOutcome> {
-        refuse_second(&D, &self.identities(ctx).await?)?;
+    async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, Some(from)).await?;
         let cmd = cli(ctx)?.args(["identity", "restore"]).arg(from);
         done(&D, "import the identity", cmd).await?;
         Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
@@ -173,22 +188,21 @@ impl Provider for Twigpine {
         Ok(())
     }
 
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
+        is_private(&D, r).map(drop)
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
         let (_, name) = check_repo_name(&r.name)?;
         let me = self.me(ctx).await?;
         let mut cmd = cli(ctx)?.args(["repo", "create", name]);
         if let Some(text) = &r.description {
             cmd = cmd.args(["--description", text]);
         }
-        match r.visibility {
-            Visibility::Public => {}
-            Visibility::Private => cmd = cmd.arg("--private"),
-            v => {
-                return Err(GmError::new(
-                    ErrorCode::Unsupported,
-                    format!("Twigpine has no {} repositories", v.as_str()),
-                ));
-            }
+        if is_private(&D, r)? {
+            cmd = cmd.arg("--private");
         }
         done(&D, "create the repository", cmd).await?;
         Ok(repo(&r.name, Some(format!("twigpine://{me}/{name}")), r.visibility))

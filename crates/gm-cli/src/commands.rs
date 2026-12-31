@@ -740,21 +740,15 @@ fn config_in<T: Versioned>(app: &App, path: &Path, c: ConfigCommand) -> Result<R
     }
 }
 
-pub fn selected(app: &App, id: Option<&str>) -> Result<Vec<Arc<dyn Provider>>> {
-    match id {
-        Some(id) => {
-            let p = app.registry.get(id)?;
-            require_enabled(&app.ctx, p.descriptor())?;
-            Ok(vec![p])
-        }
-        None => Ok(app
-            .registry
-            .0
-            .iter()
-            .filter(|p| is_enabled(&app.ctx, p.descriptor()))
-            .cloned()
-            .collect()),
-    }
+/// The providers that are on.
+pub fn selected(app: &App) -> Result<Vec<Arc<dyn Provider>>> {
+    Ok(app
+        .registry
+        .0
+        .iter()
+        .filter(|p| is_enabled(&app.ctx, p.descriptor()))
+        .cloned()
+        .collect())
 }
 
 fn repo_row(r: &RepoInfo) -> Vec<String> {
@@ -813,6 +807,7 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
                 description,
                 repo_dir: local.as_ref().map(|_| app.cwd.clone()),
             };
+            p.check_create(&request)?;
             if app.global.dry_run {
                 return Ok(Reply::planned(format!(
                     "create the {} repository {} on {}",

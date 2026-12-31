@@ -93,7 +93,8 @@ fn experimental_and_public_providers_are_off_by_default() {
             assert_eq!(p["enabled"], false, "{}", p["id"]);
         }
     }
-    s.gm(&["auth", "status", "radicle"]).fails(9, "provider_disabled");
+    // An account does not depend on that. What is missing here is the program.
+    s.gm(&["auth", "status", "radicle"]).fails(13, "dependency_missing");
     let v = s.gm(&["provider", "enable", "freenet"]).ok();
     assert!(v["warnings"][0].as_str().unwrap().contains("public"));
     // It is implemented, and the official program is what is missing here.
@@ -484,50 +485,6 @@ fn gitmoap_looks_up_the_group_and_follows_pages() {
             .unwrap()
             .len(),
         2
-    );
-}
-
-#[test]
-fn smolforge_creates_in_the_named_account() {
-    let repo = r#"{"name":"demo","visibility":"unlisted","owner":{"username":"alice"}}"#;
-    let (s, mock) = hosted("smolforge", move |l, _| match l {
-        "GET /api/auth/whoami" => (200, "", r#"{"user":{"username":"alice"}}"#.into()),
-        "POST /api/repos" | "GET /api/repos/alice/demo" => (200, "", format!(r#"{{"repository":{repo}}}"#).into()),
-        "GET /api/repos" => (200, "", format!(r#"{{"repositories":[{repo}]}}"#).into()),
-        "POST /api/orgs/team/repos" => (
-            200,
-            "",
-            r#"{"repository":{"name":"demo","visibility":"private","owner":{"username":"team"}}}"#.into(),
-        ),
-        _ => (404, "", "{}".into()),
-    });
-    assert_eq!(
-        s.gm(&["auth", "status", "smolforge"]).ok()["data"]["providers"][0]["status"]["account"],
-        "alice"
-    );
-    // Another name is an organisation. It never falls back to the own account.
-    s.gm(&["repo", "create", "bob/demo", "--provider", "smolforge"])
-        .fails(14, "not_found");
-    assert!(
-        mock.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|r| !r.starts_with("POST /api/repos"))
-    );
-    let v = s.gm(&["repo", "create", "team/demo", "--provider", "smolforge"]).ok();
-    assert_eq!(v["data"]["repository"]["name"], "team/demo");
-    let v = s.gm(&["repo", "create", "alice/demo", "--provider", "smolforge"]).ok();
-    assert_eq!(v["data"]["repository"]["name"], "alice/demo");
-    assert!(seen(&mock, "POST /api/repos").contains(r#""visibility":"private""#));
-    // A repository that anyone with the link can read is not private.
-    assert_eq!(
-        s.gm(&["repo", "info", "alice/demo", "--provider", "smolforge"]).ok()["data"]["repository"]["visibility"],
-        "unlisted"
-    );
-    assert_eq!(
-        s.gm(&["repo", "list", "--provider", "smolforge"]).ok()["data"]["repositories"][0]["name"],
-        "alice/demo"
     );
 }
 

@@ -170,7 +170,7 @@ fn identities_move_to_another_computer() {
     let ngit = r#"f=$HOME/key
 case "$1 $2" in
   'account whoami') [ -e "$f" ] || { echo 'Error: not logged in' >&2; exit 1; }; echo '{"accounts":[{"npub":"npub1abc","active":true}]}';;
-  'account create') echo nsec1secretkey > "$f";;
+  'account create') echo nsec1secretkeyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq > "$f";;
   'account login') cat "$6" > "$f"; echo '{}';;
   'account export-keys') cat "$f";;
 esac"#;
@@ -178,27 +178,27 @@ esac"#;
 case "$1" in
   path) echo "$d";;
   self) echo did:key:z6Mkabc;;
-  auth) read -r p; mkdir -p "$d/keys"; echo "nsec1secretkey" > "$d/keys/radicle"; echo public > "$d/keys/radicle.pub";;
+  auth) read -r p; mkdir -p "$d/keys"; echo "-----BEGIN OPENSSH PRIVATE KEY----- nsec1secretkey" > "$d/keys/radicle"; echo "ssh-ed25519 AAAA" > "$d/keys/radicle.pub";;
   config) mkdir -p "$d"; echo '{}' > "$d/config.json";;
 esac"#;
     let htree = r#"f=$HOME/.hashtree/keys
 case "$1 $2" in
   'user list') if [ -e "$f" ]; then echo '[{"npub":"npub1abc","alias":"self","default":true,"can_sign":true}]'; else echo '[]'; fi;;
-  'user ') mkdir -p "$HOME/.hashtree"; echo "nsec1secretkey self" > "$f";;
+  'user ') mkdir -p "$HOME/.hashtree"; echo "nsec1secretkeyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq self" > "$f";;
   'user add') read -r k; mkdir -p "$HOME/.hashtree"; echo "$k $4" > "$f";;
 esac"#;
     let freenet = r#"f=$HOME/key
 for a in "$@"; do last=$a; done
 case "$1" in
   whoami) [ -e "$f" ] || { echo 'Error: no identity bundle' >&2; exit 1; }; printf 'Alice <a@example.invalid>\n  freenet:id:abc\n';;
-  init-identity) [ "$FREENET_GIT_PASSPHRASE" = open-sesame ] || exit 8; echo nsec1secretkey > "$f";;
+  init-identity) [ "$FREENET_GIT_PASSPHRASE" = open-sesame ] || exit 8; echo freegit nsec1secretkey > "$f";;
   export-identity) cp "$f" "$last";;
   import-identity) cp "$last" "$f";;
 esac"#;
     let twigpine = r#"f=$HOME/key
 case "$1 $2" in
   'identity show') [ -e "$f" ] || { echo 'Error: no identity found' >&2; exit 1; }; echo did:key:z6Mkabc;;
-  'identity new') echo nsec1secretkey > "$f";;
+  'identity new') echo '{"identity_pem":"nsec1secretkey"}' > "$f";;
   'identity backup') cp "$f" "$4";;
   'identity restore') cp "$3" "$f";;
 esac"#;

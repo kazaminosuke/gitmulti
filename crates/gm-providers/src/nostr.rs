@@ -40,7 +40,11 @@ static D: Descriptor = Descriptor {
     schemes: &["nostr", "grasp"],
     homepage: "https://ngit.dev",
     tools: &[
-        Tool::new("ngit", "cargo install ngit, or https://ngit.dev/install").version(&["--version"], "3.0.0", "3.3.0"),
+        Tool::new(
+            "ngit",
+            "the official programs from https://ngit.dev/install, or cargo install ngit",
+        )
+        .version(&["--version"], "3.0.0", "3.3.0"),
         Tool::new("git-remote-nostr", "installed together with ngit").version(&["--version"], "3.0.0", "3.3.0"),
     ],
     token: None,
@@ -379,7 +383,7 @@ impl Nostr {
             .map(|i| i.id)
             .ok_or_else(|| {
                 GmError::new(ErrorCode::AuthRequired, "ngit has no active account")
-                    .hint("run `gm account create nostr` or `gm auth login nostr`")
+                    .hint("run `gm account create nostr --name <public name>` or `gm auth login nostr`")
             })
     }
 
@@ -543,17 +547,31 @@ impl Provider for Nostr {
             .collect())
     }
 
-    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+    fn account_help(&self) -> Option<&'static str> {
+        Some(
+            "run `gm account create nostr --name <public name>`, or `gm account import nostr --from <file with an nsec key>` for an existing one. `gm auth login nostr` starts the login of ngit, which can also use a remote signer",
+        )
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, new: &NewIdentity, from: Option<&Path>) -> Result<()> {
         // ngit keeps several accounts, but makes a new one active.
         refuse_second(&D, &self.identities(ctx).await?)?;
+        match from {
+            Some(from) => key_file(from, "a file with an nsec key", has_nsec),
+            None => need_name(new).map(drop),
+        }
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, None).await?;
         let cmd = tool_cmd(ctx, &D)?.args(["account", "create", "--name", need_name(new)?]);
         let cmd = cmd.args(["--offline", "--secret-storage", "auto", "--json"]);
         done(&D, "create the account", cmd).await?;
         Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
     }
 
-    async fn import_identity(&self, ctx: &Ctx, from: &Path, _new: &NewIdentity) -> Result<LoginOutcome> {
-        refuse_second(&D, &self.identities(ctx).await?)?;
+    async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, Some(from)).await?;
         let cmd = tool_cmd(ctx, &D)?
             .args(["account", "login", "--offline", "--json", "--nsec-file"])
             .arg(from);
@@ -566,7 +584,14 @@ impl Provider for Nostr {
         write_secret(to, format!("{}\n", key.expose()).as_bytes())
     }
 
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
+        is_private(&D, r)?;
+        need_dir(&D, r).map(drop)
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
         let (_, name) = check_repo_name(&r.name)?;
         let private = is_private(&D, r)?;
         let own = gm_core::git::Repo::discover(ctx, need_dir(&D, r)?).await?;

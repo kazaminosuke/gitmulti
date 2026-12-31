@@ -10,6 +10,7 @@ mod keybase;
 mod nostr;
 mod radicle;
 mod rest;
+mod smolforge;
 mod storage;
 mod tangled;
 mod twigpine;
@@ -27,6 +28,7 @@ use std::sync::Arc;
 pub fn registry() -> Registry {
     let mut all: Vec<Arc<dyn gm_core::provider::Provider>> = vec![Arc::new(github::GitHub)];
     all.extend(rest::all());
+    all.push(Arc::new(smolforge::SmolForge));
     all.push(Arc::new(tangled::Tangled));
     all.push(Arc::new(nostr::Nostr));
     all.push(Arc::new(radicle::Radicle));
@@ -128,7 +130,10 @@ fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
     };
     let lower = stderr.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|n| lower.contains(n));
-    let code = if has(&[
+    let code = if gm_core::http::out_of_reach(&stderr) || has(&["timed out", "must be running"]) {
+        // First, because a tool that reaches nobody often also says that it is not logged in.
+        ErrorCode::Network
+    } else if has(&[
         "not logged in",
         "unauthorized",
         "http 401",
@@ -143,13 +148,6 @@ fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
         ErrorCode::Rejected
     } else if has(&["not found", "does not exist"]) {
         ErrorCode::NotFound
-    } else if has(&[
-        "connection refused",
-        "timed out",
-        "error sending request",
-        "must be running",
-    ]) {
-        ErrorCode::Network
     } else {
         ErrorCode::ExternalToolFailed
     };
@@ -157,9 +155,12 @@ fn tool_error(d: &Descriptor, what: &str, out: &Output) -> GmError {
         .cause(stderr)
         .target(d.id);
     match code {
-        ErrorCode::AuthRequired | ErrorCode::Network => {
-            e.hint(format!("`gm provider setup {}` shows what is missing", d.id))
-        }
+        ErrorCode::AuthRequired => e.hint(format!("`gm provider setup {}` shows what is missing", d.id)),
+        // Many of these tools talk to a program on the same computer.
+        ErrorCode::Network => e.hint(format!(
+            "the network, the service or its local node did not answer, which says nothing about your account; `gm provider setup {}` shows more",
+            d.id
+        )),
         _ => e,
     }
 }
@@ -197,10 +198,23 @@ fn key_status(d: &Descriptor, ids: &[Identity]) -> AuthStatus {
         managed_by: d.tools[0].name.into(),
         detail: match active {
             Some(i) => i.label.clone(),
-            None if ids.is_empty() => Some(format!("no identity; `gm account create {}` makes one", d.id)),
+            None if ids.is_empty() => Some("there is no identity yet".into()),
             None => Some("identities exist, but none is active".into()),
         },
     }
+}
+
+/// For services whose Git server wants the user name together with the token.
+fn need_account(ctx: &Ctx, d: &Descriptor) -> Result<()> {
+    if ctx.account(d.id) != "default" {
+        return Ok(());
+    }
+    Err(GmError::new(ErrorCode::Usage, "Git over HTTPS needs your user name")
+        .target(d.id)
+        .hint(format!(
+            "pass --account <user name>. Token: {}",
+            d.token.map_or("", |t| t.help)
+        )))
 }
 
 fn refuse_token(d: &Descriptor, token: Option<&Secret>) -> Result<()> {
@@ -216,10 +230,37 @@ fn refuse_token(d: &Descriptor, token: Option<&Secret>) -> Result<()> {
 fn need_name(new: &NewIdentity) -> Result<&str> {
     let n = new.name.as_str();
     if n.is_empty() || n.starts_with('-') || n.contains(char::is_control) {
-        return Err(GmError::new(ErrorCode::Usage, "this needs a name for the identity")
-            .hint("pass --name <name>; on public networks everyone can read it"));
+        return Err(
+            GmError::new(ErrorCode::Usage, "this needs a valid name for the identity")
+                .hint("pass --name <name>; on public networks everyone can read it"),
+        );
     }
     Ok(n)
+}
+
+fn export_command(d: &Descriptor) -> String {
+    format!("gm account export {} --to <file> --confirm-secret-export", d.id)
+}
+
+/// The start of a key file. Never the whole file in a message: it is a secret.
+fn key_file(from: &Path, what: &str, good: impl Fn(&[u8]) -> bool) -> Result<()> {
+    let content = std::fs::read(from).map_err(|e| {
+        GmError::new(ErrorCode::NotFound, "cannot read the file")
+            .cause(e)
+            .target(from.display().to_string())
+    })?;
+    if good(&content) {
+        return Ok(());
+    }
+    Err(GmError::new(ErrorCode::Usage, format!("this is not {what}"))
+        .target(from.display().to_string())
+        .hint("use the file that `gm account export` or the official tool wrote"))
+}
+
+fn has_nsec(content: &[u8]) -> bool {
+    String::from_utf8_lossy(content)
+        .split_whitespace()
+        .any(|w| w.len() == 63 && w.starts_with("nsec1") && w.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// A new identity must never replace one, whatever the official tool would do.
@@ -234,10 +275,7 @@ fn refuse_second(d: &Descriptor, ids: &[Identity]) -> Result<()> {
             ),
         )
         .target(&i.id)
-        .hint(format!(
-            "it was not changed; `gm account export {} --to <file>` saves it",
-            d.id
-        ))),
+        .hint(format!("it was not changed; `{}` saves it", export_command(d)))),
     }
 }
 

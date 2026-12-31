@@ -191,6 +191,8 @@ async fn run(cli: Cli) -> Result<Reply> {
         if is_enabled(&ctx, d) {
             let more = p.environment(&ctx);
             ctx.tool_env.extend(more);
+            let settings = p.git_config(&ctx);
+            ctx.git_config.extend(settings);
         }
         if let Some(t) = d.token
             && is_enabled(&ctx, d)

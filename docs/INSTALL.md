@@ -15,7 +15,10 @@
 | --- | --- |
 | `gh` | GitHubでのリポジトリ作成・一覧・Public/Private判定 |
 | `rclone` | `rclone-bundle://` のバックアップ先 |
+| `sf` | SmolForgeのすべての操作(`npm install -g @smolai/forge`) |
 | `ngit`、`rad` など | 各プロバイダー([PROVIDERS.md](PROVIDERS.md) を参照) |
+
+案内する入れ方は、パッケージマネージャー、公式の実行ファイル、`cargo install` の順に優先しています。
 
 プロバイダーごとの不足は、次のコマンドで確かめられます。入れ方と次にすることも表示し、何も変更しません。
 

@@ -454,6 +454,7 @@ pub async fn run(ctx: &Ctx, registry: &Registry, repo: &Repo, r: &PushRequest) -
     let d = dest.provider.descriptor();
     require_enabled(ctx, d)?;
     d.require(Capability::Push)?;
+    dest.provider.check_address(&dest.url)?;
     let cooldown = crate::cooldown::Cooldown::for_url(ctx, d, &dest.url);
     cooldown.check()?;
     let stage = if stage::is_stored(&dest.url) {

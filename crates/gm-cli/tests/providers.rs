@@ -109,7 +109,9 @@ fn gitmoap() {
 }
 #[test]
 fn smolforge() {
-    hosted("smolforge", &[], &[]);
+    let w = World::new("smolforge");
+    w.sf();
+    complete(&w, "smolforge", &["--create", &format!("alice/{NAME}")], &[]);
 }
 #[test]
 fn rebasely() {

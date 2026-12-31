@@ -17,7 +17,11 @@ static D: Descriptor = Descriptor {
     homepage: "https://keybase.io",
     tools: &[
         // This form only prints the number. Others ask the Keybase service.
-        Tool::new("keybase", "https://keybase.io/download").version(&["version", "-S"], "6.0.0", ""),
+        Tool::new("keybase", "the official packages from https://keybase.io/download").version(
+            &["version", "-S"],
+            "6.0.0",
+            "",
+        ),
         Tool::new("git-remote-keybase", "installed together with keybase"),
     ],
     token: None,
@@ -98,13 +102,21 @@ impl Provider for Keybase {
             .collect())
     }
 
-    async fn create_identity(&self, ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
-        refuse_second(&D, &self.identities(ctx).await?)?;
+    fn account_help(&self) -> Option<&'static str> {
+        Some("run `gm auth login keybase` for an existing account, or `gm account create keybase` for a new one")
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, _new: &NewIdentity, _from: Option<&Path>) -> Result<()> {
+        refuse_second(&D, &self.identities(ctx).await?)
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, None).await?;
         Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.arg("signup")))
     }
 
-    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
-        let (team, name) = check_repo_name(&r.name)?;
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
         if r.visibility != Visibility::Private {
             return Err(GmError::new(
                 ErrorCode::Unsupported,
@@ -112,6 +124,12 @@ impl Provider for Keybase {
             )
             .hint("pass --private"));
         }
+        Ok(())
+    }
+
+    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
+        let (team, name) = check_repo_name(&r.name)?;
         let mut cmd = tool_cmd(ctx, &D)?.args(["git", "create"]);
         if let Some(t) = team {
             cmd = cmd.args(["--team", t]);

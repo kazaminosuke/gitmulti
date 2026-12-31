@@ -22,7 +22,13 @@ static D: Descriptor = Descriptor {
     hosts: &["tangled.org", "tangled.sh"],
     schemes: &[],
     homepage: "https://tangled.org",
-    tools: &[Tool::new("tangled", "https://cli.tangled.org/install").version(&["--version"], "0.1.0", "0.1.0")],
+    tools: &[
+        Tool::new("tangled", "the official program from https://cli.tangled.org/install").version(
+            &["--version"],
+            "0.1.0",
+            "0.1.0",
+        ),
+    ],
     token: None,
     limits: limits("depends on the knot that hosts the repository"),
     features: |c| match c {
@@ -138,24 +144,36 @@ impl Provider for Tangled {
         let ids = self.identities(ctx).await?;
         let mut s = key_status(&D, &ids);
         if ids.is_empty() {
-            s.detail = Some("not logged in; `gm auth login tangled`".into());
+            s.detail = Some("not logged in; `gm auth login tangled --account <handle>`".into());
         } else if !s.authenticated {
-            s.detail = Some("the session has ended; `gm auth login tangled`".into());
+            s.detail = Some("the session has ended; `gm auth login tangled --account <handle>`".into());
         }
         Ok(s)
     }
 
+    fn account_help(&self) -> Option<&'static str> {
+        Some("run `gm auth login tangled --account <handle or DID>`, for example --account alice.tngl.sh")
+    }
+
+    fn check_login(&self, ctx: &Ctx, _with_token: bool) -> Result<()> {
+        // The tool needs the handle and does not ask for it.
+        let who = ctx.account(D.id);
+        let good = who.starts_with("did:")
+            || (who.contains('.')
+                && who
+                    .split('.')
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')));
+        if !good || who.starts_with('-') {
+            return Err(GmError::new(ErrorCode::Usage, "Tangled needs your handle or DID")
+                .hint("run `gm auth login tangled --account <handle or DID>`; a handle is a domain name such as alice.tngl.sh"));
+        }
+        Ok(())
+    }
+
     async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
         refuse_token(&D, token.as_ref())?;
-        let mut cmd = tool_cmd(ctx, &D)?.args(["auth", "login"]);
-        // The tool needs the handle and does not ask for it.
-        match ctx.account(D.id).as_str() {
-            "default" => {
-                return Err(GmError::new(ErrorCode::Usage, "Tangled needs your handle or DID")
-                    .hint("run `gm auth login tangled --account <handle>`"));
-            }
-            handle => cmd = cmd.args(["--", handle]),
-        }
+        self.check_login(ctx, false)?;
+        let cmd = tool_cmd(ctx, &D)?.args(["auth", "login", "--", &ctx.account(D.id)]);
         Ok(LoginOutcome::RunInteractive(cmd))
     }
 
@@ -190,17 +208,15 @@ impl Provider for Tangled {
             .collect())
     }
 
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
+        is_private(&D, r).map(drop)
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
         let (_, name) = check_repo_name(&r.name)?;
-        let vis = match r.visibility {
-            v @ (Visibility::Public | Visibility::Private) => v.as_str(),
-            v => {
-                return Err(GmError::new(
-                    ErrorCode::Unsupported,
-                    format!("Tangled has no {} repositories", v.as_str()),
-                ));
-            }
-        };
+        let vis = r.visibility.as_str();
         let mut cmd = tool_cmd(ctx, &D)?.args(["repo", "create", "--visibility", vis, "--template", "json"]);
         if let Some(text) = &r.description {
             // A single dash would mean standard input.

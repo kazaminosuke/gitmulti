@@ -390,6 +390,27 @@ pub trait Provider: Send + Sync {
             _ => Ok(self.repo_info(ctx, &self.repo_name(url)).await?.visibility),
         }
     }
+    /// The checks of a login that need neither the service nor a change. `--dry-run` stops after them.
+    fn check_login(&self, _ctx: &Ctx, _with_token: bool) -> Result<()> {
+        Ok(())
+    }
+    /// The same for a new identity, or for the import of the file `from`. Only reads.
+    async fn check_identity(&self, _ctx: &Ctx, _new: &NewIdentity, _from: Option<&Path>) -> Result<()> {
+        Ok(())
+    }
+    /// The same for a new repository.
+    fn check_create(&self, _request: &CreateRepo) -> Result<()> {
+        Ok(())
+    }
+    /// Refuses an address that the service or its tool cannot use for a push.
+    fn check_address(&self, _url: &RemoteUrl) -> Result<()> {
+        Ok(())
+    }
+    /// How a person gets an account, with every argument that the command needs. `None`: the
+    /// general advice is enough.
+    fn account_help(&self) -> Option<&'static str> {
+        None
+    }
     /// Runs before gm clones, fetches or restores. For networks whose Git helper reads only what
     /// another command brought to this computer.
     async fn before_read(&self, _ctx: &Ctx, _url: &RemoteUrl) -> Result<()> {
@@ -405,6 +426,11 @@ pub trait Provider: Send + Sync {
     }
     /// Variables that make the official tool and its Git helper use the same settings.
     fn environment(&self, _ctx: &Ctx) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// Settings for each Git command of gm, such as the credential helper of the official tool.
+    /// They exist only for that command: gm never writes them into the user's configuration.
+    fn git_config(&self, _ctx: &Ctx) -> Vec<(String, String)> {
         vec![]
     }
     /// What this provider needs besides its programs and an account. Reads only. `online` allows

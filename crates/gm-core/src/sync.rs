@@ -390,6 +390,7 @@ impl Job {
         let d = provider.descriptor();
         require_enabled(ctx, d)?;
         d.require(Capability::Push)?;
+        provider.check_address(&url)?;
         let cooldown = Cooldown::for_url(ctx, d, &url);
         cooldown.check()?;
         let result = self.send(url, provider, report).await;

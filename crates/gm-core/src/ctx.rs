@@ -21,6 +21,8 @@ pub struct Ctx {
     pub token_hosts: Vec<(String, String)>,
     /// Variables for the Git helpers of the enabled providers.
     pub tool_env: Vec<(String, String)>,
+    /// Git settings of the enabled providers.
+    pub git_config: Vec<(String, String)>,
     /// Hands tokens from the environment to the credential helper.
     pub token_relay: Option<Arc<crate::relay::Relay>>,
 }
@@ -40,6 +42,7 @@ impl Ctx {
             non_interactive: true,
             token_hosts: vec![],
             tool_env: vec![],
+            git_config: vec![],
             token_relay: None,
         }
     }

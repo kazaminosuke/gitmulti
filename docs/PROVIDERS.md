@@ -29,9 +29,9 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 
 | Implemented and checked with | Features |
 | --- | --- |
-| service | 22 |
+| service | 25 |
 | tool | 122 |
-| mock | 158 |
+| mock | 155 |
 | untested | 0 |
 
 ## Overview
@@ -41,9 +41,9 @@ Nothing was written to a real service. `gmulti provider verify` does that with a
 | `github` | [GitHub](https://github.com) | hosted | yes | stable | no | the real program or public API |
 | `gitgud` | [GitGud](https://gitgud.io) | hosted | yes | stable | no | the real program or public API |
 | `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | the real program or public API |
-| `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | the real program or public API |
 | `rebasely` | [Rebasely](https://rebasely.com) | hosted | no | experimental | no | the documentation |
 | `gitly` | [Gitly](https://gitly.org) | hosted | no | experimental | no | the source code |
+| `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | the real program or public API |
 | `tangled` | [Tangled](https://tangled.org) | decentralised | no | experimental | no | the real program or public API |
 | `nostr` | [ngit / Nostr / GRASP](https://ngit.dev) | decentralised | no | experimental | no | the real program or public API |
 | `radicle` | [Radicle](https://radicle.dev) | decentralised | no | experimental | no | a round trip with the real programs |
@@ -65,9 +65,9 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `github` | tool | mock | mock | mock | - | - | - |
 | `gitgud` | mock | mock | mock | mock | - | - | - |
 | `gitmoap` | mock | mock | mock | mock | - | - | - |
-| `smolforge` | mock | mock | mock | mock | - | - | - |
 | `rebasely` | mock | mock | mock | mock | - | - | - |
 | `gitly` | mock | mock | mock | mock | - | - | - |
+| `smolforge` | service | mock | mock | service | - | - | - |
 | `tangled` | mock | mock | mock | mock | - | - | - |
 | `nostr` | tool | mock | tool | tool | tool | tool | tool |
 | `radicle` | tool | mock | - | tool | tool | tool | tool |
@@ -85,9 +85,9 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `github` | mock | mock | mock | mock | service | service | mock |
 | `gitgud` | mock | mock | service | service | service | service | mock |
 | `gitmoap` | mock | mock | service | service | service | service | mock |
-| `smolforge` | mock | mock | service | service | service | service | mock |
 | `rebasely` | mock | - | mock | mock | mock | mock | mock |
 | `gitly` | - | mock | mock | mock | mock | mock | mock |
+| `smolforge` | mock | service | service | service | service | service | mock |
 | `tangled` | mock | service | service | service | service | service | mock |
 | `nostr` | tool | service | service | tool | tool | tool | tool |
 | `radicle` | tool | tool | tool | tool | tool | tool | tool |
@@ -105,9 +105,9 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `github` | mock | mock | mock | mock | mock | mock | mock |
 | `gitgud` | mock | mock | mock | mock | mock | mock | mock |
 | `gitmoap` | mock | mock | mock | mock | mock | - | mock |
-| `smolforge` | mock | mock | mock | mock | mock | mock | mock |
 | `rebasely` | mock | mock | mock | mock | mock | - | mock |
 | `gitly` | mock | mock | mock | mock | mock | mock | mock |
+| `smolforge` | mock | mock | mock | mock | mock | mock | mock |
 | `tangled` | mock | mock | mock | mock | mock | mock | mock |
 | `nostr` | tool | tool | tool | tool | tool | - | tool |
 | `radicle` | tool | tool | tool | tool | - | - | tool |
@@ -163,18 +163,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 - `lfs` impossible: the service's documentation says that Git LFS is not supported
 
-### SmolForge (`smolforge`)
-
-- Hosts: forge.smol.ai
-- Token: a personal access token (forge_pat_...) from the SmolForge settings (or the variable `GM_SMOLFORGE_TOKEN`)
-- Largest push that gm accepts: 500 MiB
-- Limits: the documentation states 500 MiB per push
-- The service calls itself a preview; do not keep the only copy there.
-- Unlisted repositories can be read by anyone who has the URL.
-- `logout`: removes the token from this computer; revoke it on the website too
-- `repo_info`, `visibility`, `clone`, `fetch`: checked with public repositories
-- `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
-
 ### Rebasely (`rebasely`)
 
 - Hosts: rebasely.com
@@ -197,16 +185,32 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Hosts: gitly.org
 - Token: Gitly > Settings > API tokens; scopes: read_api, read_repository, write_repository. Also pass --account <user name> (or the variable `GM_GITLY_TOKEN`)
 - Limits: no limit is published
-- gitly.org did not answer on 2026-12-30 and 2026-12-31. For your own server, set providers.gitly.endpoint.
+- On hold: gitly.org answered with Cloudflare's error 502 on 2026-12-30 and 2026-12-31, and later on the second day it answered again. That is a problem of the connection or the server, not the end of the service. For your own server, set providers.gitly.endpoint.
 - `logout`: removes the token from this computer; revoke it on the website too
 - `force_push`: protected branches refuse it
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 - `repo_create` impossible: the source code has only a web form that needs a browser session; the API that accepts tokens has no such route, and a push does not create a repository
 
+### SmolForge (`smolforge`)
+
+- Hosts: forge.smol.ai
+- Needs `sf` 0.9.0 or later (tested: 0.9.0): npm install -g @smolai/forge
+- Largest push that gm accepts: 500 MiB
+- Limits: the documentation states 500 MiB per push
+- The service calls itself a preview; do not keep the only copy there.
+- Unlisted repositories can be read by anyone who has the URL.
+- Git gets its credential from `sf`, for this one service and only while gm runs Git. `sf` makes one for each repository when it is needed; it is valid for 7 days.
+- Addresses must end in `.git`: `sf` gives no credential for others.
+- `login`: starts `sf auth login`; `sf` keeps the session, and gm stores nothing
+- `logout`: `sf auth logout`, which also revokes the Git credentials that `sf` made
+- `repo_create`: in the own account; `sf` has no command that creates a repository in an organisation
+- `repo_info`, `visibility`, `clone`, `fetch`: checked with a public repository
+- `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
+
 ### Tangled (`tangled`)
 
 - Hosts: tangled.org, tangled.sh
-- Needs `tangled` 0.1.0 or later (tested: 0.1.0): https://cli.tangled.org/install
+- Needs `tangled` 0.1.0 or later (tested: 0.1.0): the official program from https://cli.tangled.org/install
 - Limits: depends on the knot that hosts the repository
 - Repository metadata is published on the AT Protocol network.
 - Run `tangled auth setup-git` in each checkout to push over HTTPS.
@@ -218,7 +222,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 ### ngit / Nostr / GRASP (`nostr`)
 
 - URL schemes: `nostr`, `grasp`
-- Needs `ngit` 3.0.0 or later (tested: 3.3.0): cargo install ngit, or https://ngit.dev/install
+- Needs `ngit` 3.0.0 or later (tested: 3.3.0): the official programs from https://ngit.dev/install, or cargo install ngit
 - Needs `git-remote-nostr` 3.0.0 or later (tested: 3.3.0): installed together with ngit
 - Limits: depends on the GRASP servers that store the repository
 - Tested with ngit 3.3.0 and an ngit-grasp server on this computer, with and without GRASP-08.
@@ -235,7 +239,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 ### Radicle (`radicle`)
 
 - URL schemes: `rad`
-- Needs `rad` 1.1.0 or later (tested: 1.12.0): https://radicle.dev/download
+- Needs `rad` 1.1.0 or later (tested: 1.12.0): pacman -S radicle, or the official programs from https://radicle.dev/download
 - Needs `git-remote-rad` 1.1.0 or later (tested: 1.12.0): installed together with rad
 - Limits: depends on the nodes that seed the repository
 - Tested with rad 1.12.0 on local storage, without contacting other nodes.
@@ -265,8 +269,8 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 ### Iris Git / Hashtree (`iris`)
 
 - URL schemes: `htree`
-- Needs `htree` 0.5.0 or later (tested: 0.5.39): cargo install hashtree-cli
-- Needs `git-remote-htree` (tested: 0.4.27): cargo install git-remote-htree
+- Needs `htree` 0.5.0 or later (tested: 0.5.39): the official programs from https://github.com/mmalmi/hashtree/releases (both are in the archive), or cargo install hashtree-cli git-remote-htree
+- Needs `git-remote-htree` (tested: 0.4.27): installed together with htree
 - Limits: depends on the Blossom servers that store the data
 - Identities are Nostr keys: the npub is public, the nsec is secret.
 - Encrypted data of a #private repository stays on public servers. Whoever gets your key later can read all of it.
@@ -281,9 +285,9 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 ### Freenet Git (`freenet`)
 
 - URL schemes: `freenet`
-- Needs `freenet-git` 0.1.20 or later (tested: 0.1.28): cargo install freenet-git
+- Needs `freenet-git` 0.1.20 or later (tested: 0.1.28): cargo install freenet-git (its releases have no finished programs)
 - Needs `git-remote-freenet` (tested: 0.1.28): installed together with freenet-git
-- Needs `freenet` 1.0.0 or later (tested: 1.0.2): https://freenet.org/quickstart
+- Needs `freenet` 1.0.0 or later (tested: 1.0.2): the official program from https://freenet.org/quickstart
 - Limits: nodes drop data that nobody requests, so a repository can disappear
 - Needs a local Freenet node.
 - Not a safe only backup: unused data is evicted from the network.
@@ -297,7 +301,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 ### Keybase Git (`keybase`)
 
 - URL schemes: `keybase`
-- Needs `keybase` 6.0.0 or later: https://keybase.io/download
+- Needs `keybase` 6.0.0 or later: the official packages from https://keybase.io/download
 - Needs `git-remote-keybase`: installed together with keybase
 - Limits: the announcement from 2017 names 100 GB in total; the current value was not confirmed
 - Losing every device and paper key makes the repositories unreadable.
@@ -314,7 +318,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: depends on the storage behind the rclone remote
 - Tested with a crypt remote on a local directory.
 - URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.
-- Back up rclone.conf separately with `gmulti account export rclone`: its passwords are the only way to read the data.
+- Back up rclone.conf separately with `gmulti account export rclone --to <file> --confirm-secret-export`: its passwords are the only way to read the data.
 - `login`: starts `rclone config`, or `rclone config reconnect` for the remote that `gmulti account use` chose
 - `logout`: `rclone config disconnect` for the remote that `gmulti account use` chose; only some services can do it, and the settings stay
 - `identities`: the configured rclone remotes
@@ -329,6 +333,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 
 - Needs `rclone` 1.68.0 or later (tested: 1.76.1): pacman -S rclone, or https://rclone.org/downloads/
 - Limits: the plan's storage limit applies; check it on the website
+- On hold until the way of the backups through rclone is decided; docs/BACKUP_COMPARISON.md compares the ways.
 - Configure an rclone S3 remote for the service and a crypt remote on top of it, then use the crypt remote.
 - Without crypt, content pinned to IPFS is public and cannot be withdrawn.
 - Tested with rclone's S3 client against an S3 server on this computer, not with Filebase.
@@ -347,6 +352,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Hosts: gitflow.cloud
 - Token: the password or access token for Git over HTTPS; also pass --account <user name> (or the variable `GM_GITFLOW_TOKEN`)
 - Limits: the website names 3 private repositories and 10 GiB for the free plan
+- On hold: on 2026-12-31 the website could not reach its own API while an account was being made, so nobody could get one. That is a problem of the connection or the server, not the end of the service.
 - Only the landing page was available for checking.
 - `auth_status`, `login`: the service has no way to check a token, so the first fetch or push shows whether it works
 - `logout`: removes the token from this computer; revoke it on the website too

@@ -16,9 +16,17 @@ static D: Descriptor = Descriptor {
     schemes: &["freenet"],
     homepage: "https://freenet.org",
     tools: &[
-        Tool::new("freenet-git", "cargo install freenet-git").version(&["--version"], "0.1.20", "0.1.28"),
+        Tool::new(
+            "freenet-git",
+            "cargo install freenet-git (its releases have no finished programs)",
+        )
+        .version(&["--version"], "0.1.20", "0.1.28"),
         Tool::new("git-remote-freenet", "installed together with freenet-git").version(&[], "", "0.1.28"),
-        Tool::new("freenet", "https://freenet.org/quickstart").version(&["--version"], "1.0.0", "1.0.2"),
+        Tool::new("freenet", "the official program from https://freenet.org/quickstart").version(
+            &["--version"],
+            "1.0.0",
+            "1.0.2",
+        ),
     ],
     token: None,
     limits: limits("nodes drop data that nobody requests, so a repository can disappear"),
@@ -101,22 +109,40 @@ impl Provider for Freenet {
         Ok(vec![identity(id, label, true)])
     }
 
-    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+    fn account_help(&self) -> Option<&'static str> {
+        Some(
+            "run `gm account create freenet --name <public name> --email <public address>`, or `gm account import freenet --from <file>` for an existing one. Everyone can read the name and the email address, and nobody can withdraw them",
+        )
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, new: &NewIdentity, from: Option<&Path>) -> Result<()> {
         refuse_second(&D, &self.identities(ctx).await?)?;
-        let email = new.email.as_deref().ok_or_else(|| {
-            GmError::new(
+        if let Some(from) = from {
+            return key_file(from, "an identity of freenet-git", |c| c.starts_with(b"freegit"));
+        }
+        need_name(new)?;
+        let email = new.email.as_deref().unwrap_or("");
+        let good = email.contains('@') && !email.starts_with('-') && !email.contains(char::is_control);
+        if !good {
+            return Err(GmError::new(
                 ErrorCode::Usage,
                 "Freenet writes a name and an email address into the identity",
             )
-            .hint("pass --email; everyone can read it")
-        })?;
+            .hint("pass --name and --email. Everyone can read both, and nobody can withdraw them, so use an address that may be public"));
+        }
+        Ok(())
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, None).await?;
+        let email = new.email.as_deref().unwrap_or_default();
         let cmd = tool_cmd(ctx, &D)?.args(["init-identity", "--name", need_name(new)?, "--email", email]);
         done(&D, "create the identity", with_phrase(cmd, new.passphrase.as_ref())).await?;
         Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
     }
 
     async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
-        refuse_second(&D, &self.identities(ctx).await?)?;
+        self.check_identity(ctx, new, Some(from)).await?;
         let cmd = tool_cmd(ctx, &D)?.arg("import-identity");
         let cmd = with_phrase(cmd, new.passphrase.as_ref()).arg("--").arg(from);
         done(&D, "import the identity", cmd).await?;
@@ -130,9 +156,14 @@ impl Provider for Freenet {
         Ok(())
     }
 
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
+        need_public(&D, r)
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
         let (_, name) = check_repo_name(&r.name)?;
-        need_public(&D, r)?;
         let branch = match &r.repo_dir {
             Some(dir) => gm_core::git::Git::new(ctx, dir)?
                 .output(["symbolic-ref", "--quiet", "--short", "HEAD"])

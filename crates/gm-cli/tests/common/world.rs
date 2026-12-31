@@ -83,6 +83,39 @@ case "$1" in
 esac
 "#;
 
+/// What `sf` 0.9.0 printed in the same situations. `$HOME/sf-out` ends the session and
+/// `$HOME/sf-down` cuts the connection.
+const SF: &str = r#"
+[ "$1" = --version ] && { echo 'smolforge 0.9.0'; exit; }
+echo "$*" >> "$HOME/sf.log"
+fail() { printf '{"schema":"forge.cli.error.v1","code":"%s","message":"%s","retryable":false,"exitCode":%s}\n' "$1" "$3" "$2"; exit "$2"; }
+case "$*" in *--base-url=https://forge.smol.ai*) ;; *) fail INVALID_ARGUMENT 64 'the address of the service is missing';; esac
+if [ "$1 $2" = 'auth git-credential-helper' ]; then
+  [ "$4" = get ] || exit 0
+  ask=$(cat); path=$(echo "$ask" | sed -n 's/^path=//p')
+  case "$path" in *.git) echo username=alice; echo "password=for-$path"; echo;; esac; exit
+fi
+[ -e "$HOME/sf-down" ] && fail TRANSPORT_FAILURE 13 'Forge API transport failed: fetch failed'
+[ -e "$HOME/sf-out" ] && fail AUTH_REQUIRED 10 'Not authenticated. Run `sf auth login` or set SMOLFORGE_TOKEN.'
+for last in "$@"; do :; done
+info() { v=public; [ -e "$(at "forge.smol.ai/$1")/private" ] && v=private; [ -e "$(at "forge.smol.ai/$1")/unlisted" ] && v=unlisted
+  printf '{"name":"%s","visibility":"%s","default_branch":"main","owner_username":"alice","owner":{"username":"alice"}}' "${1#*/}" "$v"; }
+case "$1 $2" in
+  'whoami '*) echo '{"schema":"forge.auth.whoami.v1","authenticated":true,"auth_type":"session","user":{"id":"1","username":"alice"}}';;
+  'auth login') rm -f "$HOME/sf-out";;
+  'auth logout') touch "$HOME/sf-out"; echo '{"schema":"forge.auth.logout.v1"}';;
+  'repo create') r=forge.smol.ai/alice/$last; [ -d "$(at "$r")" ] && fail CONFLICT 12 '409 : Repository exists'
+    kind=$(echo "$*" | sed -n 's/.*--visibility=\([a-z]*\).*/\1/p'); mk "$r" "$kind"
+    [ "$kind" = unlisted ] && touch "$(at "$r")/unlisted"
+    printf '{"repository":%s}\n' "$(info "alice/$last")";;
+  'repo get') [ -d "$(at "forge.smol.ai/$last")" ] || fail NOT_FOUND 11 '404 : Repository not found'
+    printf '{"repository":%s}\n' "$(info "$last")";;
+  'repo list') all=; for r in "$(at forge.smol.ai/alice)"/*; do [ -d "$r" ] && all="$all${all:+,}$(info "alice/$(basename "$r")")"; done
+    printf '{"repositories":[%s]}\n' "$all";;
+  *) fail INVALID_ARGUMENT 64 "unexpected: $*";;
+esac
+"#;
+
 /// The answers that only `gm-providers` needs. Everything else goes to the script of the parent.
 const RCLONE_MORE: &str = r#"
 root=$HOME/rclone
@@ -207,7 +240,6 @@ impl World {
         let full = format!("alice/{NAME}");
         let e = format!("alice%2F{NAME}");
         let who = json!({ "username": "alice" });
-        let both = |v: Value| json!({ "repositories": [v] });
         match id {
             "gitgud" => w.api(id, move |l, srv, _| {
                 let at = format!("gitgud.io/{full}");
@@ -234,17 +266,6 @@ impl World {
                     _ => (l == format!("GET /repositories/by-path/{e}")).then_some(v),
                 }
             }),
-            "smolforge" => w.api(id, move |l, srv, _| {
-                let at = format!("forge.smol.ai/{full}");
-                let v = json!({ "name": NAME, "visibility": "private", "owner": { "username": "alice" } });
-                match l {
-                    "GET /api/auth/whoami" => Some(json!({ "user": who })),
-                    "POST /api/repos" => made(srv, &at, true, json!({ "repository": v })),
-                    _ if !srv.join(&at).exists() => None,
-                    "GET /api/repos" => Some(both(v)),
-                    _ => (l == format!("GET /api/repos/{full}")).then(|| json!({ "repository": v })),
-                }
-            }),
             "rebasely" => w.api(id, move |l, srv, _| {
                 let at = format!("rebasely.com/{full}");
                 let v = json!({ "full_name": full, "visibility": "private", "default_branch": NAME });
@@ -266,6 +287,10 @@ impl World {
             _ => unreachable!("{id}"),
         }
         (w, format!("alice/{NAME}"))
+    }
+
+    pub fn sf(&self) {
+        self.script("sf", SF);
     }
 
     pub fn make(&self, path: &str, private: bool) {

@@ -8,7 +8,7 @@ use gm_core::config::{self, GlobalConfig, Visibility};
 use gm_core::error::{ErrorCode, GmError, Result, err};
 use gm_core::provider::{
     Capability, CreateRepo, Descriptor, Implementation, LoginOutcome, NewIdentity, Provider, StepStatus, Support,
-    Verification, is_enabled, require_enabled,
+    Verification, is_enabled,
 };
 use gm_core::remote_url::RemoteUrl;
 use gm_core::retired::{self, RETIRED};
@@ -36,6 +36,23 @@ fn secret_from_stdin() -> Result<Secret> {
     let end = s.trim_end_matches(['\r', '\n']).len();
     s.truncate(end);
     Ok(Secret::new(s))
+}
+
+fn no_token(help: &str) -> GmError {
+    GmError::new(ErrorCode::Usage, "no token was given").hint(format!(
+        "pipe it in with --token-stdin; never pass a token as an argument. {help}"
+    ))
+}
+
+/// An account and the permission to use the provider are two decisions.
+fn still_off(app: &App, d: &Descriptor) -> Vec<String> {
+    if is_enabled(&app.ctx, d) {
+        return vec![];
+    }
+    vec![format!(
+        "{} is still off, so nothing is sent there; `gm provider enable {}` allows it",
+        d.name, d.id
+    )]
 }
 
 /// Runs the official program if gm could not do the work itself.
@@ -86,14 +103,20 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
         } => {
             let p = app.registry.get(&provider)?;
             let d = p.descriptor();
-            require_enabled(&app.ctx, d)?;
             d.require(Capability::Login)?;
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("log in to {}", d.name)));
-            }
             let mut ctx = app.ctx.clone();
             if let Some(a) = &account {
                 ctx.config.providers.entry(d.id.into()).or_default().account = Some(a.clone());
+            }
+            p.check_login(&ctx, token_stdin)?;
+            if app.global.dry_run {
+                if let Some(t) = d.token.filter(|_| !token_stdin && !app.can_ask()) {
+                    return Err(no_token(t.help));
+                }
+                for t in d.tools {
+                    gm_core::exec::require(t.name, t.install)?;
+                }
+                return Ok(Reply::planned(format!("log in to {}", d.name)));
             }
             let token = match d.token {
                 _ if token_stdin => Some(secret_from_stdin()?),
@@ -101,19 +124,14 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
                     eprintln!("Create a token: {}", t.help);
                     Some(Secret::new(rpassword::prompt_password("Token (not shown): ")?))
                 }
-                Some(t) => {
-                    return Err(GmError::new(ErrorCode::Usage, "no token was given").hint(format!(
-                        "pipe it in with --token-stdin; never pass a token as an argument. {}",
-                        t.help
-                    )));
-                }
+                Some(t) => return Err(no_token(t.help)),
                 None => None,
             };
             let outcome = p.login(&ctx, token).await?;
             if d.token.is_some() {
                 save_account(app, d.id, Some(ctx.account(d.id)))?;
             }
-            finish(app, d, "login", outcome).await
+            Ok(finish(app, d, "login", outcome).await?.warn(still_off(app, d)))
         }
         AuthCommand::Logout { provider } if let Some(r) = retired::by_id(&provider).filter(|r| r.had_token) => {
             let account = app.ctx.account(r.id);
@@ -172,12 +190,20 @@ pub async fn auth(app: &App, c: AuthCommand) -> Result<Reply> {
     }
 }
 
+/// The named provider, on or off: whether an account works does not depend on that.
+fn named(app: &App, id: Option<&str>) -> Result<Vec<std::sync::Arc<dyn Provider>>> {
+    match id {
+        Some(id) => Ok(vec![app.registry.get(id)?]),
+        None => selected(app),
+    }
+}
+
 async fn auth_status(app: &App, provider: Option<String>) -> Result<Reply> {
     let one = provider.is_some();
     let mut list = vec![];
     let mut rows = vec![row(["PROVIDER", "LOGGED IN", "ACCOUNT", "MANAGED BY", "DETAIL"])];
     let mut bad = false;
-    for p in selected(app, provider.as_deref())? {
+    for p in named(app, provider.as_deref())? {
         let d = p.descriptor();
         if !supports(d, Capability::AuthStatus) {
             if one {
@@ -232,7 +258,7 @@ pub async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
             let one = provider.is_some();
             let mut rows = vec![row(["PROVIDER", "ACTIVE", "ACCOUNT", "LABEL"])];
             let mut list = vec![];
-            for p in selected(app, provider.as_deref())? {
+            for p in named(app, provider.as_deref())? {
                 let d = p.descriptor();
                 if !supports(d, Capability::Identities) {
                     if one {
@@ -299,25 +325,26 @@ pub async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
         } => {
             let p = app.registry.get(&provider)?;
             let d = p.descriptor();
-            require_enabled(&app.ctx, d)?;
             d.require(Capability::IdentityCreate)?;
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("create an identity for {}", d.name)));
-            }
-            let new = NewIdentity {
+            let mut new = NewIdentity {
                 name: name.unwrap_or_default(),
                 email,
-                passphrase: passphrase_stdin.then(secret_from_stdin).transpose()?,
+                passphrase: None,
             };
+            if app.global.dry_run {
+                p.check_identity(&app.ctx, &new, None).await?;
+                return Ok(Reply::planned(format!("create an identity for {}", d.name)));
+            }
+            new.passphrase = passphrase_stdin.then(secret_from_stdin).transpose()?;
             let outcome = p.create_identity(&app.ctx, &new).await?;
             let mut reply = finish(app, d, "creation of the identity", outcome).await?;
             if supports(d, Capability::IdentityExport) {
                 reply.warnings.push(format!(
-                    "nobody can restore this identity for you; save it with `gm account export {} --to <file>`",
+                    "nobody can restore this identity for you; save it with `gm account export {} --to <file> --confirm-secret-export`",
                     d.id
                 ));
             }
-            Ok(reply)
+            Ok(reply.warn(still_off(app, d)))
         }
         AccountCommand::Import {
             provider,
@@ -327,22 +354,25 @@ pub async fn account(app: &App, c: AccountCommand) -> Result<Reply> {
         } => {
             let p = app.registry.get(&provider)?;
             let d = p.descriptor();
-            require_enabled(&app.ctx, d)?;
             d.require(Capability::IdentityImport)?;
             let from = app.cwd.join(from);
             if !from.is_file() {
                 return Err(GmError::new(ErrorCode::NotFound, "no such file").target(from.display().to_string()));
             }
-            if app.global.dry_run {
-                return Ok(Reply::planned(format!("import an identity for {}", d.name)));
-            }
-            let new = NewIdentity {
+            let mut new = NewIdentity {
                 name: name.unwrap_or_default(),
                 email: None,
-                passphrase: passphrase_stdin.then(secret_from_stdin).transpose()?,
+                passphrase: None,
             };
+            if app.global.dry_run {
+                p.check_identity(&app.ctx, &new, Some(&from)).await?;
+                return Ok(Reply::planned(format!("import an identity for {}", d.name)));
+            }
+            new.passphrase = passphrase_stdin.then(secret_from_stdin).transpose()?;
             let outcome = p.import_identity(&app.ctx, &from, &new).await?;
-            finish(app, d, "import of the identity", outcome).await
+            Ok(finish(app, d, "import of the identity", outcome)
+                .await?
+                .warn(still_off(app, d)))
         }
         AccountCommand::Export {
             provider,
@@ -583,10 +613,18 @@ fn setup_text(s: &Setup) -> String {
         rows.push(row([state, &step.name, &step.detail]));
         rows.extend(step.fix.iter().map(|f| row(["", "", &format!("-> {f}")])));
     }
+    let word = |b: Option<bool>| match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
     format!(
-        "{}: {}\n{}",
+        "{}: {} (enabled: {}, installed: {}, logged in: {})\n{}",
         s.provider,
         if s.ready { "ready" } else { "not ready" },
+        word(Some(s.enabled)),
+        word(Some(s.installed)),
+        word(s.authenticated),
         table(&rows)
     )
 }
@@ -599,7 +637,7 @@ pub async fn provider(app: &App, c: ProviderCommand) -> Result<Reply> {
         ProviderCommand::Disable { provider } => switch(app, &provider, false),
         ProviderCommand::Setup { provider, online } => {
             let mut all = vec![];
-            for p in selected(app, None)?
+            for p in selected(app)?
                 .into_iter()
                 .filter(|_| provider.is_none())
                 // A provider that is named may be off: this command says what is missing.
@@ -628,9 +666,14 @@ pub async fn provider(app: &App, c: ProviderCommand) -> Result<Reply> {
                 json!({ "provider": s.provider, "checks": lines, "setup": s }),
                 setup_text(&s),
             );
-            if let Some(step) = s.steps.iter().find(|x| x.status == StepStatus::Todo) {
+            let mut left = s.steps.iter().filter(|x| x.status == StepStatus::Todo);
+            // That it is off comes last: it must not hide a problem that remains afterwards.
+            let first = left.clone().find(|x| x.name != "enabled").or_else(|| left.next());
+            if let Some(step) = first {
                 let code = if s.tools.iter().any(|t| t.name == step.name) {
                     ErrorCode::DependencyMissing
+                } else if step.name == "connection" {
+                    ErrorCode::Network
                 } else if step.name == "account" {
                     ErrorCode::AuthRequired
                 } else if step.name == "enabled" {

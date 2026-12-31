@@ -6,6 +6,8 @@ pub struct Iris;
 /// The end of an address whose content only the owner's key opens.
 const PRIVATE: &str = "#private";
 
+const HTREE: &str = "the official programs from https://github.com/mmalmi/hashtree/releases (both are in the archive), or cargo install hashtree-cli git-remote-htree";
+
 static D: Descriptor = Descriptor {
     id: "iris",
     name: "Iris Git / Hashtree",
@@ -19,9 +21,9 @@ static D: Descriptor = Descriptor {
     schemes: &["htree"],
     homepage: "https://git.iris.to",
     tools: &[
-        Tool::new("htree", "cargo install hashtree-cli").version(&["--version"], "0.5.0", "0.5.39"),
+        Tool::new("htree", HTREE).version(&["--version"], "0.5.0", "0.5.39"),
         // It has no option that prints its version.
-        Tool::new("git-remote-htree", "cargo install git-remote-htree").version(&[], "", "0.4.27"),
+        Tool::new("git-remote-htree", "installed together with htree").version(&[], "", "0.4.27"),
     ],
     token: None,
     limits: limits("depends on the Blossom servers that store the data"),
@@ -96,13 +98,28 @@ impl Provider for Iris {
             .collect())
     }
 
-    async fn create_identity(&self, ctx: &Ctx, _new: &NewIdentity) -> Result<LoginOutcome> {
-        refuse_second(&D, &self.identities(ctx).await?)?;
+    fn account_help(&self) -> Option<&'static str> {
+        Some(
+            "run `gm account create iris`, or `gm account import iris --from <file with an nsec key> --name <short name>` for an existing one",
+        )
+    }
+
+    async fn check_identity(&self, ctx: &Ctx, new: &NewIdentity, from: Option<&Path>) -> Result<()> {
+        let Some(from) = from else {
+            return refuse_second(&D, &self.identities(ctx).await?);
+        };
+        need_name(new)?;
+        key_file(from, "a file with an nsec key", has_nsec)
+    }
+
+    async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, None).await?;
         done(&D, "create the identity", tool_cmd(ctx, &D)?.arg("user")).await?;
         Ok(LoginOutcome::Done(self.auth_status(ctx).await?))
     }
 
     async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
+        self.check_identity(ctx, new, Some(from)).await?;
         let name = need_name(new)?;
         let before = self.identities(ctx).await?;
         let text = Secret::new(std::fs::read_to_string(from)?);
@@ -137,7 +154,13 @@ impl Provider for Iris {
         write_secret(to, &keys)
     }
 
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
+        check_repo_name(&r.name)?;
+        is_private(&D, r).map(drop)
+    }
+
     async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
         let (_, name) = check_repo_name(&r.name)?;
         let mark = if is_private(&D, r)? { PRIVATE } else { "" };
         let status = self.auth_status(ctx).await?;

@@ -170,18 +170,17 @@ impl Provider for GitHub {
             .collect())
     }
 
-    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+    fn check_create(&self, r: &CreateRepo) -> Result<()> {
         check_repo_name(&r.name)?;
-        let flag = match r.visibility {
-            Visibility::Private => "--private",
-            Visibility::Public => "--public",
-            v => {
-                return Err(GmError::new(
-                    ErrorCode::Unsupported,
-                    format!("GitHub has no {} repositories", v.as_str()),
-                )
-                .hint("use private or public"));
-            }
+        crate::is_private(&D, r).map(drop)
+    }
+
+    async fn create_repo(&self, ctx: &Ctx, r: &CreateRepo) -> Result<RepoInfo> {
+        self.check_create(r)?;
+        let flag = if crate::is_private(&D, r)? {
+            "--private"
+        } else {
+            "--public"
         };
         let mut args = vec!["repo", "create", &r.name, flag];
         if let Some(d) = &r.description {

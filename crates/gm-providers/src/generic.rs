@@ -193,7 +193,10 @@ static GITFLOW: Descriptor = Descriptor {
         Capability::Lfs => Feature::MOCK.note("if the server supports it; the website does not say"),
         _ => Feature::MOCK,
     },
-    notes: &["Only the landing page was available for checking."],
+    notes: &[
+        "On hold: on 2026-12-31 the website could not reach its own API while an account was being made, so nobody could get one. That is a problem of the connection or the server, not the end of the service.",
+        "Only the landing page was available for checking.",
+    ],
 };
 
 #[async_trait]
@@ -218,15 +221,17 @@ impl Provider for GitFlow {
         })
     }
 
+    fn check_login(&self, ctx: &Ctx, _with_token: bool) -> Result<()> {
+        need_account(ctx, &GITFLOW)
+    }
+
     async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
+        self.check_login(ctx, token.is_some())?;
         let help = GITFLOW.token.map_or("", |t| t.help);
         let token = token
             .filter(|t| !t.is_empty())
             .ok_or_else(|| GmError::new(ErrorCode::Usage, "a token is required").hint(help))?;
         let account = ctx.account(GITFLOW.id);
-        if account == "default" {
-            return Err(GmError::new(ErrorCode::Usage, "Git over HTTPS needs your user name").hint(help));
-        }
         ctx.secrets.set(&token_key(GITFLOW.id, &account), &token)?;
         Ok(LoginOutcome::Done(AuthStatus {
             authenticated: true,
