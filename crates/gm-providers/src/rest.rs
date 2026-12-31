@@ -69,7 +69,6 @@ const fn seen(c: Capability) -> Feature {
         _ => Feature::SERVICE,
     }
 }
-const READ: Feature = Feature::SERVICE.note("checked with public repositories");
 const NO_LFS_THERE: Feature = Feature::impossible("the service's documentation says that Git LFS is not supported");
 
 static GITGUD: Descriptor = Descriptor {
@@ -109,7 +108,7 @@ static GITMOAP: Descriptor = Descriptor {
     name: "Gitmoap",
     kind: Kind::Hosted,
     maturity: Maturity::Experimental,
-    evidence: Evidence::ToolRun,
+    evidence: Evidence::ServiceRoundTrip,
     default_enabled: false,
     public_only: false,
     permanent: false,
@@ -131,9 +130,9 @@ static GITMOAP: Descriptor = Descriptor {
         note: "the Free plan includes 5 GiB in total and 60 pushes per minute, according to the documentation",
     },
     features: |c| match c {
-        Capability::RepoInfo | Capability::Visibility | Capability::Clone | Capability::Fetch => READ,
         Capability::Lfs => NO_LFS_THERE,
-        _ => hosted(c),
+        Capability::PrivateRepos => Feature::MOCK,
+        _ => seen(c),
     },
     notes: &[
         "Repository names must include the group: GROUP/NAME.",

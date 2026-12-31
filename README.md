@@ -18,7 +18,7 @@ findings and checks. It uses the same code and settings, is installed separately
 ## Status
 
 Version 0.1. Every feature that the 17 providers allow is implemented. In December 2026 pushes, copies and
-restores were tested with real accounts at ten of them. What is left was tested with the real programs on an
+restores were tested with real accounts at eleven of them. What is left was tested with the real programs on an
 isolated computer, or only against substitutes.
 [docs/PROVIDERS.md](docs/PROVIDERS.md) lists for each feature whether it exists and, separately, how it was tested.
 

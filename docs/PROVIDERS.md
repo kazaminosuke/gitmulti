@@ -29,9 +29,9 @@ Two questions are answered separately: what gm can do, and how that was tested.
 
 | Implemented and checked with | Features |
 | --- | --- |
-| service | 139 |
+| service | 149 |
 | tool | 91 |
-| mock | 72 |
+| mock | 62 |
 | untested | 0 |
 
 ## Overview
@@ -40,7 +40,7 @@ Two questions are answered separately: what gm can do, and how that was tested.
 | --- | --- | --- | --- | --- | --- | --- |
 | `github` | [GitHub](https://github.com) | hosted | yes | stable | no | a round trip with the real service |
 | `gitgud` | [GitGud](https://gitgud.io) | hosted | yes | stable | no | a round trip with the real service |
-| `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | the real program or public API |
+| `gitmoap` | [Gitmoap](https://gitmoap.com) | hosted | no | experimental | no | a round trip with the real service |
 | `rebasely` | [Rebasely](https://rebasely.com) | hosted | no | experimental | no | a round trip with the real service |
 | `gitly` | [Gitly](https://gitly.org) | hosted | no | experimental | no | the source code |
 | `smolforge` | [SmolForge](https://forge.smol.ai) | hosted | no | experimental | no | a round trip with the real service |
@@ -64,7 +64,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `github` | service | mock | mock | service | - | - | - |
 | `gitgud` | service | mock | mock | service | - | - | - |
-| `gitmoap` | mock | mock | mock | mock | - | - | - |
+| `gitmoap` | service | mock | mock | service | - | - | - |
 | `rebasely` | service | mock | mock | service | - | - | - |
 | `gitly` | mock | mock | mock | mock | - | - | - |
 | `smolforge` | service | mock | mock | service | - | - | - |
@@ -84,7 +84,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `github` | service | service | service | service | service | service | service |
 | `gitgud` | service | service | service | service | service | service | service |
-| `gitmoap` | mock | mock | service | service | service | service | mock |
+| `gitmoap` | service | service | service | service | service | service | service |
 | `rebasely` | service | - | service | service | service | service | service |
 | `gitly` | - | mock | mock | mock | mock | mock | mock |
 | `smolforge` | service | service | service | service | service | service | service |
@@ -104,7 +104,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `github` | service | service | service | service | service | mock | service |
 | `gitgud` | service | service | service | service | service | mock | service |
-| `gitmoap` | mock | mock | mock | mock | mock | - | mock |
+| `gitmoap` | service | service | service | service | mock | - | service |
 | `rebasely` | service | service | service | service | service | - | service |
 | `gitly` | mock | mock | mock | mock | mock | mock | mock |
 | `smolforge` | service | service | service | service | service | mock | service |
@@ -159,7 +159,6 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - It refuses push options. It runs only pipelines in `.gitmoap/pipelines`, so a copy starts none of the original's jobs.
 - gm pushes to it like to any other target. Its own mirror fetches from the original, overwrites refs and deletes branches there, which gm's protection cannot prevent.
 - `logout`: removes the token from this computer; revoke it on the website too
-- `repo_info`, `visibility`, `clone`, `fetch`: checked with public repositories
 - `identity_create`, `identity_export`, `identity_import` impossible: the service keeps the account; it has no private key that could be created, moved or exported
 - `lfs` impossible: the service's documentation says that Git LFS is not supported
 
