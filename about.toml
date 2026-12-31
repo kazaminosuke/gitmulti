@@ -1,0 +1,14 @@
+# For `cargo about generate about.hbs -o THIRD-PARTY-LICENSES.md`, before a finished program is distributed.
+# A dependency that offers none of these licenses makes the command fail: look at its terms first.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true

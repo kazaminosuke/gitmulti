@@ -72,4 +72,10 @@ gmulti primary rebuild --from <BACKUP>           # copies a backup to a new, emp
 
 ## License
 
-MIT or Apache-2.0, at your option.
+Copyright (c) 2026 gmulti contributors. Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option (`MIT OR Apache-2.0`). Unless you state otherwise, a contribution that you submit is licensed the same way.
+
+The code was written with an AI model (see the commit messages). It was compared with the projects whose source code was
+read for it, and no copied code was found. The libraries that Cargo downloads have their own licenses. Whoever
+distributes a finished program has to include their texts: `cargo about generate about.hbs -o THIRD-PARTY-LICENSES.md`
+makes that file.
