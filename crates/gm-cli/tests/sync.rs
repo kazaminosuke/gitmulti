@@ -339,4 +339,16 @@ fn a_service_that_overwrites_another_copy_is_refused() {
     s.git(&["remote", "set-url", "origin", gerrit]);
     s.gm(&["backup", "add", "hub", "https://github.com/own/demo"])
         .fails(1, "rejected");
+    // A new primary must not write to the only copy that is left either.
+    s.git(&["remote", "set-url", "origin", "https://example.invalid/own/demo"]);
+    s.gm(&["backup", "add", "hub", "https://github.com/own/demo", "--allow-public"])
+        .ok();
+    s.git(&["remote", "set-url", "origin", gerrit]);
+    let v = s
+        .gm(&["primary", "rebuild", "--from", "hub", "--dry-run"])
+        .fails(1, "rejected");
+    assert!(
+        v["error"]["cause"].as_str().unwrap().contains("the backup hub"),
+        "{v:#}"
+    );
 }

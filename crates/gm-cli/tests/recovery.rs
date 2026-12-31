@@ -84,6 +84,53 @@ fn purged_content_cannot_return_in_another_commit() {
         .fails(5, "tainted_history");
 }
 
+/// Another program can bring the old history back to the primary, and an old backup still has it.
+#[test]
+fn purged_history_spreads_neither_from_the_primary_nor_from_a_backup() {
+    let (s, origin) = Sandbox::with_origin();
+    s.backup_key();
+    let old = s.bare("old.git");
+    let leaked = purge(&s, "customer-list-0815\n");
+    s.git(&["push", "-q", &old, &format!("{leaked}:refs/heads/main")]);
+    s.git(&["push", "-qf", "origin", &format!("{leaked}:refs/heads/main")]);
+    let fresh = s.bare("fresh.git");
+    s.gm(&["backup", "add", "fresh", &fresh]).ok();
+    s.gm(&["sync"]).fails(5, "tainted_history");
+    assert!(s.refs(&fresh).is_empty());
+
+    // An ordinary forced push would save the old history in a rescue ref.
+    let before = s.refs(&origin);
+    let id = plan(&s.gm(&["push", "--force"]).fails(4, "confirmation_required"));
+    s.gm(&["push", "--force", "--confirm", &id]).fails(5, "tainted_history");
+    assert_eq!(s.refs(&origin), before);
+
+    s.gm(&["backup", "add", "old", &old]).ok();
+    let new = s.bare("new.git");
+    s.git(&["remote", "set-url", "origin", &new]);
+    s.gm(&["primary", "rebuild", "--from", "old"])
+        .fails(5, "tainted_history");
+    assert!(s.refs(&new).is_empty());
+}
+
+/// Nobody scanned what other programs sent to the primary or to a backup.
+#[test]
+fn secrets_spread_neither_from_the_primary_nor_from_a_backup() {
+    let (s, _) = Sandbox::with_origin();
+    s.commit("key.txt", &format!("token = {}\n", fake_token()));
+    s.git(&["push", "-q", "origin", "main"]);
+    let mirror = s.bare("mirror.git");
+    s.gm(&["backup", "add", "mirror", &mirror]).ok();
+    s.gm(&["sync"]).fails(11, "partial_failure");
+    assert!(s.refs(&mirror).is_empty());
+
+    s.git(&["push", "-q", &mirror, "main"]);
+    let new = s.bare("new.git");
+    s.git(&["remote", "set-url", "origin", &new]);
+    s.gm(&["primary", "rebuild", "--from", "mirror"])
+        .fails(5, "secrets_detected");
+    assert!(s.refs(&new).is_empty());
+}
+
 #[test]
 fn a_damaged_purge_record_never_lifts_the_protection() {
     let (s, origin) = Sandbox::with_origin();
