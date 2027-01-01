@@ -18,7 +18,29 @@ pub const PRESETS: &[(u32, &str, &str)] = &[
     (0x6d5e0f, "イエロー", "Yellow"),
     (0x3b6939, "グリーン", "Green"),
     (0x5f6368, "グレー", "Grey"),
+    (0x000000, "ブラック", "Black"),
 ];
+
+/// Nearly grey, so that it has no hue that anybody chose.
+fn is_grey(hct: &Hct) -> bool {
+    hct.chroma() < 8.0
+}
+
+/// The circle that stands for a colour, and what is drawn on it. The roles of a colour without a
+/// hue are black or white, which would not say which one it is.
+pub fn sample(seed: u32, dark: bool) -> (Color, Color) {
+    let own = Color::from_rgb(seed);
+    if is_grey(&Hct::from_color(own)) {
+        let on = if Hct::from_color(own).tone() < 60.0 {
+            0xffffff
+        } else {
+            0x000000
+        };
+        return (own, Color::from_rgb(on));
+    }
+    let c = scheme(seed, dark);
+    (c.primary, c.on_primary)
+}
 
 /// What the desktop says about colours.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -51,8 +73,7 @@ pub fn seed(accent: Accent, desktop: Desktop) -> u32 {
 pub fn scheme(seed: u32, dark: bool) -> ColorScheme {
     let seed = Color::from_rgb(seed);
     let hct = Hct::from_color(seed);
-    // A colour that is nearly grey has no hue that anybody chose.
-    let grey = hct.chroma() < 8.0;
+    let grey = is_grey(&hct);
     let variant = if grey {
         SchemeVariant::Monochrome
     } else {
@@ -77,6 +98,15 @@ pub fn scheme(seed: u32, dark: bool) -> ColorScheme {
     c.surface_container = tone(9.0, 1.4);
     c.surface_container_high = tone(12.0, 1.5);
     c.surface_container_highest = tone(15.0, 1.7);
+    if grey && hct.tone() < 10.0 {
+        // Who chooses black wants a black window, which also lets the pixels of an OLED rest.
+        c.surface = tone(0.0, 1.0);
+        c.surface_dim = tone(0.0, 1.0);
+        c.surface_container_low = tone(4.0, 1.0);
+        c.surface_container = tone(6.0, 1.0);
+        c.surface_container_high = tone(10.0, 1.0);
+        c.surface_container_highest = tone(14.0, 1.0);
+    }
     c.surface_variant = c.surface_container_highest;
     c
 }
@@ -111,8 +141,8 @@ mod tests {
         for seed in PRESETS.iter().map(|p| p.0).chain([OWN]) {
             let c = scheme(seed, true);
             assert!(tone(c.surface) < 5.0, "{seed:06x}");
+            assert!(tone(c.surface_container_lowest) <= tone(c.surface), "{seed:06x}");
             let steps = [
-                c.surface_container_lowest,
                 c.surface,
                 c.surface_container_low,
                 c.surface_container,
@@ -125,7 +155,7 @@ mod tests {
 
     #[test]
     fn text_can_be_read_in_every_colour() {
-        for seed in PRESETS.iter().map(|p| p.0).chain([OWN, 0xffffff, 0x000000, 0xffff00]) {
+        for seed in PRESETS.iter().map(|p| p.0).chain([OWN, 0xffffff, 0xffff00]) {
             for dark in [false, true] {
                 let c = scheme(seed, dark);
                 for (on, under) in [
@@ -142,6 +172,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn black_is_black() {
+        let (black, white) = (Color::from_rgb(0x000000), Color::from_rgb(0xffffff));
+        assert_eq!(scheme(0x000000, true).surface, black);
+        assert_eq!(scheme(0x000000, false).primary, black);
+        for dark in [false, true] {
+            assert_eq!(sample(0x000000, dark), (black, white));
+            let c = scheme(0x000000, dark);
+            for (r, g, b) in [c.surface, c.surface_container_high, c.primary_container].map(|c| (c.r, c.g, c.b)) {
+                assert!((r - g).abs() < 0.01 && (g - b).abs() < 0.01, "a tint: {r} {g} {b}");
+            }
+        }
+        assert_ne!(scheme(0x5f6368, true).surface, black, "grey is another choice");
     }
 
     #[test]

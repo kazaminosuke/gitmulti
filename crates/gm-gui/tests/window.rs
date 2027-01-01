@@ -2,7 +2,7 @@
 
 mod common;
 
-use anti_webui::prelude::Role;
+use anti_webui::prelude::{Color, Role};
 use common::{Gui, isolated, service};
 use gm_core::secretstore::SecretStore;
 use gm_gui::app::{Form, Place};
@@ -695,6 +695,12 @@ fn the_colour_is_chosen_apart_from_the_theme() {
         g.open();
         g.go(Place::Settings);
         let own = anti_webui_md3e::color_scheme().primary;
+        let press = |g: &mut Gui, l: &str| {
+            let tree = g.tree();
+            let role = tree.nodes.iter().find(|n| n.label.as_deref() == Some(l)).unwrap().role;
+            g.touch(role, l);
+            g.settle();
+        };
         g.touch(Role::ToggleButton, "Purple");
         g.settle();
         let purple = anti_webui_md3e::color_scheme().primary;
@@ -706,6 +712,15 @@ fn the_colour_is_chosen_apart_from_the_theme() {
             kept(&g)
         );
         g.sees("#6750a4");
+        press(&mut g, "Dark");
+        g.touch(Role::ToggleButton, "Black");
+        g.settle();
+        assert_eq!(
+            anti_webui_md3e::color_scheme().surface,
+            Color::from_rgb(0x000000),
+            "really black"
+        );
+        press(&mut g, "Light");
         g.touch(Role::ToggleButton, "The colour of GitMulti");
         g.settle();
         assert_eq!(anti_webui_md3e::color_scheme().primary, own);

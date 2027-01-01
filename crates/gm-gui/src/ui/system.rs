@@ -196,7 +196,7 @@ pub fn doctor(app: App) -> Div {
 /// A round button in a colour that can be chosen.
 fn swatch(app: App, accent: Accent, seed: u32, name: &'static str) -> Div {
     let on = move || app.prefs.with(|p| p.accent == accent);
-    let colour = move || theme::scheme(seed, app.is_dark());
+    let colour = move || theme::sample(seed, app.is_dark());
     tooltip(
         div()
             .w(44.0)
@@ -208,11 +208,12 @@ fn swatch(app: App, accent: Accent, seed: u32, name: &'static str) -> Div {
             .cursor(CursorIcon::Pointer)
             .focusable()
             .dyn_style(move |s| {
-                let s = s.bg(colour().primary).text_color(colour().on_primary);
+                let (bg, on_it) = colour();
+                let s = s.bg(bg).text_color(on_it);
                 if on() {
                     s.border(3.0_f32).border_color(color_scheme().on_surface)
                 } else {
-                    s.border(1.0_f32).border_color(color_scheme().outline_variant)
+                    s.border(1.0_f32).border_color(color_scheme().outline)
                 }
             })
             .access(move |a| a.role(Role::ToggleButton).label(name).checked(on()))
