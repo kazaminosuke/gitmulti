@@ -21,6 +21,8 @@ pub struct Ctx {
     pub token_hosts: Vec<(String, String)>,
     /// Variables for the Git helpers of the enabled providers.
     pub tool_env: Vec<(String, String)>,
+    /// The SSH agent of this session, if one runs.
+    pub ssh_agent: Option<crate::agent::Agent>,
     /// Git settings of the enabled providers.
     pub git_config: Vec<(String, String)>,
     /// Hands tokens from the environment to the credential helper.
@@ -44,6 +46,7 @@ impl Ctx {
             non_interactive: true,
             token_hosts: vec![],
             tool_env: vec![],
+            ssh_agent: None,
             git_config: vec![],
             token_relay: None,
             watch: Default::default(),

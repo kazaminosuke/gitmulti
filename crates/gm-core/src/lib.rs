@@ -4,6 +4,7 @@
 //! `confirmation_required` together with the plan.
 
 pub mod accounts;
+pub mod agent;
 pub mod archive;
 pub mod backup;
 pub mod bundle_remote;
@@ -18,6 +19,7 @@ pub mod fsutil;
 pub mod git;
 pub mod http;
 pub mod journal;
+pub mod known;
 pub mod lfs;
 pub mod paths;
 pub mod policy;
@@ -30,6 +32,7 @@ pub mod remote_url;
 pub mod restore;
 pub mod retired;
 pub mod scan;
+pub mod sealed;
 pub mod secretstore;
 pub mod session;
 pub mod setup;

@@ -11,6 +11,7 @@ description = "Protected pushes, synchronisation, backups and scanning for GitMu
 [dependencies]
 age = "0.13.0"
 async-trait = "0.1.95"
+base64 = "0.23.1"
 bzip2 = "0.6.1"
 flate2 = "1.2.0"
 getrandom = "0.4.4"

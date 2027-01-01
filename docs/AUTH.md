@@ -41,12 +41,61 @@ GUIでは「アカウント」画面から同じ操作ができます。トー�
 ### Radicleの鍵のロック
 
 パスフレーズ付きの鍵は、SSHエージェントに読み込むまで署名に使えません。`gmulti provider setup radicle` の `key` の行が
-今の状態を示します。解除するには次のどちらかを使います。パスフレーズは `rad` に渡すだけで、保存しません。
+今の状態を示します。GUIではアカウント画面の「鍵のロックを解除」、CLIでは次のどちらかを使います。パスフレーズは `rad` に
+渡すだけで、保存しません。
 
 ```sh
 gmulti auth login radicle                       # rad の画面に進む
 gmulti auth login radicle --passphrase-stdin    # パスフレーズを標準入力から読む
 ```
+
+CLIとGUIは同じSSHエージェントを使います。アプリランチャーから起動したGUIには、端末の `SSH_AUTH_SOCK` が伝わりません。
+そのためGitMultiは、次の順に動いているエージェントを探します。鍵を持つものを優先し、本人のソケットだけを使います。
+
+1. 環境変数 `SSH_AUTH_SOCK`
+2. CLIが最後に見たエージェント
+3. `$XDG_RUNTIME_DIR` にある標準の場所(OpenSSH、GNOME)と `~/.ssh/agent/`
+4. GitMultiが以前に起動したもの(`$XDG_RUNTIME_DIR/gmulti/ssh-agent`)
+
+1つも見つからないときだけ、4の場所に1つ起動します。場所が決まっているので、増えることはありません。ログアウトするか
+再起動すると、鍵はもう一度ロックされます。
+
+### Radicleのノード
+
+ノードが動いていないと、変更はこのコンピューターに留まります。GUIのアカウント画面か、次のコマンドで操作します。
+
+```sh
+gmulti provider node radicle                                # 状態
+gmulti provider node radicle start                          # 鍵のパスフレーズを端末で尋ねる
+gmulti provider node radicle start --passphrase-stdin
+gmulti provider node radicle stop
+```
+
+ノードは鍵のファイルを自分で読むため、エージェントで解除済みでも、起動にはパスフレーズが必要です。
+
+### rcloneのストレージ
+
+GUIの「ストレージ」画面か `gmulti storage` で、追加、ログイン、暗号化、確認、削除ができます。設定はrclone自身のもの
+(`rclone config file` が示すファイル)をそのまま使い、ログインのページもrcloneが開きます。
+
+```sh
+gmulti storage kinds                            # 種類と、rcloneのサポートTier(1が最良)
+gmulti storage add usb local
+gmulti storage add mydrive drive --set client_id=<自分のID> --fields-stdin   # client_secret=... を標準入力から
+gmulti storage encrypt mydrive-crypt --on mydrive
+gmulti storage list
+```
+
+| 種類 | 内容を読める人 |
+| --- | --- |
+| 通常のリモート | ストレージの運営者と、そのアカウントを使える人 |
+| 暗号化リモート(crypt) | このコンピューターの設定か、その控えを持つ人だけ |
+
+非公開のリポジトリには、暗号化リモートを使ってください。
+
+**Google Driveには、自分のOAuthクライアントIDが必要です。** rcloneは、全利用者が共有するIDの廃止を告知しています。作り方は
+[rcloneの手順](https://rclone.org/drive/#making-your-own-client-id) にあり、GUIの追加画面にも要点があります。GitMultiは
+Google Cloudに何も作成・変更しません。公開状態が「テスト」のままだと、ログインは7日で切れます。
 
 ### SmolForge
 
@@ -75,11 +124,10 @@ credential helperを使い、GitMultiがGitを動かす間だけ、`forge.smol.a
 | 対象 | 方法 | なくした場合 |
 | --- | --- | --- |
 | GitMultiのバックアップ鍵 | `gmulti backup key export --to <file> --confirm-secret-export` | 暗号化ローカルバックアップを読めない |
-| rclone cryptのパスワード | `rclone config file` が示すファイルを保管 | クラウド上のBundleを読めない |
+| rclone cryptの鍵 | `gmulti account export rclone`(※)。GUIは「控えを書き出し」 | クラウド上のBundleを読めない |
 | Nostr(ngit) | `gmulti account export nostr`(※) | そのnpubでは二度と更新できない |
 | Radicle | `gmulti account export radicle`(※)とパスフレーズ | そのDIDのリポジトリを更新できない |
 | Hashtree(Iris)、Twigpine、Freenet | `gmulti account export <provider>`(※) | 同上 |
-| rclone | `gmulti account export rclone`(※) | 上の「rclone crypt」と同じ |
 | Keybase | `keybase paperkey` で紙の鍵を追加 | 全端末を失うと暗号化リポジトリを読めない |
 
 ※ どれも `--to <file> --confirm-secret-export` が必要です。
@@ -87,6 +135,15 @@ credential helperを使い、GitMultiがGitを動かす間だけ、`forge.smol.a
 ```sh
 gmulti account export nostr --to nostr-key.txt --confirm-secret-export
 gmulti account import nostr --from nostr-key.txt        # 新しい端末で
+```
+
+rcloneの控えには、すべてのストレージの設定とログインも入ります。`--passphrase-stdin`(GUIではパスフレーズの欄)を使うと、
+ageで暗号化したファイルになります。`age -d` でも開けます。パスフレーズはファイルとは別に保管してください。取り込みは
+足りないストレージだけを加え、同じ名前の既存の設定は変えません。控えのない鍵があると、`gmulti storage list` とGUIが知らせます。
+
+```sh
+gmulti account export rclone --to rclone-keys.age --confirm-secret-export --passphrase-stdin
+gmulti account import rclone --from rclone-keys.age --passphrase-stdin
 ```
 
 作成とインポートに必要な引数は、プロバイダーによって違います。

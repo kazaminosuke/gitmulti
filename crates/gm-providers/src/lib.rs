@@ -9,6 +9,7 @@ mod iris;
 mod keybase;
 mod nostr;
 mod radicle;
+pub mod rclone;
 mod rest;
 mod smolforge;
 mod storage;
@@ -136,7 +137,10 @@ fn failure(d: &Descriptor, what: &str, stderr: String) -> GmError {
     let lower = stderr.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|n| lower.contains(n));
     let locked = gm_core::git::key_is_locked(&stderr);
-    let code = if locked {
+    let wrong_phrase = has(&["invalid passphrase"]);
+    let code = if wrong_phrase {
+        ErrorCode::AuthFailed
+    } else if locked {
         ErrorCode::AuthRequired
     } else if gm_core::http::out_of_reach(&stderr) || has(&["timed out", "must be running"]) {
         // First, because a tool that reaches nobody often also says that it is not logged in.
@@ -163,6 +167,7 @@ fn failure(d: &Descriptor, what: &str, stderr: String) -> GmError {
         .cause(stderr)
         .target(d.id);
     match code {
+        ErrorCode::AuthFailed if wrong_phrase => e.hint("the passphrase is wrong; nothing was changed, so try again"),
         ErrorCode::AuthRequired if locked => e.hint(gm_core::git::KEY_LOCKED),
         ErrorCode::AuthRequired => e.hint(format!("`gm provider setup {}` shows what is missing", d.id)),
         // Many of these tools talk to a program on the same computer.

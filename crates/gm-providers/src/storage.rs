@@ -1,8 +1,10 @@
 //! File storage through rclone.
 
+use crate::rclone::{LoginState, Storage};
 use crate::*;
 use async_trait::async_trait;
 use gm_core::bundle_remote::{MANIFEST, Remote, SCHEME};
+use gm_core::sealed;
 use std::collections::BTreeMap;
 
 struct Bundles(&'static Descriptor);
@@ -21,27 +23,27 @@ const TOOL: Tool = Tool::new("rclone", "pacman -S rclone, or https://rclone.org/
 /// Both keep whole repositories as files, with the same code.
 const fn feature(c: Capability) -> Feature {
     match c {
-        Capability::IdentityCreate => {
-            Feature::MOCK.note("starts `rclone config`, where you create the storage and a crypt remote on top of it")
-        }
+        Capability::IdentityCreate => Feature::MOCK.note(
+            "starts `rclone config`. `gm storage add` and `gm storage encrypt` do the same step by step, and so does the window",
+        ),
         Capability::Login => Feature::MOCK.note(
-            "starts `rclone config`, or `rclone config reconnect` for the remote that `gm account use` chose",
+            "starts `rclone config`, or `rclone config reconnect` for the remote that `gm account use` chose. `gm storage connect` needs only a browser",
         ),
         Capability::Logout => Feature::MOCK.note(
             "`rclone config disconnect` for the remote that `gm account use` chose; only some services can do it, and the settings stay",
         ),
         Capability::Identities => Feature::TOOL.note("the configured rclone remotes"),
         Capability::IdentityExport => {
-            Feature::TOOL.note("copies rclone.conf, without which nobody can read a crypt remote")
+            Feature::TOOL.note("copies rclone.conf, without which nobody can read a crypt remote. With a passphrase the file is encrypted in the format of age")
         }
-        Capability::IdentityImport => Feature::TOOL.note("only when this computer has no rclone.conf yet"),
+        Capability::IdentityImport => Feature::TOOL.note("adds the remotes that this computer does not have, and changes no other"),
         Capability::RepoList => Feature::TOOL.note("looks up to four directories deep"),
         Capability::PrivateRepos => Feature::TOOL.note("only a crypt remote counts as private"),
         _ => Feature::TOOL,
     }
 }
 
-static RCLONE: Descriptor = Descriptor {
+pub(crate) static RCLONE: Descriptor = Descriptor {
     id: "rclone",
     name: "rclone storage (crypt)",
     kind: Kind::Storage,
@@ -64,7 +66,8 @@ static RCLONE: Descriptor = Descriptor {
     notes: &[
         "Tested with a crypt remote on a local directory.",
         "URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.",
-        "Back up rclone.conf separately with `gm account export rclone --to <file> --confirm-secret-export`: its passwords are the only way to read the data.",
+        "Back up rclone.conf separately with `gm account export rclone --to <file> --confirm-secret-export --passphrase-stdin`: its passwords are the only way to read the data.",
+        "Google Drive needs a client ID of your own, because rclone retires the one that all its users share. See https://rclone.org/drive/#making-your-own-client-id",
     ],
 };
 
@@ -102,7 +105,7 @@ static FILEBASE: Descriptor = Descriptor {
     ],
 };
 
-fn rclone(ctx: &Ctx) -> Result<Cmd> {
+pub(crate) fn rclone(ctx: &Ctx) -> Result<Cmd> {
     Ok(program(ctx, &RCLONE, "rclone")?.env("RCLONE_ASK_PASSWORD", "false"))
 }
 
@@ -276,38 +279,52 @@ impl Provider for Bundles {
             .collect())
     }
 
-    async fn export_identity(&self, ctx: &Ctx, to: &Path, _phrase: Option<&Secret>) -> Result<()> {
+    async fn export_identity(&self, ctx: &Ctx, to: &Path, phrase: Option<&Secret>) -> Result<()> {
         let conf = std::fs::read(config_file(ctx).await?)
             .map_err(|e| GmError::new(ErrorCode::NotFound, "rclone has no settings yet").cause(e))?;
-        write_secret(to, &conf)
+        write_secret(to, &crate::rclone::export_bytes(conf, phrase)?)
+    }
+
+    async fn exported(&self, ctx: &Ctx) -> Result<()> {
+        crate::rclone::note_export(ctx).await
     }
 
     fn account_help(&self) -> Option<&'static str> {
         Some(
-            "run `rclone config` and make a remote for the storage, and then a remote of the type crypt on top of it. For settings from another computer: `gm account import rclone --from <rclone.conf>`",
+            "run `gm storage add <name> <type>` for the storage, and then `gm storage encrypt <new name> --on <name>`. For settings from another computer: `gm account import rclone --from <file>`",
         )
     }
 
-    async fn check_identity(&self, ctx: &Ctx, _new: &NewIdentity, from: Option<&Path>) -> Result<()> {
+    async fn check_identity(&self, _ctx: &Ctx, _new: &NewIdentity, from: Option<&Path>) -> Result<()> {
         let Some(from) = from else { return Ok(()) };
-        let to = config_file(ctx).await?;
-        if to.exists() {
-            return Err(
-                GmError::new(ErrorCode::Rejected, "this computer already has rclone settings")
-                    .target(to.display().to_string())
-                    .hint("they were not changed; copy the missing sections by hand"),
-            );
-        }
         // An encrypted file has no readable sections, but says so in its first lines.
         key_file(from, "an rclone.conf", |c| {
-            c.contains(&b'[') || c.starts_with(b"# Encrypted rclone configuration")
+            sealed::is_sealed(c) || c.contains(&b'[') || c.starts_with(b"# Encrypted rclone configuration")
         })
     }
 
     async fn import_identity(&self, ctx: &Ctx, from: &Path, new: &NewIdentity) -> Result<LoginOutcome> {
         self.check_identity(ctx, new, Some(from)).await?;
+        let mut conf = std::fs::read(from)?;
+        if sealed::is_sealed(&conf) {
+            let phrase = new.passphrase.as_ref().ok_or_else(|| {
+                GmError::new(ErrorCode::Usage, "a passphrase protects this file")
+                    .hint("enter the passphrase of the export, or add --passphrase-stdin")
+            })?;
+            conf = sealed::open(&conf, phrase)?;
+        }
         let to = config_file(ctx).await?;
-        let conf = std::fs::read(from)?;
+        if to.exists() {
+            let done = crate::rclone::merge(ctx, &conf).await?;
+            let names = |l: &[String]| if l.is_empty() { "-".into() } else { l.join(", ") };
+            let mut status = self.auth_status(ctx).await?;
+            status.detail = Some(format!(
+                "added: {}. Not changed, because the name exists already: {}",
+                names(&done.added),
+                names(&done.skipped)
+            ));
+            return Ok(LoginOutcome::Done(status));
+        }
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -329,7 +346,7 @@ impl Provider for Bundles {
                 "only a crypt remote keeps the data private",
             )
             .target(&r.name)
-            .hint("create a crypt remote on top of this one with `rclone config`, and use that"));
+            .hint("create a crypt remote on top of this one with `gm storage encrypt`, and use that"));
         }
         if !remote.is_empty().await? {
             return Err(GmError::new(ErrorCode::Rejected, "this directory already has files").target(&r.name));
@@ -399,14 +416,49 @@ impl Provider for Bundles {
             .filter(|(n, c)| c.kind == "crypt" && (self.0.id != "filebase" || on_s3(&all, n)))
             .map(|(n, _)| n.as_str())
             .collect();
-        Ok(vec![if crypt.is_empty() {
-            Step::todo(
+        if crypt.is_empty() {
+            return Ok(vec![Step::todo(
                 "crypt remote",
                 "no encrypted remote is configured",
-                "run `rclone config`: create the storage, then a remote of type crypt on top of it",
-            )
-        } else {
-            Step::ok("crypt remote", crypt.join(", "))
-        }])
+                "run `gm storage add <name> <type>` for the storage, then `gm storage encrypt <new name> --on <name>`",
+            )]);
+        }
+        let mut steps = vec![Step::ok("crypt remote", crypt.join(", "))];
+        if self.0.id == "filebase" {
+            return Ok(steps);
+        }
+        let list = crate::rclone::storages(ctx).await?;
+        let names =
+            |f: fn(&Storage) -> bool| -> Vec<&str> { list.iter().filter(|s| f(s)).map(|s| s.name.as_str()).collect() };
+        let unsaved = names(|s| s.keys_saved == Some(false));
+        if !unsaved.is_empty() {
+            steps.push(Step::note(
+                "key copy",
+                format!("nobody saved the keys of {} yet; without them the stored data is lost", unsaved.join(", ")),
+                "run `gm account export rclone --to <file> --confirm-secret-export --passphrase-stdin`, and keep the file on another device",
+            ));
+        }
+        for name in names(|s| s.login == LoginState::Missing) {
+            steps.push(Step::todo(
+                "storage login",
+                format!("nobody is logged in to {name}"),
+                format!("run `gm storage connect {name}`"),
+            ));
+        }
+        let shared = names(|s| s.shared_client);
+        if !shared.is_empty() {
+            steps.push(Step::note(
+                "client ID",
+                format!(
+                    "{} uses the client ID of rclone, which is being retired",
+                    shared.join(", ")
+                ),
+                format!(
+                    "make one of your own as {} describes, and add the storage with it",
+                    crate::rclone::DRIVE_GUIDE
+                ),
+            ));
+        }
+        Ok(steps)
     }
 }

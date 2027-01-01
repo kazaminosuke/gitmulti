@@ -48,7 +48,9 @@ pub fn named(text: &str) -> String {
     if program() == "gm" {
         return text.to_owned();
     }
-    text.replace("`gm ", "`gmulti ").replace("\n  gm ", "\n  gmulti ")
+    text.replace("`gm ", "`gmulti ")
+        .replace("\n  gm ", "\n  gmulti ")
+        .replace("\" | gm ", "\" | gmulti ")
 }
 
 fn rename(v: &mut Value) {

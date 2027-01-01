@@ -133,6 +133,9 @@ pub enum Command {
     /// Show, enable and check providers
     #[command(subcommand)]
     Provider(ProviderCommand),
+    /// Add, encrypt and check the storage that rclone keeps backups on
+    #[command(subcommand)]
+    Storage(StorageCommand),
     /// Manage backup targets and encrypted local backups
     #[command(subcommand)]
     Backup(BackupCommand),
@@ -473,6 +476,23 @@ pub enum RepoCommand {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// List the repositories on this computer that gm works with. The window shows the same list
+    Known,
+    /// Add repositories on this computer to the list
+    Register {
+        /// Default: the current directory
+        paths: Vec<PathBuf>,
+    },
+    /// Take a repository off the list. Nothing in it changes
+    Forget { path: PathBuf },
+    /// Look for repositories below a directory
+    Discover {
+        /// Default: your home directory
+        directory: Option<PathBuf>,
+        /// Add those that gm has already used to the list
+        #[arg(long)]
+        register: bool,
+    },
     /// Show visibility, size and default branch
     Info {
         /// NAME, OWNER/NAME, a remote, or a URL (default: the primary remote)
@@ -528,6 +548,78 @@ pub enum ProviderCommand {
     },
     /// Like `setup --online` for one provider, but fails when something is missing
     Check { provider: String },
+    /// Show, start or stop the program that connects this computer to a network such as Radicle
+    Node {
+        provider: String,
+        #[arg(value_enum, default_value_t = NodeAction::Status)]
+        action: NodeAction,
+        /// Read the passphrase of the key from standard input
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum NodeAction {
+    Status,
+    Start,
+    Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageCommand {
+    /// List the configured storage, with what is encrypted and which logins are missing
+    List,
+    /// List the storage types of the installed rclone with their support tier
+    Kinds {
+        /// Only this type, with its fields
+        name: Option<String>,
+    },
+    /// Add a storage. rclone opens the browser for a login
+    #[command(
+        after_help = "Examples:\n  gm storage add usb local\n  gm storage add mydrive drive --set client_id=<your ID> --set scope=drive.file\n  \
+printf 'pass=%s\\n' \"$PASSWORD\" | gm storage add nas sftp --set host=nas.local --set user=me --fields-stdin"
+    )]
+    Add {
+        /// A new name, for example mydrive
+        name: String,
+        /// The type, as `gm storage kinds` prints it
+        kind: String,
+        /// A field that is no secret
+        #[arg(long = "set", value_name = "FIELD=VALUE")]
+        set: Vec<String>,
+        /// Read more fields, such as passwords, as lines `field=value` from standard input
+        #[arg(long)]
+        fields_stdin: bool,
+        /// Use the client ID that all users of rclone share for Google Drive. It is being retired
+        #[arg(long)]
+        shared_client: bool,
+    },
+    /// Put an encrypted remote (crypt) on top of a storage. Use this one for private repositories
+    Encrypt {
+        /// A new name for the encrypted remote
+        name: String,
+        /// The storage that keeps the encrypted files
+        #[arg(long, value_name = "STORAGE")]
+        on: String,
+        /// Directory of the encrypted files. For a storage of type local a complete path
+        #[arg(long, default_value = "gitmulti")]
+        dir: String,
+        /// Read a password of your own from standard input. Otherwise gm makes a random one
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Log in to a storage again with the browser
+    Connect { name: String },
+    /// Check whether a storage can be read
+    Check { name: String },
+    /// Remove the settings of a storage. Stored files stay, but an encrypted one loses its keys
+    Remove {
+        name: String,
+        /// Repeat the name to confirm
+        #[arg(long, value_name = "NAME")]
+        confirm: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

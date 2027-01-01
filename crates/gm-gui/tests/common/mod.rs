@@ -4,8 +4,8 @@
 
 use anti_webui::core::Ui;
 use anti_webui::core::access::{AccessAction, AccessNode, AccessTree, perform, snapshot};
-use anti_webui::core::event::{ImeUpdate, WindowEvent};
-use anti_webui::core::geometry::{Scale, SizeI};
+use anti_webui::core::event::{DragAction, ImeUpdate, Modifiers, WindowEvent};
+use anti_webui::core::geometry::{PointF, Scale, SizeI};
 use anti_webui::prelude::*;
 use gm_core::paths::Paths;
 use gm_core::secretstore::{MemoryStore, SecretStore};
@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ROOT: &str = "GM_GUI_TEST_ROOT";
+/// The substitute for rclone that the tests of the command line use. It needs Python.
+const RCLONE: &str = include_str!("../../../gm-cli/tests/common/rclone.py");
+/// The substitute for rad. It opens a real key with the real `ssh-add`.
+const RAD: &str = include_str!("../../../gm-cli/tests/common/rad.sh");
 
 /// The only programs of the system that a test can start.
 const PROGRAMS: &[&str] = &[
@@ -57,6 +61,9 @@ pub fn isolated(name: &str, body: impl FnOnce(Gui)) {
     for d in ["home/.config", "bin", "work"] {
         fs::create_dir_all(root.join(d)).unwrap();
     }
+    let run = root.join("run");
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
     for p in PROGRAMS {
         symlink(Path::new("/usr/bin").join(p), root.join("bin").join(p)).unwrap();
     }
@@ -66,7 +73,8 @@ pub fn isolated(name: &str, body: impl FnOnce(Gui)) {
     )
     .unwrap();
     let home = |p: &str| root.join("home").join(p);
-    let out = Command::new(std::env::current_exe().unwrap())
+    let mut test = Command::new(std::env::current_exe().unwrap());
+    let out = test
         .args(["--exact", name, "--nocapture"])
         .current_dir(root.join("work"))
         .env_clear()
@@ -77,6 +85,7 @@ pub fn isolated(name: &str, body: impl FnOnce(Gui)) {
         .env("XDG_STATE_HOME", home(".local/state"))
         .env("XDG_DATA_HOME", home(".local/share"))
         .env("XDG_CACHE_HOME", home(".cache"))
+        .env("XDG_RUNTIME_DIR", &run)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CEILING_DIRECTORIES", root)
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
@@ -85,8 +94,18 @@ pub fn isolated(name: &str, body: impl FnOnce(Gui)) {
         .env("ALL_PROXY", "http://127.0.0.1:9")
         .env("no_proxy", "127.0.0.1,localhost")
         .env("LANG", "C.UTF-8")
+        .envs(
+            ["GM_GUI_PICTURES", "GM_GUI_ONLY"]
+                .iter()
+                .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
         .output()
         .unwrap();
+    // An SSH agent outlives the window on purpose. The path of the test is in its command line.
+    let _ = Command::new("pkill")
+        .arg("-f")
+        .arg(format!("ssh-agent -a {}", run.display()))
+        .status();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && text.contains("1 passed"),
@@ -171,15 +190,8 @@ impl Gui {
 
     /// Waits until nothing runs any more.
     pub fn settle(&mut self) {
-        for _ in 0..4 {
-            let late = self.ui().wait_for_images(Duration::from_secs(40));
-            let busy = self
-                .app()
-                .jobs
-                .with_untracked(|j| j.iter().map(|j| j.label.clone()).collect::<Vec<_>>());
-            assert!(!late || busy.is_empty(), "still running: {busy:?}");
-            self.frame();
-        }
+        let app = self.app();
+        settle(self.ui(), app);
     }
 
     pub fn go(&mut self, place: Place) {
@@ -200,6 +212,7 @@ impl Gui {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n")
+            .replace('\u{200b}', "")
     }
 
     #[track_caller]
@@ -262,9 +275,7 @@ impl Gui {
     }
 
     pub fn tool(&self, name: &str, script: &str) {
-        let p = self.path("bin").join(name);
-        fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        self.program(name, &format!("#!/bin/sh\n{script}\n"));
     }
 
     pub fn settings(&self, toml: &str) {
@@ -308,6 +319,155 @@ impl Gui {
         self.git("work", &["push", "-q", "-u", "origin", "main"]);
         oid
     }
+}
+
+/// Lets everything that runs finish, and shows it. The clock of the animations runs ahead.
+pub fn settle(ui: &mut Ui, app: App) {
+    for _ in 0..4 {
+        let late = ui.wait_for_images(Duration::from_secs(40));
+        let busy = app
+            .jobs
+            .with_untracked(|j| j.iter().map(|j| j.label.clone()).collect::<Vec<_>>());
+        assert!(!late || busy.is_empty(), "still running: {busy:?}");
+        // Longer than every animation, so that a dialog that closes is gone.
+        let now = Instant::now();
+        for step in [0, 200, 1000, 3000] {
+            let now = now + Duration::from_millis(step);
+            ui.animate(now);
+            ui.update();
+            ui.paint(now);
+        }
+    }
+}
+
+impl Gui {
+    pub fn rclone(&self) {
+        symlink("/usr/bin/python3", self.path("bin/python3")).unwrap();
+        self.program("rclone", RCLONE);
+    }
+
+    /// A key that `open-sesame` opens, a node that is stopped, and no SSH agent.
+    pub fn radicle(&self) {
+        for p in ["ssh-add", "ssh-agent", "ssh-keygen"] {
+            symlink(Path::new("/usr/bin").join(p), self.path("bin").join(p)).unwrap();
+        }
+        self.program("rad", RAD);
+        self.tool("git-remote-rad", "echo git-remote-rad 1.12.0");
+        fs::create_dir_all(self.path("home/.radicle/keys")).unwrap();
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "open-sesame", "-C", "", "-f"])
+            .arg(self.path("home/.radicle/keys/radicle"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    fn program(&self, name: &str, text: &str) {
+        let p = self.path("bin").join(name);
+        fs::write(&p, text).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Presses a button of a dialog or page whose work waits for something outside.
+    #[track_caller]
+    pub fn press_until(&mut self, label: &str, text: &str) {
+        self.touch(Role::Button, label);
+        let begin = Instant::now();
+        while !self.words().contains(text) {
+            assert!(
+                begin.elapsed().as_secs() < 30,
+                "{text:?} did not come:\n{}",
+                self.words()
+            );
+            self.ui().wait_for_images(Duration::from_millis(50));
+            self.frame();
+        }
+    }
+
+    /// Drops files of another program on the middle of the window.
+    pub fn drop_files(&mut self, paths: &[PathBuf]) {
+        let position = PointF::new(self.size.0 as f32 / 2.0, self.size.1 as f32 / 2.0);
+        let modifiers = Modifiers::default();
+        let uris: String = paths.iter().map(|p| format!("file://{}\r\n", p.display())).collect();
+        for event in [
+            WindowEvent::DragEntered {
+                position,
+                mimes: vec!["text/uri-list".into()],
+                modifiers,
+            },
+            WindowEvent::DragMoved { position, modifiers },
+            WindowEvent::DragDropped {
+                position,
+                action: DragAction::Copy,
+            },
+            WindowEvent::DropData {
+                mime: "text/uri-list".into(),
+                bytes: uris.into_bytes(),
+            },
+        ] {
+            self.ui().handle_event(event);
+            self.ui().update();
+        }
+        self.settle();
+    }
+
+    /// Somebody looked at another window, and comes back.
+    pub fn refocus(&mut self) {
+        for on in [false, true] {
+            self.ui().handle_event(WindowEvent::Focused(on));
+            self.ui().update();
+        }
+        self.settle();
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.size = (w, h);
+        self.ui().handle_event(WindowEvent::Resized {
+            size: SizeI::new(w, h),
+            scale: Scale::ONE,
+        });
+        self.settle();
+    }
+}
+
+/// Something to see on every page.
+pub fn demo(g: &Gui) {
+    g.rclone();
+    g.radicle();
+    g.settings(
+        "[providers.radicle]\nenabled = true\n[providers.rclone]\nenabled = true\n[providers.github]\nenabled = true\n",
+    );
+    g.repository();
+    let conf = r#"{"drive":{"type":"drive","token":"x"},"drive-crypt":{"type":"crypt","remote":"drive:gitmulti","password":"x"},
+      "usb":{"type":"local"},"work-onedrive":{"type":"onedrive"}}"#;
+    fs::create_dir_all(g.path("home/.config/rclone")).unwrap();
+    fs::write(g.path("home/.config/rclone/rclone.conf"), conf).unwrap();
+    let far = g.path("far.git").display().to_string();
+    let gm = g.path("work/.git/gm");
+    fs::create_dir_all(&gm).unwrap();
+    fs::write(
+        gm.join("config.toml"),
+        format!(
+            "version = 1\n[[backups]]\nname = \"far\"\nprovider = \"git\"\nurl = \"{far}\"\n[[backups]]\nname = \"drive\"\nprovider = \"rclone\"\nurl = \"rclone-bundle://drive-crypt/work\"\n"
+        ),
+    )
+    .unwrap();
+    let paths = Paths::from_env().unwrap();
+    for name in [
+        "home/develop/website",
+        "home/develop/設計ノート",
+        "home/develop/a-repository-with-a-rather-long-name",
+    ] {
+        fs::create_dir_all(g.path(name)).unwrap();
+        g.git(name, &["init", "-q"]);
+        gm_core::known::add(&paths, &[g.path(name)]).unwrap();
+    }
+    gm_core::known::add(&paths, &[g.path("work")]).unwrap();
+    fs::write(
+        paths.config.join("gui.toml"),
+        format!("version = 1\ncurrent = \"{}\"\n", g.path("work").display()),
+    )
+    .unwrap();
 }
 
 /// A service on this computer that writes down what it was asked.

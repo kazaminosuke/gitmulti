@@ -97,6 +97,9 @@ case "$1" in
 esac
 "#;
 
+/// Imitates how the real rclone sets up storage.
+pub const FAKE_RCLONE_SETUP: &str = include_str!("rclone.py");
+
 /// Imitates the git-lfs commands that gm uses, for directories instead of servers.
 const FAKE_GIT_LFS: &str = r#"#!/bin/sh
 store=$(git rev-parse --path-format=absolute --git-common-dir)/lfs/objects
@@ -115,7 +118,27 @@ case "$1" in
 esac
 "#;
 
+/// Ends the SSH agents that gm started in a sandbox.
+pub struct NoAgentLeft(String);
+
+impl Drop for NoAgentLeft {
+    fn drop(&mut self) {
+        // The path of the sandbox is in their command line, and in no other process.
+        let _ = Command::new("pkill").args(["-f", &self.0]).status();
+    }
+}
+
 impl Sandbox {
+    /// A runtime directory, as a session has one. gm starts an SSH agent there when it needs one.
+    pub fn with_session(&mut self) -> NoAgentLeft {
+        let run = self.path("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        self.env
+            .push(("XDG_RUNTIME_DIR".into(), run.to_string_lossy().into_owned()));
+        NoAgentLeft(format!("ssh-agent -a {}", run.display()))
+    }
+
     /// Puts git-lfs on the PATH and commits a file as `git lfs track` would do it.
     pub fn commit_lfs(&self, file: &str, content: &[u8]) -> String {
         use sha2::Digest;

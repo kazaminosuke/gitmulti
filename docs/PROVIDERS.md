@@ -30,8 +30,8 @@ Two questions are answered separately: what gm can do, and how that was tested.
 | Implemented and checked with | Features |
 | --- | --- |
 | service | 149 |
-| tool | 91 |
-| mock | 62 |
+| tool | 92 |
+| mock | 61 |
 | untested | 0 |
 
 ## Overview
@@ -70,7 +70,7 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 | `smolforge` | service | mock | mock | service | - | - | - |
 | `tangled` | service | mock | mock | service | - | - | - |
 | `nostr` | tool | mock | tool | tool | tool | tool | tool |
-| `radicle` | tool | mock | - | tool | tool | tool | tool |
+| `radicle` | tool | tool | - | tool | tool | tool | tool |
 | `twigpine` | service | mock | - | service | tool | tool | tool |
 | `iris` | tool | - | - | tool | tool | tool | tool |
 | `freenet` | tool | - | - | tool | tool | tool | tool |
@@ -246,8 +246,8 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - A push URL needs your node ID: rad://<repository>/<node>. `gmulti repo create` prints it.
 - Private repositories are refused: an attacker can pose as an allowed node and fetch them. See https://radicle.dev/2026/09/23/disclosure-of-vulnerability-in-network-protocol
 - A push alone stays on this computer. gm then seeds the repository, announces it and counts the other nodes that report the present state.
-- `login`: starts `rad auth`, which unlocks the key or creates the first identity
-- `clone`, `fetch`, `restore`: a repository that is not on this computer yet needs a running node (`rad node start`)
+- `login`: starts `rad auth`, which unlocks the key or creates the first identity. The key stays open in the SSH agent that the command and the window share
+- `clone`, `fetch`, `restore`: a repository that is not on this computer yet needs a running node (`gmulti provider node radicle start`)
 - `logout` impossible: there is no session to end: the key is the identity, and removing it would destroy the account
 - `private_repos` impossible: Radicle's developers advise against private repositories until a vulnerability in the network protocol is fixed; no fixed release exists yet
 - `lfs` impossible: Git LFS needs an HTTPS, SSH or file server next to the repository, and this network carries only Git objects
@@ -322,13 +322,14 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Limits: depends on the storage behind the rclone remote
 - Tested with a crypt remote on a local directory.
 - URL: rclone-bundle://<rclone remote>/<path>. Only remotes of type crypt count as private.
-- Back up rclone.conf separately with `gmulti account export rclone --to <file> --confirm-secret-export`: its passwords are the only way to read the data.
-- `login`: starts `rclone config`, or `rclone config reconnect` for the remote that `gmulti account use` chose
+- Back up rclone.conf separately with `gmulti account export rclone --to <file> --confirm-secret-export --passphrase-stdin`: its passwords are the only way to read the data.
+- Google Drive needs a client ID of your own, because rclone retires the one that all its users share. See https://rclone.org/drive/#making-your-own-client-id
+- `login`: starts `rclone config`, or `rclone config reconnect` for the remote that `gmulti account use` chose. `gmulti storage connect` needs only a browser
 - `logout`: `rclone config disconnect` for the remote that `gmulti account use` chose; only some services can do it, and the settings stay
 - `identities`: the configured rclone remotes
-- `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
-- `identity_export`: copies rclone.conf, without which nobody can read a crypt remote
-- `identity_import`: only when this computer has no rclone.conf yet
+- `identity_create`: starts `rclone config`. `gmulti storage add` and `gmulti storage encrypt` do the same step by step, and so does the window
+- `identity_export`: copies rclone.conf, without which nobody can read a crypt remote. With a passphrase the file is encrypted in the format of age
+- `identity_import`: adds the remotes that this computer does not have, and changes no other
 - `repo_list`: looks up to four directories deep
 - `branch_delete`: older bundles keep the branch until they are replaced
 - `private_repos`: only a crypt remote counts as private
@@ -343,9 +344,9 @@ A cell says how an implemented feature was checked. `-` means impossible; `parti
 - Tested with rclone's S3 client against an S3 server on this computer, not with Filebase.
 - `login`: starts `rclone config`, where you enter the S3 keys
 - `identities`: the configured rclone remotes
-- `identity_create`: starts `rclone config`, where you create the storage and a crypt remote on top of it
-- `identity_export`: copies rclone.conf, without which nobody can read a crypt remote
-- `identity_import`: only when this computer has no rclone.conf yet
+- `identity_create`: starts `rclone config`. `gmulti storage add` and `gmulti storage encrypt` do the same step by step, and so does the window
+- `identity_export`: copies rclone.conf, without which nobody can read a crypt remote. With a passphrase the file is encrypted in the format of age
+- `identity_import`: adds the remotes that this computer does not have, and changes no other
 - `repo_list`: looks into crypt remotes on top of S3 storage
 - `branch_delete`: older bundles keep the branch until they are replaced
 - `private_repos`: only a crypt remote counts as private

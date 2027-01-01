@@ -2,10 +2,14 @@
 
 use super::kit::*;
 use crate::app::{App, Form, Place};
-use crate::prefs::{Language, Theme};
+use crate::desktop;
+use crate::prefs::{Accent, Language, Theme, parse_colour};
+use crate::theme;
 use anti_webui::core::prelude::*;
 use anti_webui_md3e::components::*;
-use anti_webui_md3e::icons;
+use anti_webui_md3e::dynamic::Hct;
+use anti_webui_md3e::typography::TextStyle;
+use anti_webui_md3e::{color_scheme, icons};
 use gm_core::backup;
 use gm_core::doctor::Check;
 
@@ -23,7 +27,7 @@ pub fn first_steps(app: App) -> impl IntoView {
                 .filter_map(|r| r.account.as_ref())
                 .any(|a| a.setup.enabled && a.setup.authenticated == Some(true))
         });
-        let repo = app.prefs.with(|p| !p.repositories.is_empty());
+        let repo = app.known.with(|k| !k.is_empty());
         let line = |ok: Option<bool>, name: &str, detail: &str, button: Option<Div>| {
             let tone = match ok {
                 Some(true) => Mood::Good,
@@ -59,8 +63,8 @@ pub fn first_steps(app: App) -> impl IntoView {
                     Some(login),
                     app.t("サービスへのログイン", "Login to a service"),
                     app.t(
-                        "下の一覧からサービスを選びます。",
-                        "Choose a service from the list below.",
+                        "アカウント画面の一覧からサービスを選びます。",
+                        "Choose a service from the list of accounts.",
                     ),
                     None,
                 ))
@@ -98,10 +102,31 @@ fn check_name(app: App, name: &str) -> String {
             .backend
             .registry
             .get(id)
-            .map_or_else(|_| id.to_owned(), |p| p.descriptor().name.to_owned()),
+            .map_or_else(|_| id.to_owned(), |p| app.core(p.descriptor().name)),
         Some(("backup", target)) => format!("{} {target}", app.t("バックアップ先", "Backup")),
         _ => app.step(name),
     }
+}
+
+/// The page where a check can be solved. What is fine needs none.
+fn way(app: App, name: &str) -> Option<Div> {
+    let fine = app.checks.with_untracked(|all| {
+        let mut all = all.iter().flat_map(|a| a.iter());
+        all.any(|c| c.name == name && c.status == "ok")
+    });
+    if fine {
+        return None;
+    }
+    let (label, place) = match name.split_once(' ') {
+        Some(("provider", id)) => {
+            let id = app.backend.registry.get(id).ok()?.descriptor().id;
+            (app.t("アカウントを開く", "Open the account"), Place::Account(id))
+        }
+        Some(("backup", _)) => (app.t("バックアップを開く", "Open the backups"), Place::Backups),
+        _ if name == "local backup key" => (app.t("設定を開く", "Open the settings"), Place::Settings),
+        _ => return None,
+    };
+    Some(act(label, ButtonStyle::tonal(), move || app.go(place.clone())))
 }
 
 pub fn doctor(app: App) -> Div {
@@ -129,60 +154,210 @@ pub fn doctor(app: App) -> Div {
                 None,
             );
         };
-        let lines = |good: bool| {
-            col().gap(16.0_f32).children(
-                list.iter()
-                    .filter(|c| (c.status == "ok") == good)
-                    .map(|c| {
-                        state_line(
-                            tone(c),
-                            check_name(app, &c.name),
-                            app.core(&c.detail),
-                            c.hint.as_deref().map(|h| app.core(h)),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
+        let part = |good: bool| {
+            let some: Vec<_> = list.iter().filter(|c| (c.status == "ok") == good).collect();
+            (!some.is_empty()).then(|| {
+                let (name, tone) = if good {
+                    (app.t("問題のない項目", "Fine"), Mood::Good)
+                } else {
+                    (app.t("確認が必要な項目", "Needs a look"), Mood::Note)
+                };
+                let count = chip(some.len().to_string(), tone);
+                let lines = some.into_iter().map(|c| {
+                    solved_line(
+                        self::tone(c),
+                        check_name(app, &c.name),
+                        app.core(&c.detail),
+                        c.hint.as_deref().map(|h| app.core(h)),
+                        way(app, &c.name),
+                    )
+                });
+                section(
+                    name,
+                    vec![count],
+                    col().gap(16.0_f32).children(lines.collect::<Vec<_>>()),
+                )
+            })
         };
-        let bad = list.iter().filter(|c| c.status != "ok").count();
-        let mut all = col().gap(16.0_f32);
-        if bad > 0 {
-            let count = chip(bad.to_string(), Mood::Note);
-            all = all.child(section(
-                app.t("確認が必要な項目", "Needs a look"),
-                vec![count],
-                lines(false),
-            ));
-        }
-        all.child(section(app.t("問題のない項目", "Fine"), vec![], lines(true)))
+        columns(part(false).into_iter().collect(), part(true).into_iter().collect())
     });
-    screen(
-        app.t("診断", "Checks"),
-        app.t(
-            "このコンピューターと設定の状態",
-            "The state of this computer and its settings",
-        ),
-        actions,
+    page(
+        Head::new(app.t("診断", "Checks"))
+            .subtitle(app.t(
+                "このコンピューターと設定の状態",
+                "The state of this computer and its settings",
+            ))
+            .actions(actions),
+        None,
         content,
     )
 }
 
-fn options<T: Copy + PartialEq + 'static>(
-    all: Vec<(T, &'static str)>,
-    now: impl Fn() -> T + Copy + 'static,
-    set: impl Fn(T) + Copy + 'static,
-) -> Div {
-    row().children(all.into_iter().map(|(v, label)| {
-        let on = Binding::new(
-            move || now() == v,
-            move |on: bool| {
-                if on {
-                    set(v)
+/// A round button in a colour that can be chosen.
+fn swatch(app: App, accent: Accent, seed: u32, name: &'static str) -> Div {
+    let on = move || app.prefs.with(|p| p.accent == accent);
+    let colour = move || theme::scheme(seed, app.is_dark());
+    tooltip(
+        div()
+            .w(44.0)
+            .h(44.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(22.0_f32)
+            .cursor(CursorIcon::Pointer)
+            .focusable()
+            .dyn_style(move |s| {
+                let s = s.bg(colour().primary).text_color(colour().on_primary);
+                if on() {
+                    s.border(3.0_f32).border_color(color_scheme().on_surface)
+                } else {
+                    s.border(1.0_f32).border_color(color_scheme().outline_variant)
                 }
-            },
-        );
-        filter_chip(label, on)
-    }))
+            })
+            .access(move |a| a.role(Role::ToggleButton).label(name).checked(on()))
+            .on_click(move |_| app.remember(|p| p.accent = accent))
+            .child(show(on, || sized_icon(icons::CHECK, 24.0))),
+        name,
+    )
+}
+
+/// Where the colours come from. Light and dark are chosen elsewhere.
+fn colours(app: App) -> Div {
+    let now = move || theme::seed(app.prefs.with(|p| p.accent), app.desktop.get());
+    let typed = signal(String::new());
+    // The field follows the choice, and the choice follows a complete colour in the field.
+    effect(move || {
+        let hex = format!("#{:06x}", now());
+        untrack(|| {
+            if parse_colour(&typed.get()) != parse_colour(&hex) {
+                typed.set(hex);
+            }
+        });
+    });
+    effect(move || {
+        let text = typed.get();
+        let complete = text.trim().trim_start_matches('#').len() == 6;
+        if let Some(c) = parse_colour(&text).filter(|_| complete) {
+            untrack(|| {
+                if now() != c {
+                    app.preview(Accent::Seed(c));
+                }
+            });
+        }
+    });
+    let hue = Binding::new(
+        move || Hct::from_color(Color::from_rgb(now())).hue() as f32,
+        move |h: f32| {
+            let c = Hct::new(h.into(), 48.0, 40.0).to_argb() & 0xff_ffff;
+            app.preview(Accent::Seed(c));
+        },
+    );
+    let mut all = vec![swatch(
+        app,
+        Accent::Own,
+        theme::OWN,
+        app.t("GitMultiの標準色", "The colour of GitMulti"),
+    )];
+    all.extend(
+        theme::PRESETS
+            .iter()
+            .map(|(c, ja, en)| swatch(app, Accent::Seed(*c), *c, app.t(ja, en))),
+    );
+    let system = dyn_view(move || match app.desktop.get().accent {
+        Some(c) => row()
+            .child(swatch(
+                app,
+                Accent::System,
+                c,
+                app.t("システムのアクセントカラー", "Accent colour of the system"),
+            ))
+            .child(body(app.t(
+                "システムのアクセントカラーに合わせる",
+                "Follow the accent colour of the system",
+            ))),
+        None => col().child(muted(app.t(
+            "このデスクトップはアクセントカラーを提供していません",
+            "This desktop does not provide an accent colour",
+        ))),
+    });
+    let names = app.t("色相", "Hue");
+    col()
+        .gap(16.0_f32)
+        .child(label(app.t("テーマカラー", "Colour")))
+        .child(row().gap(8.0_f32).children(all))
+        .child(system)
+        .child(label(app.t("好きな色", "Any colour")))
+        .child(
+            styled_slider(hue, SliderStyle::new().range(0.0..=360.0).no_stops())
+                .w(pct(100.0))
+                .access(move |a| a.role(Role::Slider).label(names)),
+        )
+        .child(
+            outlined_text_field(
+                typed,
+                TextFieldStyle::new()
+                    .label(app.t("カラーコード", "Colour code"))
+                    .placeholder("#2e6b5e")
+                    .error_when(move || typed.with(|t| parse_colour(t).is_none()))
+                    .on_submit(move |t| {
+                        if let Some(c) = parse_colour(t) {
+                            app.preview(Accent::Seed(c));
+                        }
+                    }),
+            )
+            .w(220.0),
+        )
+}
+
+fn label(name: &str) -> Text {
+    TextStyle::TITLE_SMALL.apply(text(name.to_owned()))
+}
+
+/// Hyprland mixes the wallpaper into every window. That is not a colour of this window, so the
+/// window only says so and how to exclude it.
+fn transparency(app: App) -> View {
+    dyn_view(move || {
+        let Some((active, inactive)) = app.opacity.get() else {
+            return div().hidden();
+        };
+        let percent = |v: f32| (v * 100.0).round();
+        let detail = if app.japanese() {
+            format!(
+                "Hyprlandがウィンドウを透過しています(使用中 {}%、非使用中 {}%)。壁紙が混ざるため、ダークテーマも明るく見えます。アプリの配色とは別の設定です。",
+                percent(active),
+                percent(inactive)
+            )
+        } else {
+            format!(
+                "Hyprland makes windows transparent ({}% with the focus, {}% without). The wallpaper shows through and lightens dark colours. This is no setting of GitMulti.",
+                percent(active),
+                percent(inactive)
+            )
+        };
+        let mut d = col().child(state_line(
+            Mood::Note,
+            app.t("背景の透過", "Transparency"),
+            detail,
+            None,
+        ));
+        let config = app
+            .backend
+            .paths
+            .config
+            .parent()
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
+        if let Some(rule) = desktop::hyprland_rule(&config) {
+            d = d
+                .child(muted(app.t(
+                    "このアプリだけを不透明にするには、Hyprlandの設定に次のルールを追加します。",
+                    "To keep only this window opaque, add this rule to the configuration of Hyprland.",
+                )))
+                .child(copyable(app, rule));
+        }
+        d
+    })
 }
 
 pub fn settings(app: App) -> Div {
@@ -191,8 +366,8 @@ pub fn settings(app: App) -> Div {
         vec![],
         col()
             .gap(16.0_f32)
-            .child(body(app.t("テーマ", "Theme")))
-            .child(options(
+            .child(label(app.t("テーマ", "Theme")))
+            .child(choice(
                 vec![
                     (Theme::System, app.t("システムに合わせる", "Like the system")),
                     (Theme::Light, app.t("ライト", "Light")),
@@ -201,8 +376,12 @@ pub fn settings(app: App) -> Div {
                 move || app.prefs.with(|p| p.theme),
                 move |t| app.remember(|p| p.theme = t),
             ))
-            .child(body(app.t("言語", "Language")))
-            .child(options(
+            .child(transparency(app))
+            .child(divider())
+            .child(colours(app))
+            .child(divider())
+            .child(label(app.t("言語", "Language")))
+            .child(choice(
                 vec![
                     (Language::System, app.t("システムに合わせる", "Like the system")),
                     (Language::Ja, "日本語"),
@@ -309,10 +488,9 @@ pub fn settings(app: App) -> Div {
             .child(place(app.t("設定", "Settings"), &paths.global_config()))
             .child(place(app.t("バックアップ", "Backups"), &paths.data)),
     );
-    screen(
-        app.t("設定", "Settings"),
-        concat!("GitMulti ", env!("CARGO_PKG_VERSION")),
-        vec![],
-        col().gap(16.0_f32).child(look).child(safe).child(files),
+    page(
+        Head::new(app.t("設定", "Settings")).subtitle(concat!("GitMulti ", env!("CARGO_PKG_VERSION"))),
+        None,
+        columns(vec![look], vec![div().child(safe), files]),
     )
 }

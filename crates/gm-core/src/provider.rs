@@ -302,6 +302,18 @@ pub struct NewIdentity {
     pub passphrase: Option<Secret>,
 }
 
+/// The program of a network that has to run so that others can get the repositories.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeState {
+    pub running: bool,
+    /// Its public identifier on the network, if it runs.
+    pub id: Option<String>,
+    /// Other nodes that it is connected to.
+    pub connections: usize,
+    /// It starts only with the passphrase of the key, which gm does not keep.
+    pub needs_passphrase: bool,
+}
+
 pub enum LoginOutcome {
     Done(AuthStatus),
     /// The CLI should run this official program with the terminal attached.
@@ -318,6 +330,14 @@ pub struct Pacing {
     pub min_interval_secs: u64,
     /// Sent with each synchronisation, for example to keep the service from starting CI jobs.
     pub push_options: &'static [&'static str],
+}
+
+fn no_node(d: &Descriptor) -> GmError {
+    GmError::new(
+        ErrorCode::Unsupported,
+        format!("{} has no node that gm can start or stop", d.name),
+    )
+    .target(d.id)
 }
 
 #[async_trait]
@@ -372,6 +392,20 @@ pub trait Provider: Send + Sync {
             format!("{name} has no key that gm can unlock"),
         ))
     }
+    /// Whether the network has a program of its own that gm can start and stop.
+    fn has_node(&self) -> bool {
+        false
+    }
+    async fn node(&self, _ctx: &Ctx) -> Result<NodeState> {
+        Err(no_node(self.descriptor()))
+    }
+    /// Starts it with the official tool. `phrase` opens the key, if it has one.
+    async fn start_node(&self, _ctx: &Ctx, _phrase: Option<&Secret>) -> Result<NodeState> {
+        Err(no_node(self.descriptor()))
+    }
+    async fn stop_node(&self, _ctx: &Ctx) -> Result<NodeState> {
+        Err(no_node(self.descriptor()))
+    }
     /// Ends the session of the official tool. Never deletes a key that is the identity itself.
     /// Returns what happened. Tokens that gm holds are removed by the caller.
     async fn logout(&self, _ctx: &Ctx) -> Result<String> {
@@ -393,6 +427,10 @@ pub trait Provider: Send + Sync {
     /// `passphrase` protects the file, for tools that export only encrypted keys.
     async fn export_identity(&self, _ctx: &Ctx, _to: &Path, _passphrase: Option<&Secret>) -> Result<()> {
         Err(self.descriptor().unsupported(Capability::IdentityExport))
+    }
+    /// Runs after the file of an export is complete, so that gm need not warn any longer.
+    async fn exported(&self, _ctx: &Ctx) -> Result<()> {
+        Ok(())
     }
     async fn create_repo(&self, _ctx: &Ctx, _request: &CreateRepo) -> Result<RepoInfo> {
         Err(self.descriptor().unsupported(Capability::RepoCreate))

@@ -3,21 +3,27 @@
 use crate::backend::{Backend, Stop};
 use crate::desktop;
 use crate::ops::{self, Account, RepoData, Safe, Source};
-use crate::prefs::{self, Prefs, Theme};
+use crate::prefs::{self, Accent, Prefs};
+use crate::theme::{self, Desktop};
 use anti_webui::prelude::*;
 use anti_webui_md3e::components::{Snackbar, Snackbars, snackbars};
-use anti_webui_md3e::{ColorScheme, set_color_scheme};
+use anti_webui_md3e::{motion, set_color_scheme, set_color_scheme_animated};
 use gm_core::doctor::Check;
-use gm_core::provider::{Registry, RepoInfo};
+use gm_core::known::{Found, Known};
+use gm_core::provider::{NodeState, Registry, RepoInfo};
 use gm_core::scan::ScanReport;
+use gm_core::secretstore::Secret;
 use gm_core::sync::{Comparison, TargetStatus};
 use gm_core::watch::{Phase, Progress, Watch};
 use gm_core::{Ctx, ErrorCode, GmError, Result, bundle_remote};
+use gm_providers::rclone;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
@@ -28,8 +34,44 @@ pub enum Place {
     Restore,
     Scan,
     History,
+    Storage,
+    /// One remote of rclone, by name.
+    Remote(String),
     Doctor,
     Settings,
+}
+
+/// The entries of the navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Area {
+    Accounts,
+    Repositories,
+    Storage,
+    Doctor,
+    Settings,
+}
+
+impl Place {
+    pub fn area(&self) -> Area {
+        match self {
+            Self::Accounts | Self::Account(_) => Area::Accounts,
+            Self::Repositories | Self::Backups | Self::Restore | Self::Scan | Self::History => Area::Repositories,
+            Self::Storage | Self::Remote(_) => Area::Storage,
+            Self::Doctor => Area::Doctor,
+            Self::Settings => Area::Settings,
+        }
+    }
+
+    /// The list that this place belongs to, or nothing for a list and for a page without one.
+    pub fn list(&self) -> Option<Self> {
+        let list = match self.area() {
+            Area::Accounts => Self::Accounts,
+            Area::Repositories => Self::Repositories,
+            Area::Storage => Self::Storage,
+            Area::Doctor | Area::Settings => return None,
+        };
+        (*self != list).then_some(list)
+    }
 }
 
 /// A form in the middle of the window.
@@ -42,7 +84,17 @@ pub enum Form {
     ExportIdentity(&'static str),
     ExportBackupKey,
     NewRepository(&'static str),
-    AddTarget,
+    StartNode(&'static str),
+    AddRepository,
+    /// With the address, if it is known already.
+    AddTarget(String),
+    /// The type, once it is chosen.
+    AddStorage(Option<String>),
+    /// What rclone still wants to know.
+    Answer,
+    /// On top of this remote.
+    Encrypt(String),
+    RemoveStorage(rclone::Removal),
     Allow(String),
     RestoreBranch(Source),
     RestoreAll(Source),
@@ -66,6 +118,8 @@ pub struct Job {
     pub label: String,
     pub watch: Watch,
     pub phases: BTreeMap<String, Phase>,
+    /// A page that somebody has to open if the browser did not.
+    pub page: Option<String>,
     pub stopping: bool,
 }
 
@@ -82,6 +136,7 @@ pub struct Row {
 
 enum Message {
     Progress(u64, Progress),
+    Page(u64, String),
     Done(u64, Box<dyn Any + Send>),
 }
 
@@ -99,8 +154,11 @@ pub struct App {
     pub backend: &'static Backend,
     sender: &'static UiSender<Message>,
     pub prefs: Signal<Prefs>,
-    pub dark_desktop: Signal<bool>,
+    pub desktop: Signal<Desktop>,
+    /// How much of the window Hyprland lets through: active, and not active.
+    pub opacity: Signal<Option<(f32, f32)>>,
     pub width: Signal<f32>,
+    pub height: Signal<f32>,
     pub place: Signal<Place>,
     pub form: Signal<Option<Form>>,
     pub question: Signal<Option<Question>>,
@@ -108,6 +166,16 @@ pub struct App {
     pub bars: Snackbars,
     pub jobs: Signal<Vec<Job>>,
     pub rows: Signal<BTreeMap<&'static str, Row>>,
+    pub nodes: Signal<BTreeMap<&'static str, NodeState>>,
+    /// The list that the command shares.
+    pub known: Signal<Rc<Vec<Known>>>,
+    /// Repositories that a search found.
+    pub found: Signal<Option<Rc<Vec<Found>>>>,
+    /// The remotes of rclone, or why they cannot be read.
+    pub storage: Signal<Option<Result<Rc<Vec<rclone::Storage>>>>>,
+    pub kinds: Signal<Option<Rc<Vec<rclone::StorageKind>>>>,
+    /// A storage that waits for an answer.
+    pub setup: Signal<Option<(Arc<rclone::Setup>, rclone::Question)>>,
     pub repo: Signal<Option<Rc<RepoData>>>,
     /// Why the chosen repository cannot be read.
     pub repo_error: Signal<Option<GmError>>,
@@ -132,6 +200,11 @@ impl App {
                     j.phases.insert(p.target, p.phase);
                 }
             }),
+            Message::Page(id, url) => jobs.update(|all| {
+                if let Some(j) = all.iter_mut().find(|j| j.id == id) {
+                    j.page = Some(url);
+                }
+            }),
             Message::Done(id, value) => {
                 if jobs.with_untracked(|all| all.iter().any(|j| j.id == id)) {
                     jobs.update(|all| all.retain(|j| j.id != id));
@@ -152,8 +225,10 @@ impl App {
             backend,
             sender: Box::leak(Box::new(sender)),
             prefs: signal(prefs),
-            dark_desktop: signal(false),
+            desktop: signal(Desktop::default()),
+            opacity: signal(None),
             width: signal(1200.0),
+            height: signal(800.0),
             place: signal(Place::Accounts),
             form: signal(None),
             question: signal(None),
@@ -161,6 +236,12 @@ impl App {
             bars: snackbars(),
             jobs,
             rows: signal(rows),
+            nodes: signal(BTreeMap::new()),
+            known: signal(Rc::default()),
+            found: signal(None),
+            storage: signal(None),
+            kinds: signal(None),
+            setup: signal(None),
             repo: signal(None),
             repo_error: signal(None),
             live: signal(BTreeMap::new()),
@@ -169,14 +250,16 @@ impl App {
             checks: signal(None),
             safe: signal(None),
         };
+        let first = Cell::new(true);
         effect(move || {
-            let dark = match app.prefs.get().theme {
-                Theme::System => app.dark_desktop.get(),
-                Theme::Light => false,
-                Theme::Dark => true,
-            };
-            let seed = Color::from_rgb(0x2e6b5e);
-            set_color_scheme(ColorScheme::from_seed(seed, dark));
+            let (theme, accent) = app.prefs.with(|p| (p.theme, p.accent));
+            let desktop = app.desktop.get();
+            let colours = theme::scheme(theme::seed(accent, desktop), theme::is_dark(theme, desktop));
+            if first.replace(false) {
+                set_color_scheme(colours);
+            } else {
+                untrack(|| set_color_scheme_animated(colours, motion::default_effects()));
+            }
         });
         app
     }
@@ -184,21 +267,45 @@ impl App {
     /// The first questions, none of which leaves this computer except for logins that only a
     /// service can check.
     pub fn begin(self) {
-        self.start(
-            None,
-            Stop::Drop,
-            |_, _| async { Ok(desktop::prefers_dark()) },
-            move |dark| {
-                if let Ok(Some(dark)) = dark {
-                    self.dark_desktop.set(dark);
-                }
-            },
-        );
+        self.look_at_desktop();
         self.check_all();
         self.check_safe();
+        self.load_storage();
+        self.first_search();
         if let Some(path) = self.prefs.with_untracked(|p| p.current.clone()) {
             self.open(path);
         }
+        // The command may have changed something while another window was in front.
+        let was = Cell::new(true);
+        effect(move || {
+            let active = window_active();
+            if active && !was.replace(active) {
+                untrack(|| self.refresh());
+            }
+            was.set(active);
+        });
+    }
+
+    fn look_at_desktop(self) {
+        self.start(
+            None,
+            Stop::Drop,
+            |_, _| async { Ok((desktop::colours(), desktop::hyprland_opacity().await)) },
+            move |r| {
+                if let Ok((colours, opacity)) = r {
+                    self.desktop.set_if_changed(colours);
+                    self.opacity.set_if_changed(opacity);
+                }
+            },
+        );
+    }
+
+    /// Reads again what is cheap to read and asks no service.
+    fn refresh(self) {
+        self.look_at_desktop();
+        self.load_known();
+        self.load_storage();
+        self.reload();
     }
 
     /// The text for the language of the window. Pages are built again when it changes.
@@ -215,6 +322,22 @@ impl App {
             Ok(p) => self.prefs.set(p),
             Err(e) => self.failure.set(Some(e)),
         }
+    }
+
+    pub fn is_dark(self) -> bool {
+        theme::is_dark(self.prefs.with(|p| p.theme), self.desktop.get())
+    }
+
+    /// Shows a colour at once, and remembers it when it has not changed for a moment.
+    pub fn preview(self, accent: Accent) {
+        thread_local! {
+            static SAVING: RefCell<Option<Timeout>> = const { RefCell::new(None) };
+        }
+        self.prefs.update(|p| p.accent = accent);
+        let save = set_timeout(Duration::from_millis(300), move || {
+            self.remember(|p| p.accent = accent);
+        });
+        SAVING.with(|s| *s.borrow_mut() = Some(save));
     }
 
     pub fn go(self, place: Place) {
@@ -271,6 +394,7 @@ impl App {
                 label,
                 watch: watch.clone(),
                 phases: BTreeMap::new(),
+                page: None,
                 stopping: false,
             };
             self.jobs.update(|all| all.push(job));
@@ -336,6 +460,9 @@ impl App {
             row.busy = true;
             row.error = None;
         });
+        if self.backend.registry.get(id).is_ok_and(|p| p.has_node()) {
+            self.check_node(id);
+        }
         self.start(
             None,
             Stop::Drop,
@@ -375,49 +502,232 @@ impl App {
         );
     }
 
-    /// Shows a repository and remembers it.
+    /// Shows a repository and remembers which one it was.
     pub fn open(self, path: PathBuf) {
         if self.repo.with_untracked(|r| r.as_ref().is_none_or(|r| r.path != path)) {
             self.repo.set(None);
+            self.repo_error.set(None);
             self.live.set(BTreeMap::new());
             self.report.set(None);
             self.versions.set(BTreeMap::new());
         }
-        let known = self
-            .prefs
-            .with_untracked(|p| p.current.as_ref() == Some(&path) && p.repositories.contains(&path));
-        if !known {
-            self.remember(|p| {
-                if !p.repositories.contains(&path) {
-                    p.repositories.push(path.clone());
-                    p.repositories.sort();
-                }
-                p.current = Some(path.clone());
-            });
+        if self.prefs.with_untracked(|p| p.current.as_ref() != Some(&path)) {
+            self.remember(|p| p.current = Some(path));
         }
         self.reload();
     }
 
-    pub fn forget(self, path: &Path) {
-        self.remember(|p| {
-            p.repositories.retain(|r| r != path);
-            if p.current.as_deref() == Some(path) {
-                p.current = None;
-            }
-        });
-        if self.repo.with_untracked(|r| r.as_ref().is_some_and(|r| r.path == path)) {
-            self.repo.set(None);
+    pub fn load_known(self) {
+        match gm_core::known::list(&self.backend.paths) {
+            Ok(list) => self.known.set(Rc::new(list)),
+            Err(e) => self.failed(e),
         }
-        self.repo_error.set(None);
     }
 
-    /// Adds a directory after a look whether it is a repository.
-    pub fn add_repository(self, path: PathBuf) {
-        let to_check = path.clone();
+    /// Takes over the list of an older version, and looks once for repositories that the command
+    /// used before there was a list.
+    fn first_search(self) {
+        let old = self.prefs.with_untracked(|p| p.repositories.clone());
+        if !old.is_empty() {
+            match gm_core::known::add(&self.backend.paths, &old) {
+                Ok(_) => self.remember(|p| p.repositories.clear()),
+                Err(e) => self.failed(e),
+            }
+        }
+        self.load_known();
+        if !gm_core::known::was_searched(&self.backend.paths) {
+            self.start(
+                None,
+                Stop::Drop,
+                |ctx, _| async move { ops::first_search(&ctx) },
+                move |r| match r {
+                    Ok(_) => self.load_known(),
+                    Err(e) => self.failed(e),
+                },
+            );
+        }
+    }
+
+    /// Looks for repositories below a directory. Nothing is added by this.
+    pub fn search(self, root: Option<PathBuf>) {
+        self.found.set(None);
+        self.run(
+            self.t("リポジトリを検索中", "Looking for repositories"),
+            move |ctx, _| async move { ops::search(&ctx, root) },
+            move |list| self.found.set(Some(Rc::new(list))),
+        );
+    }
+
+    pub fn forget(self, path: &Path) {
+        if let Err(e) = gm_core::known::forget(&self.backend.paths, path) {
+            return self.failed(e);
+        }
+        self.load_known();
+        if self.prefs.with_untracked(|p| p.current.as_deref() == Some(path)) {
+            self.remember(|p| p.current = None);
+            self.repo.set(None);
+            self.repo_error.set(None);
+            self.go(Place::Repositories);
+        }
+    }
+
+    /// Adds directories that somebody chose. Only repositories get on the list, and a directory
+    /// inside of one stands for all of it.
+    pub fn add_repositories(self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         self.run(
             self.t("リポジトリを確認中", "Looking at the repository"),
-            move |ctx, _| async move { ops::repository(&ctx, &to_check).await.map(drop) },
-            move |()| self.open(path),
+            move |ctx, _| async move { ops::register(&ctx, paths).await },
+            move |(added, refused)| {
+                self.load_known();
+                self.found.update(|f| {
+                    if let Some(all) = f {
+                        let mut list = (**all).clone();
+                        list.iter_mut().for_each(|x| x.listed |= added.contains(&x.path));
+                        *f = Some(Rc::new(list));
+                    }
+                });
+                if let Some(path) = added.last() {
+                    self.open(path.clone());
+                    self.go(Place::Backups);
+                    self.say(format!("{} {}", self.t("追加しました:", "Added:"), names(&added)));
+                }
+                if let Some(e) = refused {
+                    self.failed(e);
+                }
+            },
+        );
+    }
+
+    pub fn load_storage(self) {
+        self.start(
+            None,
+            Stop::Drop,
+            |ctx, _| async move { rclone::storages(&ctx).await },
+            move |r| self.storage.set(Some(r.map(Rc::new))),
+        );
+    }
+
+    pub fn load_kinds(self) {
+        if self.kinds.with_untracked(Option::is_some) {
+            return;
+        }
+        self.start(
+            None,
+            Stop::Drop,
+            |ctx, _| async move { rclone::kinds(&ctx).await },
+            move |r| match r {
+                Ok(list) => self.kinds.set(Some(Rc::new(list))),
+                Err(e) => {
+                    self.form.set(None);
+                    self.failed(e);
+                }
+            },
+        );
+    }
+
+    /// One step of a storage that is being added or connected. rclone may open the browser.
+    fn storage_step<F>(self, label: &str, f: impl FnOnce(Ctx, Arc<rclone::Tell>) -> F + Send + 'static)
+    where
+        F: Future<Output = Result<(Arc<rclone::Setup>, rclone::Progress)>>,
+    {
+        let id = NEXT.with(Cell::get);
+        let sender = self.sender;
+        let tell: Arc<rclone::Tell> = Arc::new(move |url: &str| sender.send(Message::Page(id, url.into())));
+        self.run(
+            label,
+            move |ctx, _| f(ctx, tell),
+            move |(setup, progress)| match progress {
+                rclone::Progress::Done => {
+                    let name = setup.name().to_owned();
+                    self.say(format!("{name}: {}", self.t("利用できます", "ready")));
+                    self.load_storage();
+                    self.check("rclone", false);
+                    self.go(Place::Remote(name));
+                }
+                rclone::Progress::Ask(q) => {
+                    self.setup.set(Some((setup, *q)));
+                    self.form.set(Some(Form::Answer));
+                }
+            },
+        );
+    }
+
+    pub fn add_storage(self, new: rclone::NewStorage) {
+        self.storage_step(
+            self.t("ストレージを追加中", "Adding the storage"),
+            move |ctx, tell| async move {
+                let (setup, progress) = rclone::Setup::add(&ctx, &new, &*tell).await?;
+                Ok((Arc::new(setup), progress))
+            },
+        );
+    }
+
+    pub fn connect_storage(self, name: String) {
+        self.storage_step(
+            self.t("ブラウザーでログイン中", "Logging in with the browser"),
+            move |ctx, tell| async move {
+                let (setup, progress) = rclone::Setup::connect(&ctx, &name, &*tell).await?;
+                Ok((Arc::new(setup), progress))
+            },
+        );
+    }
+
+    pub fn answer_storage(self, answer: Secret) {
+        let Some((setup, q)) = self.setup.get_untracked() else {
+            return;
+        };
+        self.setup.set(None);
+        self.storage_step(
+            self.t("ストレージを設定中", "Setting up the storage"),
+            move |_, tell| async move {
+                let progress = setup.answer(&q, &answer, &*tell).await?;
+                Ok((setup, progress))
+            },
+        );
+    }
+
+    /// What a provider with a program for its network says about that.
+    pub fn check_node(self, id: &'static str) {
+        self.start(
+            None,
+            Stop::Drop,
+            move |ctx, reg| async move { reg.get(id)?.node(&ctx).await },
+            move |r| {
+                // A tool that is missing is said elsewhere.
+                self.nodes.update(|n| {
+                    match r {
+                        Ok(state) => n.insert(id, state),
+                        Err(_) => n.remove(id),
+                    };
+                });
+            },
+        );
+    }
+
+    pub fn start_node(self, id: &'static str, phrase: Option<Secret>) {
+        self.run(
+            self.t("ノードを起動中", "Starting the node"),
+            move |ctx, reg| async move { reg.get(id)?.start_node(&ctx, phrase.as_ref()).await },
+            move |state| {
+                self.nodes.update(|n| drop(n.insert(id, state)));
+                self.say(self.t("ノードを起動しました", "The node runs"));
+                self.check(id, false);
+            },
+        );
+    }
+
+    pub fn stop_node(self, id: &'static str) {
+        self.run(
+            self.t("ノードを停止中", "Stopping the node"),
+            move |ctx, reg| async move { reg.get(id)?.stop_node(&ctx).await },
+            move |state| {
+                self.nodes.update(|n| drop(n.insert(id, state)));
+                self.say(self.t("ノードを停止しました", "The node is stopped"));
+                self.check(id, false);
+            },
         );
     }
 
@@ -545,4 +855,9 @@ impl App {
             move |list| self.checks.set(Some(Rc::new(list))),
         );
     }
+}
+
+fn names(paths: &[PathBuf]) -> String {
+    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    paths.iter().filter_map(name).collect::<Vec<_>>().join(", ")
 }

@@ -13,6 +13,7 @@ use gm_core::error::{ErrorCode, GmError, Result, err};
 use gm_core::fsutil;
 use gm_core::git::Repo;
 use gm_core::journal::{self, Operation};
+use gm_core::known;
 use gm_core::paths::validate_name;
 use gm_core::policy;
 use gm_core::provider::{Capability, CreateRepo, Provider, RepoInfo, is_enabled, require_enabled};
@@ -51,6 +52,7 @@ pub async fn dispatch(app: &App, command: Command) -> Result<Reply> {
         Command::Account(c) => providers::account(app, c).await,
         Command::Repo(c) => repo_command(app, c).await,
         Command::Provider(c) => providers::provider(app, c).await,
+        Command::Storage(c) => crate::storage::run(app, c).await,
         Command::Backup(c) => backup_command(app, c).await,
         Command::Primary(c) => primary_command(app, c).await,
         Command::Doctor { online } => doctor::run(app, online).await,
@@ -69,7 +71,7 @@ async fn repo(app: &App) -> Result<Repo> {
     Repo::discover(&app.ctx, &app.cwd).await
 }
 
-fn ask(question: &str) -> Result<String> {
+pub fn ask(question: &str) -> Result<String> {
     let mut e = std::io::stderr().lock();
     write!(e, "{question} ")?;
     e.flush()?;
@@ -938,6 +940,85 @@ async fn repo_command(app: &App, c: RepoCommand) -> Result<Reply> {
             rows.extend(list.iter().map(repo_row));
             Ok(Reply::new(
                 json!({ "provider": p.descriptor().id, "repositories": list }),
+                table(&rows),
+            ))
+        }
+        RepoCommand::Known => {
+            let list = known::list(&app.ctx.paths)?;
+            let mut rows = vec![row(["PATH", "LAST USED", "STATE"])];
+            rows.extend(list.iter().map(|k| {
+                let state = if k.path.exists() { "ok" } else { "missing" };
+                row([&k.path.display().to_string(), &k.used_at, state])
+            }));
+            let all: Vec<Value> = list
+                .iter()
+                .map(|k| json!({ "path": k.path, "used_at": k.used_at, "exists": k.path.exists() }))
+                .collect();
+            Ok(Reply::new(json!({ "repositories": all }), table(&rows)))
+        }
+        RepoCommand::Register { paths } => {
+            let paths = if paths.is_empty() { vec![app.cwd.clone()] } else { paths };
+            let mut done = vec![];
+            for p in &paths {
+                let dir = app.cwd.join(p);
+                done.push(if app.global.dry_run {
+                    known::top(&Repo::discover(&app.ctx, &dir).await?).await?
+                } else {
+                    known::register(&app.ctx, &dir).await?
+                });
+            }
+            let names: Vec<String> = done.iter().map(|p| p.display().to_string()).collect();
+            if app.global.dry_run {
+                return Ok(Reply::planned(format!("add {} to the list", names.join(", "))));
+            }
+            Ok(Reply::new(
+                json!({ "registered": done }),
+                format!("On the list: {}", names.join(", ")),
+            ))
+        }
+        RepoCommand::Forget { path } => {
+            // A repository that is gone cannot be found any more, so the path counts as it is.
+            let path = app.cwd.join(path);
+            let path = path.canonicalize().unwrap_or(path);
+            if !known::list(&app.ctx.paths)?.iter().any(|k| k.path == path) {
+                return Err(GmError::new(ErrorCode::NotFound, "this repository is not on the list")
+                    .target(path.display().to_string())
+                    .hint("`gm repo known` shows the list"));
+            }
+            if app.global.dry_run {
+                return Ok(Reply::planned(format!("take {} off the list", path.display())));
+            }
+            known::forget(&app.ctx.paths, &path)?;
+            Ok(Reply::new(
+                json!({ "forgotten": path }),
+                format!("{} is no longer on the list. Nothing in it changed.", path.display()),
+            ))
+        }
+        RepoCommand::Discover { directory, register } => {
+            let dir = match directory {
+                Some(d) => app.cwd.join(d),
+                None => std::env::home_dir()
+                    .ok_or_else(|| GmError::new(ErrorCode::Usage, "HOME is not set; name a directory"))?,
+            };
+            let found = known::search(&app.ctx.paths, &dir)?;
+            let new: Vec<_> = found
+                .iter()
+                .filter(|f| f.used && !f.listed)
+                .map(|f| f.path.clone())
+                .collect();
+            let add = register && !app.global.dry_run;
+            if add {
+                known::add(&app.ctx.paths, &new)?;
+            }
+            let mut rows = vec![row(["PATH", "USED BY GM", "ON THE LIST"])];
+            let yes = |b| if b { "yes" } else { "no" };
+            rows.extend(found.iter().map(|f| {
+                let listed = f.listed || add && f.used;
+                row([&f.path.display().to_string(), yes(f.used), yes(listed)])
+            }));
+            let registered = if add { new } else { vec![] };
+            Ok(Reply::new(
+                json!({ "repositories": found, "registered": registered }),
                 table(&rows),
             ))
         }

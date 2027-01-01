@@ -58,5 +58,9 @@ cargo about generate -m crates/gm-gui/Cargo.toml -c crates/gm-gui/about.toml --l
 - `--json` and `--non-interactive` never skip a confirmation.
 - Scan and send the same objects. Git settings that change either one are switched off in `git.rs` or refused.
 - The window never shows a secret, and exports one only after an explicit yes. Its tests press the real buttons in a
-  process of their own (`gm-gui/tests/common`). A new remark of a provider needs Japanese in `gm-gui/src/ja.rs`.
+  process of their own (`gm-gui/tests/common`). A new remark of a provider, or a new error or step in `gm-core` or
+  `gm-providers`, needs Japanese in `gm-gui/src/ja.rs`.
+- Look at a change of the window: `GM_GUI_PICTURES=<dir> cargo test --test pictures` in `crates/gm-gui` draws the pages
+  and dialogs, and `GM_GUI_ONLY=<part of a name>` only some of them. Dialogs are made with `kit::modal` and `kit::sheet`.
+- `gm-cli/tests/common/rad.sh` and `rclone.py` stand for the official tools in the tests of both programs.
 - Every correction of a protection needs a test that fails without it.

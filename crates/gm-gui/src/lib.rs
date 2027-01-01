@@ -6,5 +6,6 @@ pub mod desktop;
 mod ja;
 pub mod ops;
 pub mod prefs;
+pub mod theme;
 pub mod ui;
 mod words;

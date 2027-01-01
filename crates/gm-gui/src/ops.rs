@@ -6,6 +6,7 @@ use gm_core::config::{RepoConfig, Visibility};
 use gm_core::doctor::{self, Check};
 use gm_core::git::{Refs, Repo};
 use gm_core::journal::{self, Operation};
+use gm_core::known::{self, Found};
 use gm_core::policy::Taint;
 use gm_core::provider::*;
 use gm_core::restore::{self, Restored, RestoredDir};
@@ -14,7 +15,7 @@ use gm_core::secretstore::Secret;
 use gm_core::setup::{self, Setup};
 use gm_core::sync::{self, CompareRequest, Comparison, SyncReport, SyncRequest, TargetState};
 use gm_core::targets::{self, NewTarget};
-use gm_core::{Ctx, Result, accounts, bundle_remote};
+use gm_core::{Ctx, GmError, Result, accounts, bundle_remote};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -70,8 +71,14 @@ pub async fn login(
     finish(accounts::login(ctx, p.as_ref(), account.as_deref(), token).await?).await
 }
 
-pub async fn unlock(ctx: &Ctx, reg: &Registry, id: &str, phrase: Secret) -> Result<Option<String>> {
-    Ok(reg.get(id)?.unlock(ctx, &phrase).await?.account)
+/// `node` also starts the program of the network, which wants the same passphrase.
+pub async fn unlock(ctx: &Ctx, reg: &Registry, id: &str, phrase: Secret, node: bool) -> Result<Option<String>> {
+    let p = reg.get(id)?;
+    let who = p.unlock(ctx, &phrase).await?.account;
+    if node {
+        p.start_node(ctx, Some(&phrase)).await?;
+    }
+    Ok(who)
 }
 
 pub async fn logout(ctx: &Ctx, reg: &Registry, id: &str) -> Result<Option<String>> {
@@ -138,6 +145,37 @@ pub async fn create_repository(
         warnings = targets::add_created(ctx, reg, repo, target, id, &info).await?.1;
     }
     Ok((info, warnings))
+}
+
+/// Looks below the home directory unless another one is given.
+pub fn search(ctx: &Ctx, root: Option<PathBuf>) -> Result<Vec<Found>> {
+    let root = root.or_else(std::env::home_dir).unwrap_or_else(|| "/".into());
+    known::search(&ctx.paths, &root)
+}
+
+/// Lists the repositories that the command has used before there was a list.
+pub fn first_search(ctx: &Ctx) -> Result<usize> {
+    let used: Vec<_> = search(ctx, None)?
+        .into_iter()
+        .filter(|f| f.used)
+        .map(|f| f.path)
+        .collect();
+    let added = known::add(&ctx.paths, &used)?;
+    known::searched(&ctx.paths)?;
+    Ok(added)
+}
+
+/// Returns what was added, and why the last one of the others was not.
+pub async fn register(ctx: &Ctx, paths: Vec<PathBuf>) -> Result<(Vec<PathBuf>, Option<GmError>)> {
+    let (mut added, mut refused) = (vec![], None);
+    for p in paths {
+        match known::register(ctx, &p).await {
+            Ok(top) => added.push(top),
+            Err(e) if e.target.is_none() => refused = Some(e.target(p.display().to_string())),
+            Err(e) => refused = Some(e),
+        }
+    }
+    Ok((added, refused))
 }
 
 /// What the window shows about one repository. Reading it asks nobody.

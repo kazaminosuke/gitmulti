@@ -491,7 +491,12 @@ impl Repo {
             )
             .hint("run the command again"));
         }
-        crate::fsutil::Lock::acquire(&self.state_dir(paths).join("repo.lock"), "this repository")
+        let lock = crate::fsutil::Lock::acquire(&self.state_dir(paths).join("repo.lock"), "this repository")?;
+        // The list only saves a person some clicks, so it stops nothing.
+        if let Err(error) = crate::known::note(paths, self).await {
+            tracing::warn!(%error, "the repository was not added to the list");
+        }
+        Ok(lock)
     }
 
     /// The single push URL of a configured remote, with Git's rewriting rules applied.
@@ -554,7 +559,7 @@ fn base_env(ctx: &Ctx) -> Vec<(String, String)> {
     env
 }
 
-pub const KEY_LOCKED: &str = "a passphrase protects the key, and nothing on this computer has unlocked it: start `ssh-agent` in your terminal, unlock the key there (for Radicle with `gm auth login radicle`), and run the command again in the same terminal";
+pub const KEY_LOCKED: &str = "a passphrase protects the key, and no SSH agent has it unlocked: unlock it once (for Radicle with `gm auth login radicle`). It then stays unlocked for the command and the window until this computer restarts";
 
 /// Whether a tool failed because it cannot use its own key. Radicle says so in three ways, one of
 /// which looks like a failed connection.

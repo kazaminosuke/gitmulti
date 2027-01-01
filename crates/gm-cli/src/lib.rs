@@ -7,6 +7,7 @@ mod doctor;
 mod logging;
 mod output;
 mod providers;
+mod storage;
 
 use args::{Cli, Command};
 use clap::CommandFactory;
@@ -148,6 +149,7 @@ fn name(c: &Command) -> &'static str {
         Command::Account(_) => "account",
         Command::Repo(_) => "repo",
         Command::Provider(_) => "provider",
+        Command::Storage(_) => "storage",
         Command::Backup(_) => "backup",
         Command::Primary(_) => "primary",
         Command::Doctor { .. } => "doctor",

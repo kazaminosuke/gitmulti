@@ -30,9 +30,9 @@ fn with_target(g: &mut Gui) {
     g.open();
     g.go(Place::Repositories);
     let path = g.path("work").display().to_string();
+    g.press("Add a repository");
     g.write("Path of the directory", &path);
     g.press("Add");
-    g.press("Open");
     g.sees("There is no backup target");
     g.press("Add a backup target");
     g.write("Name", "far");
@@ -287,7 +287,7 @@ fn the_backup_key_is_exported_only_after_an_explicit_yes() {
         g.repository();
         g.open();
         let work = g.path("work");
-        g.app().add_repository(work);
+        g.app().add_repositories(vec![work]);
         g.settle();
         g.go(Place::Settings);
         g.press("Create the key");
@@ -354,11 +354,13 @@ fn a_wrong_directory_is_explained_and_not_listed() {
     isolated("a_wrong_directory_is_explained_and_not_listed", |mut g| {
         g.open();
         g.go(Place::Repositories);
+        g.press("Add a repository");
         g.write("Path of the directory", "~/設計");
         g.press("Add");
-        g.sees("there is no directory");
+        g.sees("there is no such directory");
         g.press("Close");
         fs::create_dir(g.path("home/設計")).unwrap();
+        g.press("Add a repository");
         g.write("Path of the directory", "~/設計");
         g.press("Add");
         g.sees("This is no Git repository");
@@ -384,11 +386,8 @@ fn the_checks_are_those_of_the_doctor() {
 fn every_page_and_form_opens_and_names_its_buttons() {
     isolated("every_page_and_form_opens_and_names_its_buttons", |mut g| {
         g.size = (560, 600);
-        g.repository();
+        common::demo(&g);
         g.open();
-        let work = g.path("work");
-        g.app().add_repository(work);
-        g.settle();
         let ids: Vec<&'static str> = g.app().backend.registry.0.iter().map(|p| p.descriptor().id).collect();
         let check = |g: &Gui, at: &str| {
             for n in &g.tree().nodes {
@@ -412,6 +411,9 @@ fn every_page_and_form_opens_and_names_its_buttons() {
             Restore,
             Scan,
             History,
+            Storage,
+            Remote("drive".into()),
+            Remote("drive-crypt".into()),
             Doctor,
             Settings,
         ] {
@@ -439,6 +441,274 @@ fn every_page_and_form_opens_and_names_its_buttons() {
                 assert!(g.app().form.get_untracked().is_none(), "{name}");
             }
         }
+    });
+}
+
+/// The command and the window share the key that was unlocked once, without a terminal.
+#[test]
+fn a_locked_key_is_opened_and_the_node_runs() {
+    isolated("a_locked_key_is_opened_and_the_node_runs", |mut g| {
+        g.radicle();
+        g.settings("[providers.radicle]\nenabled = true\n");
+        g.open();
+        g.go(Place::Account("radicle"));
+        g.sees("a passphrase protects it, and no SSH agent runs");
+        assert!(!g.path("run/gmulti/ssh-agent").exists(), "looking starts no agent");
+
+        g.press("Unlock the key");
+        g.write("Passphrase", "wrong-phrase");
+        g.press("Unlock");
+        g.sees("The login failed");
+        g.sees("invalid passphrase");
+        g.sees_not("wrong-phrase");
+        // The dialog leads back to where it can be corrected.
+        g.press("Unlock the key");
+        g.write("Passphrase", "open-sesame");
+        assert!(g.path("home/node").metadata().is_err());
+        g.press("Unlock");
+        g.sees("unlocked in the SSH agent");
+        g.sees("Running");
+        g.sees_not("open-sesame");
+        assert!(g.path("home/node").exists());
+
+        g.press("Stop the node");
+        g.sees("Stopped");
+        g.press("Start the node");
+        g.write("Passphrase of the key", "open-sesame");
+        g.press("Start");
+        g.sees("Running");
+
+        // `rad` of the test writes it for ssh-add; the program itself keeps it nowhere.
+        fs::remove_file(g.path("home/ask")).unwrap();
+        for dir in ["home", "run"] {
+            let found = std::process::Command::new("grep")
+                .args(["-rIl", "--devices=skip", "open-sesame"])
+                .arg(g.path(dir))
+                .output()
+                .unwrap();
+            assert!(found.stdout.is_empty(), "{found:?}");
+        }
+    });
+}
+
+#[test]
+fn storage_is_added_encrypted_saved_and_removed() {
+    isolated("storage_is_added_encrypted_saved_and_removed", |mut g| {
+        g.rclone();
+        g.open();
+        g.go(Place::Storage);
+        g.sees("There is no storage yet");
+        g.press("Add a storage");
+        g.sees("Tier 1 · Core");
+        g.sees_not("Encrypt/Decrypt a remote");
+        g.write("Search the types", "google");
+        g.sees_not("SSH/SFTP");
+        g.press("Google Drive");
+        g.sees("You need a client ID of your own");
+        assert!(g.node(Role::Button, "Add").disabled, "an ID is needed");
+        g.write("Client ID", "id.apps.example.invalid");
+        g.write("Client secret", "hidden-client-secret");
+        // rclone waits for the browser, and the page is shown in case none opened.
+        g.press_until("Add", "http://127.0.0.1:53682/auth");
+        fs::write(g.path("home/logged-in"), "").unwrap();
+        g.settle();
+        g.sees("Logged in");
+        g.sees("Plain remote");
+        g.sees_not("hidden-client-secret");
+
+        g.press("Make an encrypted remote");
+        g.press("Create");
+        g.sees("Save a copy of the keys?");
+        g.press("Export");
+        g.write("Passphrase (10 characters or more, advised)", "four random words here");
+        g.touch(
+            Role::Checkbox,
+            "I understand that whoever has this file can use the private key",
+        );
+        g.settle();
+        g.press("Export");
+        g.sees("Copy exists");
+        g.sees("Encrypted remote");
+        let copy = fs::read(g.path("home/gmulti-rclone-keys.age")).unwrap();
+        assert!(copy.starts_with(b"age-encryption.org/v1\n-> scrypt "), "{copy:?}");
+        g.sees("rclone-bundle://drive-crypt/");
+        g.press("Check now");
+        g.sees("can be read");
+
+        // Some services ask for more after the login.
+        g.press("Add a storage");
+        g.press("Microsoft OneDrive");
+        g.press("Add");
+        g.sees("rclone has a question");
+        g.press("sharepoint");
+        g.press("Next");
+        g.sees("Storage: onedrive");
+        let conf = fs::read_to_string(g.path("home/.config/rclone/rclone.conf")).unwrap();
+        assert!(conf.contains(r#""drive_type": "sharepoint""#), "{conf}");
+
+        // What others stand on stays.
+        g.go(Place::Remote("drive".into()));
+        g.press("Remove the settings");
+        g.sees("the remote drive-crypt stands on top of this one");
+        g.press("Close");
+        g.go(Place::Remote("drive-crypt".into()));
+        g.press("Remove the settings");
+        assert!(g.node(Role::Button, "Remove").disabled, "the name has to be typed");
+        g.write("Type the name to confirm", "drive-crypt");
+        g.press("Remove");
+        g.sees("the settings are removed");
+        assert!(g.all(Role::Button, "Storage: drive-crypt").is_empty());
+        assert!(!g.all(Role::Button, "Storage: drive").is_empty());
+    });
+}
+
+#[test]
+fn repositories_of_the_command_appear_and_others_are_found() {
+    isolated("repositories_of_the_command_appear_and_others_are_found", |mut g| {
+        g.repository();
+        for dir in ["home/develop/one", "home/develop/two", "home/もう一つ"] {
+            fs::create_dir_all(g.path(dir)).unwrap();
+            g.git(dir, &["init", "-q"]);
+        }
+        let paths = gm_core::paths::Paths::from_env().unwrap();
+        // As the command does when it works in one.
+        gm_core::known::add(&paths, &[g.path("work")]).unwrap();
+        g.open();
+        g.go(Place::Repositories);
+        g.sees("Open: work");
+        // One more while the window is open.
+        gm_core::known::add(&paths, &[g.path("home/develop/one")]).unwrap();
+        g.refocus();
+        g.sees("Open: one");
+
+        g.press("Add a repository");
+        g.press("Look on this computer");
+        g.sees("~/develop/two");
+        g.sees_not("~/develop/one\nAdd");
+        g.press("Cancel");
+        g.drop_files(&[g.path("home/develop/two"), g.path("home/もう一つ")]);
+        g.sees("Open: two");
+        g.sees("Open: もう一つ");
+        let listed: Vec<_> = gm_core::known::list(&paths)
+            .unwrap()
+            .into_iter()
+            .map(|k| k.path)
+            .collect();
+        assert_eq!(listed.len(), 4, "the command sees them too: {listed:?}");
+
+        g.press("Open: one");
+        g.press("Remove from the list");
+        g.press("Remove");
+        assert!(g.path("home/develop/one/.git").exists());
+        g.sees_not("Open: one");
+    });
+}
+
+#[test]
+fn the_layout_follows_the_width() {
+    isolated("the_layout_follows_the_width", |mut g| {
+        g.size = (560, 800);
+        g.open();
+        g.go(Place::Account("radicle"));
+        // One page at a time, with the way back to the left of the title.
+        let (back, title) = (
+            g.node(Role::Button, "Back to the list").bounds,
+            g.node(Role::Heading, "Radicle").bounds,
+        );
+        assert!(
+            back.x + back.width <= title.x && back.y < title.y + title.height,
+            "{back:?} {title:?}"
+        );
+        assert!(g.all(Role::Button, "GitHub: Official program needed").is_empty());
+        g.press("Back to the list");
+        assert_eq!(g.app().place.get_untracked(), Place::Accounts);
+        assert!(g.all(Role::Heading, "Radicle").is_empty());
+
+        // The list stays next to the page.
+        g.resize(1200, 800);
+        g.go(Place::Account("radicle"));
+        assert!(g.all(Role::Button, "Back to the list").is_empty());
+        let (list, page) = (
+            g.node(Role::Heading, "Accounts").bounds,
+            g.node(Role::Heading, "Radicle").bounds,
+        );
+        assert!(list.x < page.x, "{list:?} {page:?}");
+
+        // Nothing stays empty on one side only.
+        g.resize(2560, 1400);
+        g.go(Place::Settings);
+        let title = g.node(Role::Heading, "Settings").bounds;
+        let (left, right) = (
+            g.node(Role::Heading, "Appearance").bounds,
+            g.node(Role::Heading, "Files").bounds,
+        );
+        assert!(left.x < right.x, "two columns: {left:?} {right:?}");
+        let area = 2560.0 - title.x;
+        assert!(title.x > 500.0 && area > 1240.0, "the page is in the middle: {title:?}");
+    });
+}
+
+#[test]
+fn dialogs_follow_the_size_of_the_window() {
+    isolated("dialogs_follow_the_size_of_the_window", |mut g| {
+        g.rclone();
+        g.size = (560, 480);
+        g.open();
+        g.go(Place::Storage);
+        g.press("Add a storage");
+        g.press("Google Drive");
+        // From the heading on the left to the button on the right, which is always in reach.
+        let extent = |g: &Gui| {
+            let (w, h) = (g.size.0 as f32, g.size.1 as f32);
+            let (start, end) = (
+                g.node(Role::Heading, "Google Drive").bounds,
+                g.node(Role::Button, "Add").bounds,
+            );
+            assert!(start.x > 0.0 && start.y > 0.0, "{start:?}");
+            assert!(end.x + end.width < w && end.y + end.height < h, "{end:?} in {w}x{h}");
+            end.x + end.width - start.x
+        };
+        let beside = |g: &Gui| {
+            let (id, secret) = (
+                g.node(Role::TextInput, "Client ID").bounds,
+                g.node(Role::TextInput, "Client secret").bounds,
+            );
+            id.x + id.width < secret.x
+        };
+        let narrow = extent(&g);
+        assert!(!beside(&g), "one field below the other");
+        g.resize(1280, 800);
+        let middle = extent(&g);
+        assert!(beside(&g), "two fields next to each other");
+        g.resize(1920, 1080);
+        let wide = extent(&g);
+        assert!(
+            narrow > 400.0 && middle > 800.0 && wide > middle + 150.0,
+            "{narrow} {middle} {wide}"
+        );
+    });
+}
+
+#[test]
+fn the_colour_is_chosen_apart_from_the_theme() {
+    isolated("the_colour_is_chosen_apart_from_the_theme", |mut g| {
+        g.open();
+        g.go(Place::Settings);
+        let own = anti_webui_md3e::color_scheme().primary;
+        g.touch(Role::ToggleButton, "Purple");
+        g.settle();
+        let purple = anti_webui_md3e::color_scheme().primary;
+        assert_ne!(own, purple);
+        let kept = |g: &Gui| fs::read_to_string(g.path("home/.config/gm/gui.toml")).unwrap();
+        assert!(
+            kept(&g).contains("accent = \"#6750a4\"") && !kept(&g).contains("theme = \"dark\""),
+            "{}",
+            kept(&g)
+        );
+        g.sees("#6750a4");
+        g.touch(Role::ToggleButton, "The colour of GitMulti");
+        g.settle();
+        assert_eq!(anti_webui_md3e::color_scheme().primary, own);
     });
 }
 

@@ -15,6 +15,9 @@ pub fn prepare(ctx: &mut Ctx, registry: &Registry, helper: Option<PathBuf>) -> R
     ctx.tool_env.clear();
     ctx.git_config.clear();
     ctx.token_hosts.clear();
+    ctx.ssh_agent = crate::agent::find(&ctx.paths);
+    ctx.tool_env
+        .extend(ctx.ssh_agent.as_ref().and_then(crate::agent::variable));
     let mut from_environment = vec![];
     for p in &registry.0 {
         let d = p.descriptor();

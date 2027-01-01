@@ -60,7 +60,9 @@ cargo install --path crates/gm-cli --bin gm --locked
 
 ```sh
 cargo install --path crates/gm-gui --locked
-install -Dm644 crates/gm-gui/gmulti-gui.desktop ~/.local/share/applications/gmulti-gui.desktop   # アプリ一覧に出す
+# アプリ一覧に出す。ランチャーの PATH に ~/.cargo/bin がなくても動くよう、絶対パスを書き込む
+sed "s|^Exec=.*|Exec=$HOME/.cargo/bin/gmulti-gui|" crates/gm-gui/gmulti-gui.desktop |
+  install -Dm644 /dev/stdin ~/.local/share/applications/gmulti-gui.desktop
 ```
 
 GUIは独立したワークスペースです。AntiWebUIとその依存は、CLIのビルドには入りません。
@@ -71,8 +73,21 @@ GUIは独立したワークスペースです。AntiWebUIとその依存は、CL
   設定画面で選んでください。
 - 公式クライアントが対話を必要とするログインでは、ターミナルを開きます。`TERMINAL` があればそれを、なければ
   `xdg-terminal-exec`、foot、kittyなどを順に探します。
-- 設定と資格情報はCLIと共通です。GUIだけの項目(テーマ、言語、リポジトリの一覧)は `~/.config/gm/gui.toml` に置きます。
+- 設定、資格情報、リポジトリの一覧はCLIと共通です。GUIだけの項目(テーマ、テーマカラー、言語)は
+  `~/.config/gm/gui.toml` に置きます。
+- CLIで使ったリポジトリは自動で一覧に入ります。以前から使っていたものは、初回の起動時にホームの下から探します。
+  CLIでは `gmulti repo known`、`register`、`forget`、`discover` が対応します。
 - `~/.local/bin`、`~/.cargo/bin`、`~/.radicle/bin` は、`PATH` になくても公式クライアントを探します。
+
+#### Hyprlandで背景が明るく見える場合
+
+Hyprlandの `decoration:active_opacity` と `inactive_opacity` が1未満だと、ウィンドウ全体に壁紙が混ざります。ダークテーマでも
+明るく見えるのはこのためで、アプリの配色では打ち消せません。GUIは自分では半透明にならず、Hyprlandの設定も変更しません。
+元の配色で表示するには、次の規則を `~/.config/hypr/hyprland.lua` に加えます(0.57.2で確認)。設定画面からもコピーできます。
+
+```lua
+hl.window_rule({ match = { class = "^(gmulti-gui)$" }, opacity = "1.0 override" })
+```
 
 ## 更新
 
@@ -99,7 +114,7 @@ gmulti auth logout gerrithub       # 保存したトークンがある場合
 | --- | --- | --- |
 | `~/.config/gm/` | グローバル設定 | 初期設定に戻る |
 | `~/.cache/gm/` | 検査済みの記録、一時ファイル | 次回の検査が遅くなるだけ |
-| `~/.local/state/gm/` | 操作履歴、同期状態、除去したコミットの記録、ログ | **除去した機密履歴の再送信を防げなくなる** |
+| `~/.local/state/gm/` | 操作履歴、同期状態、リポジトリの一覧、除去したコミットの記録、ログ | **除去した機密履歴の再送信を防げなくなる** |
 | `~/.local/share/gm/backups/` | 暗号化ローカルバックアップ | **復元できなくなる** |
 | リポジトリの `.git/gm/` | バックアップ先、許可した検出 | そのリポジトリの設定が消える |
 | リポジトリの `refs/gm/` | 保存したコミット、プライマリの写し | **手元にある救済コミットが消える** |

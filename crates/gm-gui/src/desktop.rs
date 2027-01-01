@@ -1,5 +1,6 @@
 //! What the window asks the desktop for: its colours, a directory, a browser and a terminal.
 
+use crate::theme::Desktop;
 use gm_core::exec::{Cmd, which};
 use gm_core::{ErrorCode, GmError, Result};
 use std::collections::HashMap;
@@ -11,18 +12,61 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
-/// Whether the desktop prefers dark colours. `None`: it does not say.
-pub fn prefers_dark() -> Option<bool> {
-    let bus = Connection::session().ok()?;
-    let settings = Proxy::new(&bus, PORTAL, PORTAL_PATH, "org.freedesktop.portal.Settings").ok()?;
-    let v: OwnedValue = settings
-        .call("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
-        .ok()?;
-    match u32::try_from(v).ok()? {
-        1 => Some(true),
-        2 => Some(false),
-        _ => None,
+/// What the desktop says about its colours, as far as it does.
+pub fn colours() -> Desktop {
+    let read = |key: &str| -> Option<OwnedValue> {
+        let bus = Connection::session().ok()?;
+        let settings = Proxy::new(&bus, PORTAL, PORTAL_PATH, "org.freedesktop.portal.Settings").ok()?;
+        settings.call("ReadOne", &("org.freedesktop.appearance", key)).ok()
+    };
+    Desktop {
+        dark: match read("color-scheme").and_then(|v| u32::try_from(v).ok()) {
+            Some(1) => Some(true),
+            Some(2) => Some(false),
+            _ => None,
+        },
+        accent: read("accent-color")
+            .and_then(|v| <(f64, f64, f64)>::try_from(v).ok())
+            .and_then(accent),
     }
+}
+
+/// Values outside of 0 to 1 mean that no colour is set.
+fn accent((r, g, b): (f64, f64, f64)) -> Option<u32> {
+    let all = [r, g, b];
+    all.iter()
+        .all(|v| (0.0..=1.0).contains(v))
+        .then(|| all.iter().fold(0, |sum, v| sum << 8 | (v * 255.0).round() as u32))
+}
+
+/// Hyprland can make every window transparent, which mixes the wallpaper into the colours. Returns
+/// how opaque it makes windows with and without the focus, if it does so at all.
+pub async fn hyprland_opacity() -> Option<(f32, f32)> {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let hyprctl = which("hyprctl")?;
+    let read = async |option: &str| -> Option<f32> {
+        let out = Cmd::new(&hyprctl)
+            .args(["-j", "getoption", option])
+            .output()
+            .await
+            .ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some(v["float"].as_f64()? as f32)
+    };
+    let both = (
+        read("decoration:active_opacity").await?,
+        read("decoration:inactive_opacity").await?,
+    );
+    (both.0 < 1.0 || both.1 < 1.0).then_some(both)
+}
+
+/// The rule that keeps only this window opaque. Hyprland 0.57.2 accepted it with `--verify-config`.
+/// Its older kind of configuration has another syntax, which is not guessed here.
+pub fn hyprland_rule(config: &Path) -> Option<&'static str> {
+    config
+        .join("hypr/hyprland.lua")
+        .exists()
+        .then_some(r#"hl.window_rule({ match = { class = "^(gmulti-gui)$" }, opacity = "1.0 override" })"#)
 }
 
 /// Lets the user choose with the dialog of the desktop. `None`: nothing was chosen.
@@ -154,6 +198,13 @@ mod tests {
         let rad = home.path().join(".radicle/bin");
         assert_eq!(path, OsString::from(format!("/usr/bin:{}", rad.display())));
         assert_eq!(complete_path(&path, home.path()), None);
+    }
+
+    #[test]
+    fn an_accent_colour_may_be_missing() {
+        assert_eq!(accent((1.0, 0.5, 0.0)), Some(0xff8000));
+        assert_eq!(accent((-1.0, -1.0, -1.0)), None);
+        assert_eq!(accent((0.0, 2.0, 0.0)), None);
     }
 
     #[test]

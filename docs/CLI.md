@@ -35,6 +35,7 @@ Commands:
   account   Show and select accounts and identities
   repo      Create, list and inspect repositories on a provider
   provider  Show, enable and check providers
+  storage   Add, encrypt and check the storage that rclone keeps backups on
   backup    Manage backup targets and encrypted local backups
   primary   Replace a lost primary repository
   doctor    Check the installation and this repository
@@ -1234,10 +1235,15 @@ Create, list and inspect repositories on a provider
 Usage: gmulti repo [OPTIONS] <COMMAND>
 
 Commands:
-  create  Create a repository on a provider. Private unless you say otherwise
-  list    List your repositories on a provider
-  info    Show visibility, size and default branch
-  help    Print this message or the help of the given subcommand(s)
+  create    Create a repository on a provider. Private unless you say otherwise
+  list      List your repositories on a provider
+  known     List the repositories on this computer that gm works with. The window shows the same
+            list
+  register  Add repositories on this computer to the list
+  forget    Take a repository off the list. Nothing in it changes
+  discover  Look for repositories below a directory
+  info      Show visibility, size and default branch
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
       --json
@@ -1332,6 +1338,113 @@ Options:
           Print help
 ```
 
+#### `gmulti repo known`
+
+```text
+List the repositories on this computer that gm works with. The window shows the same list
+
+Usage: gmulti repo known [OPTIONS]
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti repo register`
+
+```text
+Add repositories on this computer to the list
+
+Usage: gmulti repo register [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Default: the current directory
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti repo forget`
+
+```text
+Take a repository off the list. Nothing in it changes
+
+Usage: gmulti repo forget [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti repo discover`
+
+```text
+Look for repositories below a directory
+
+Usage: gmulti repo discover [OPTIONS] [DIRECTORY]
+
+Arguments:
+  [DIRECTORY]
+          Default: your home directory
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --register
+          Add those that gm has already used to the list
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
 #### `gmulti repo info`
 
 ```text
@@ -1377,6 +1490,7 @@ Commands:
   setup    Show what is missing before a provider works, and how to get it. Changes nothing
   verify   Test a provider with the real service, in a repository that exists only for this test
   check    Like `setup --online` for one provider, but fails when something is missing
+  node     Show, start or stop the program that connects this computer to a network such as Radicle
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1593,6 +1707,291 @@ Arguments:
 
 
 Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti provider node`
+
+```text
+Show, start or stop the program that connects this computer to a network such as Radicle
+
+Usage: gmulti provider node [OPTIONS] <PROVIDER> [ACTION]
+
+Arguments:
+  <PROVIDER>
+
+
+  [ACTION]
+          [default: status]
+          [possible values: status, start, stop]
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --passphrase-stdin
+          Read the passphrase of the key from standard input
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+### `gmulti storage`
+
+```text
+Add, encrypt and check the storage that rclone keeps backups on
+
+Usage: gmulti storage [OPTIONS] <COMMAND>
+
+Commands:
+  list     List the configured storage, with what is encrypted and which logins are missing
+  kinds    List the storage types of the installed rclone with their support tier
+  add      Add a storage. rclone opens the browser for a login
+  encrypt  Put an encrypted remote (crypt) on top of a storage. Use this one for private
+           repositories
+  connect  Log in to a storage again with the browser
+  check    Check whether a storage can be read
+  remove   Remove the settings of a storage. Stored files stay, but an encrypted one loses its keys
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti storage list`
+
+```text
+List the configured storage, with what is encrypted and which logins are missing
+
+Usage: gmulti storage list [OPTIONS]
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti storage kinds`
+
+```text
+List the storage types of the installed rclone with their support tier
+
+Usage: gmulti storage kinds [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]
+          Only this type, with its fields
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti storage add`
+
+```text
+Add a storage. rclone opens the browser for a login
+
+Usage: gmulti storage add [OPTIONS] <NAME> <KIND>
+
+Arguments:
+  <NAME>
+          A new name, for example mydrive
+
+  <KIND>
+          The type, as `gmulti storage kinds` prints it
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --set <FIELD=VALUE>
+          A field that is no secret
+
+      --fields-stdin
+          Read more fields, such as passwords, as lines `field=value` from standard input
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+      --shared-client
+          Use the client ID that all users of rclone share for Google Drive. It is being retired
+
+  -h, --help
+          Print help
+
+Examples:
+  gmulti storage add usb local
+  gmulti storage add mydrive drive --set client_id=<your ID> --set scope=drive.file
+  printf 'pass=%s\n' "$PASSWORD" | gmulti storage add nas sftp --set host=nas.local --set user=me
+  --fields-stdin
+```
+
+#### `gmulti storage encrypt`
+
+```text
+Put an encrypted remote (crypt) on top of a storage. Use this one for private repositories
+
+Usage: gmulti storage encrypt [OPTIONS] --on <STORAGE> <NAME>
+
+Arguments:
+  <NAME>
+          A new name for the encrypted remote
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --on <STORAGE>
+          The storage that keeps the encrypted files
+
+      --dir <DIR>
+          Directory of the encrypted files. For a storage of type local a complete path
+
+          [default: gitmulti]
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+      --password-stdin
+          Read a password of your own from standard input. Otherwise gm makes a random one
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti storage connect`
+
+```text
+Log in to a storage again with the browser
+
+Usage: gmulti storage connect [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti storage check`
+
+```text
+Check whether a storage can be read
+
+Usage: gmulti storage check [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+
+Options:
+      --json
+          Print one JSON document on standard output
+
+      --non-interactive
+          Never ask questions. Confirmations are still required and must be given with --confirm
+
+          [env: GM_NON_INTERACTIVE=]
+
+      --dry-run
+          Show what would happen without changing anything
+
+  -h, --help
+          Print help
+```
+
+#### `gmulti storage remove`
+
+```text
+Remove the settings of a storage. Stored files stay, but an encrypted one loses its keys
+
+Usage: gmulti storage remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+
+Options:
+      --confirm <NAME>
+          Repeat the name to confirm
+
       --json
           Print one JSON document on standard output
 

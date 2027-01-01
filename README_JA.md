@@ -12,8 +12,8 @@
 
 Rust製です。Linuxを使う1人の利用者を想定しています。Windowsは設計で考慮しただけで、ビルドもテストもしていません。
 
-人が手で行う管理のために、GUIの `gmulti-gui` もあります。ログイン、公式クライアントの導入状況、バックアップ先、復元、
-機密検査の結果、診断を扱います。処理と設定はCLIと共通で、別にインストールします。CLIだけでも全機能を使えます。
+人が手で行う管理のために、GUIの `gmulti-gui` もあります。ログイン、鍵、公式クライアントの導入状況、
+クラウドストレージ、バックアップ先、復元、機密検査の結果、診断を扱います。処理と設定はCLIと共通で、別にインストールします。CLIだけでも全機能を使えます。
 
 ## 現在の状態
 
@@ -36,7 +36,7 @@ cargo install --path crates/gm-cli --bin gmulti --locked
 GUIは別のプログラムです。ビルドはCLIよりかなり大きくなります。
 
 ```sh
-cargo install --path crates/gm-gui --locked
+cargo install --path crates/gm-gui --locked   # アプリ一覧への登録は docs/INSTALL.md を参照
 ```
 
 ほかにGit 2.36以降(確認したのは2.98.0だけ)と [gitleaks](https://github.com/gitleaks/gitleaks) 8.19以降が必要です。詳細は
@@ -48,6 +48,7 @@ cargo install --path crates/gm-gui --locked
 gmulti doctor                                    # 導入済みのものと不足しているものを確認
 gmulti push -u origin main                       # 検査してPushし、結果を照合
 gmulti backup add mirror git@example.org:me/project.git
+gmulti storage add usb local                     # rcloneのストレージ。storage encrypt で暗号化リモートを重ねる
 gmulti backup add cloud rclone-bundle://my-crypt-remote/project
 gmulti sync --status                             # 実際のRemote Refと比較
 gmulti sync --verify                             # 全バックアップを端末の外から取得して確認

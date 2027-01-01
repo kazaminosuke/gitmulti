@@ -148,6 +148,7 @@ pub async fn export(ctx: &Ctx, p: &dyn Provider, to: &Path, phrase: Option<&Secr
         files.push(target.to_string_lossy().into_owned());
     }
     files.sort();
+    p.exported(ctx).await?;
     Ok(files)
 }
 

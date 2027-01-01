@@ -2,9 +2,10 @@
 
 mod common;
 
-use common::{Sandbox, world::World};
+use common::Sandbox;
+use serde_json::Value;
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn with_tool(id: &str, tool: &str, script: &str) -> Sandbox {
     let s = Sandbox::new();
@@ -264,37 +265,6 @@ esac"#;
 }
 
 #[test]
-fn storage_settings_are_copied_but_never_replaced() {
-    let w = World::new("rclone");
-    w.rclone();
-    let s = &w.s;
-    let conf = s.path("home/.config/rclone/rclone.conf");
-    let file = s.path("saved.conf");
-    fs::write(&file, "no settings\n").unwrap();
-    let import = ["account", "import", "rclone", "--from", file.to_str().unwrap()];
-    s.gm(&import).fails(2, "usage");
-    fs::write(&file, "[enc]\ntype = crypt\npassword = never-shown\n").unwrap();
-    let v = s.gm(&import).ok();
-    assert!(!v.to_string().contains("never-shown"));
-    assert!(fs::read_to_string(&conf).unwrap().contains("never-shown"));
-    s.gm(&import).fails(1, "rejected");
-    let to = s.path("copy.conf");
-    s.gm(&[
-        "account",
-        "export",
-        "rclone",
-        "--to",
-        to.to_str().unwrap(),
-        "--confirm-secret-export",
-    ])
-    .ok();
-    assert_eq!(fs::read(to).unwrap(), fs::read(conf).unwrap());
-    let v = s.gm(&["account", "list", "rclone"]).ok();
-    assert!(!v.to_string().contains("never-shown"));
-    assert!(v.to_string().contains("enc"));
-}
-
-#[test]
 fn twigpine_registers_the_existing_identity() {
     let s = with_tool(
         "twigpine",
@@ -368,54 +338,63 @@ fn versions_are_compared_with_what_gm_needs() {
     assert_eq!(v["data"]["setup"][0]["tools"][0]["version"], "6.5.1");
 }
 
+const RAD_KEY: &str = include_str!("common/rad.sh");
+
+/// A sandbox with a session, a Radicle key that `open-sesame` opens, and no SSH agent.
+fn with_locked_key() -> (Sandbox, common::NoAgentLeft) {
+    let mut s = with_tool("radicle", "rad", RAD_KEY);
+    let end = s.with_session();
+    s.tool("git-remote-rad", "#!/bin/sh\necho git-remote-rad 1.12.0");
+    fs::create_dir_all(s.path("home/.radicle/keys")).unwrap();
+    let key = s.path("home/.radicle/keys/radicle");
+    let made = s
+        .command("ssh-keygen", s.root())
+        .args(["-q", "-t", "ed25519", "-N", "open-sesame", "-C", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    (s, end)
+}
+
+fn step(s: &Sandbox, name: &str) -> (Value, Value) {
+    let v = s.gm(&["provider", "setup", "radicle"]).ok()["data"]["setup"][0].clone();
+    let steps = v["steps"].as_array().unwrap().clone();
+    let found = steps.into_iter().find(|x| x["name"] == name);
+    (v["ready"].clone(), found.unwrap_or_default()["status"].clone())
+}
+
+const UNLOCK: [&str; 5] = ["--json", "auth", "login", "radicle", "--passphrase-stdin"];
+
 /// A push with a locked key fails after everything was prepared, so the checks have to say it before.
+/// The agent that the unlocking needs must be found by programs that no terminal started.
 #[test]
 fn a_locked_radicle_key_is_shown_and_can_be_unlocked() {
-    let rad = r#"d=$HOME/.radicle
-case "$*" in
-  path) echo "$d";;
-  --version) echo 'rad 1.12.0';;
-  'self --did') echo did:key:z6Mkabc;;
-  'self --ssh-fingerprint') echo SHA256:own;;
-  'auth --stdin') read -r p; [ "$p" = open-sesame ] || { echo 'error: Passphrase is invalid' >&2; exit 1; }; [ -z "$NO_AGENT" ] || exit 0; echo SHA256:own > "$HOME/agent";;
-  'node status') echo 'Node is stopped';;
-esac"#;
-    let mut s = with_tool("radicle", "rad", rad);
-    s.tool("git-remote-rad", "#!/bin/sh\necho git-remote-rad 1.12.0");
-    s.tool(
-        "ssh-add",
-        "#!/bin/sh\n[ -z \"$NO_AGENT\" ] || exit 2\necho '256 SHA256:other x (ED25519)'\n[ ! -e \"$HOME/agent\" ] || echo \"256 $(cat \"$HOME/agent\") Radicle (ED25519)\"\n",
-    );
-    let step = |s: &Sandbox| {
-        let v = s.gm(&["provider", "setup", "radicle"]).ok()["data"]["setup"][0].clone();
-        let steps = v["steps"].as_array().unwrap().clone();
-        let key = steps.into_iter().find(|x| x["name"] == "key");
-        (v["ready"].clone(), key.unwrap_or_default())
-    };
-    let unlock = ["--json", "auth", "login", "radicle", "--passphrase-stdin"];
-    // Without an identity the same command of the tool would create one.
-    fs::create_dir_all(s.path("home/.radicle/keys")).unwrap();
-    s.gm_stdin(&unlock, "open-sesame\n").fails(3, "auth_required");
-    assert!(!log(&s).contains("auth --stdin"));
+    let (mut s, _end) = with_locked_key();
+    assert_eq!(step(&s, "key"), (false.into(), "todo".into()));
+    // Looking at it starts nothing.
+    let own = s.path("run/gmulti/ssh-agent");
+    assert!(!own.exists());
 
-    // The start of a key with the cipher aes256-ctr.
-    let key =
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAAAAAA\n";
-    fs::write(s.path("home/.radicle/keys/radicle"), key).unwrap();
-    fs::write(s.path("home/.radicle/keys/radicle.pub"), "ssh-ed25519 AAAA\n").unwrap();
-    let (ready, key) = step(&s);
-    assert_eq!((ready, &key["status"]), (false.into(), &"todo".into()), "{key}");
-
-    let r = s.gm_stdin(&unlock, "wrong-phrase\n");
+    let r = s.gm_stdin(&UNLOCK, "wrong-phrase\n");
     assert!(!r.stdout.contains("wrong-phrase") && !r.stderr.contains("wrong-phrase"));
-    r.fails(1, "external_tool_failed");
+    r.fails(3, "auth_failed");
     // `rad` also succeeds when it could not give the key to an agent.
-    s.env.push(("NO_AGENT".into(), "1".into()));
-    s.gm_stdin(&unlock, "open-sesame\n").fails(3, "auth_required");
+    s.env.push(("DEAF".into(), "1".into()));
+    s.gm_stdin(&UNLOCK, "open-sesame\n").fails(3, "auth_required");
     s.env.pop();
-    s.gm_stdin(&unlock, "open-sesame\n").ok();
-    let (ready, key) = step(&s);
-    assert_eq!((ready, &key["status"]), (true.into(), &"ok".into()), "{key}");
+    s.gm_stdin(&UNLOCK, "open-sesame\n").ok();
+    assert_eq!(step(&s, "key"), (true.into(), "ok".into()));
+    s.gm_stdin(&UNLOCK, "open-sesame\n").ok();
+    let agents = Command::new("pgrep")
+        .args(["-fc", &own.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&agents.stdout).trim(),
+        "1",
+        "one agent is enough"
+    );
     s.assert_not_stored("open-sesame");
 
     s.gm_stdin(
@@ -423,4 +402,66 @@ esac"#;
         "open-sesame\n",
     )
     .fails(2, "usage");
+}
+
+/// Without a key the same command of the tool would create a new identity.
+#[test]
+fn nothing_is_unlocked_without_an_identity() {
+    let (s, _end) = with_locked_key();
+    fs::remove_dir_all(s.path("home/.radicle/keys")).unwrap();
+    s.gm_stdin(&UNLOCK, "open-sesame\n").fails(3, "auth_required");
+    assert!(!log(&s).contains("auth --stdin"));
+    assert!(!s.path("run/gmulti").exists());
+}
+
+/// An agent of the user comes before one of gm, and a program without its address finds it.
+#[test]
+fn an_agent_that_runs_is_used_again() {
+    let (mut s, _end) = with_locked_key();
+    let socket = s.path("run/mine");
+    let mut agent = s
+        .command("ssh-agent", s.root())
+        .args(["-D", "-a"])
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !socket.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    s.env
+        .push(("SSH_AUTH_SOCK".into(), socket.to_string_lossy().into_owned()));
+    s.gm_stdin(&UNLOCK, "open-sesame\n").ok();
+    assert!(!s.path("run/gmulti/ssh-agent").exists());
+    // A launcher does not know the variable.
+    s.env.pop();
+    assert_eq!(step(&s, "key").1, "ok");
+    agent.kill().unwrap();
+    agent.wait().unwrap();
+    // The address of a dead agent is no agent.
+    assert_eq!(step(&s, "key").1, "todo");
+}
+
+#[test]
+fn the_radicle_node_starts_and_stops() {
+    let (s, _end) = with_locked_key();
+    let node = |more: &[&str]| s.gm(&[&["provider", "node", "radicle"], more].concat());
+    let v = node(&[]).ok();
+    assert_eq!(v["data"]["node"]["running"], false);
+    assert_eq!(v["data"]["node"]["needs_passphrase"], true);
+    node(&["start"]).fails(3, "auth_required");
+    let start = ["--json", "provider", "node", "radicle", "start", "--passphrase-stdin"];
+    s.gm_stdin(&start, "wrong-phrase\n").fails(3, "auth_failed");
+    assert!(!s.path("home/node").exists());
+    assert_eq!(node(&["start", "--dry-run"]).ok()["data"]["dry_run"], true);
+    let v = s.gm_stdin(&start, "open-sesame\n").ok();
+    assert_eq!(v["data"]["node"]["running"], true);
+    assert_eq!(v["data"]["node"]["id"], "z6Mkabc");
+    // The same passphrase opened the key for pushes too.
+    assert_eq!(step(&s, "key").1, "ok");
+    assert!(!log(&s).contains("open-sesame"));
+    node(&["start"]).ok();
+    assert_eq!(node(&["stop"]).ok()["data"]["node"]["running"], false);
+    node(&["stop"]).ok();
+    s.gm(&["provider", "node", "github"]).fails(9, "unsupported");
 }

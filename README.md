@@ -12,8 +12,8 @@
 
 It is written in Rust and made for one user on Linux. Windows was kept in mind but never built or tested.
 
-`gmulti-gui` is a window for the same work that people do by hand: logins, official programs, backup targets, restore,
-findings and checks. It uses the same code and settings, is installed separately, and the command line never needs it.
+`gmulti-gui` is a window for the same work that people do by hand: logins, keys, official programs, cloud storage, backup
+targets, restore, findings and checks. It uses the same code and settings, is installed separately, and the command line never needs it.
 
 ## Status
 
@@ -36,7 +36,7 @@ and some shell configurations have an alias with that name. `gmulti doctor` repo
 The window is a program of its own, and its build is much larger:
 
 ```sh
-cargo install --path crates/gm-gui --locked
+cargo install --path crates/gm-gui --locked   # docs/INSTALL.md shows how to add it to the launcher
 ```
 
 You also need Git 2.36 or later (tested only with 2.98.0) and [gitleaks](https://github.com/gitleaks/gitleaks) 8.19 or later. See
@@ -48,6 +48,7 @@ You also need Git 2.36 or later (tested only with 2.98.0) and [gitleaks](https:/
 gmulti doctor                                    # what is installed, what is missing
 gmulti push -u origin main                       # scan, push, verify
 gmulti backup add mirror git@example.org:me/project.git
+gmulti storage add usb local                     # storage of rclone; `storage encrypt` puts a crypt remote on top
 gmulti backup add cloud rclone-bundle://my-crypt-remote/project
 gmulti sync --status                             # compares the real remote refs
 gmulti sync --verify                             # reads every backup back from outside this computer

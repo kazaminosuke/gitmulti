@@ -8,7 +8,6 @@ use crate::words::size;
 use anti_webui::core::prelude::*;
 use anti_webui_md3e::components::*;
 use anti_webui_md3e::icons;
-use anti_webui_md3e::typography::TextStyle;
 use gm_core::accounts;
 use gm_core::provider::*;
 use gm_core::setup::ToolState;
@@ -62,101 +61,116 @@ fn account_name(a: &ops::Account) -> Option<String> {
     a.login.as_ref().and_then(|l| l.account.clone()).or(known.map(label))
 }
 
-/// A public key is longer than a tile. Its page shows all of it.
+/// A public key is longer than a line of the list. Its page shows all of it.
 fn shortened(name: &str) -> String {
     let all: Vec<char> = name.chars().collect();
-    if all.len() <= 32 {
+    if all.len() <= 28 {
         return name.to_owned();
     }
-    all[..18].iter().chain(&['…']).chain(&all[all.len() - 10..]).collect()
+    all[..14].iter().chain(&['…']).chain(&all[all.len() - 8..]).collect()
+}
+
+fn symbol(k: Kind) -> &'static icons::Symbol {
+    match k {
+        Kind::Hosted => icons::CLOUD,
+        Kind::Decentralized => icons::HUB,
+        Kind::Helper => icons::TERMINAL,
+        Kind::Storage => icons::DATABASE,
+    }
 }
 
 pub fn list(app: App) -> Div {
-    let mine = app
-        .backend
-        .registry
-        .0
-        .iter()
-        .map(|p| p.descriptor())
-        .collect::<Vec<_>>();
-    let cards = dyn_view(move || {
+    let all: Vec<_> = app.backend.registry.0.iter().map(|p| p.descriptor()).collect();
+    let lines = dyn_view(move || {
         let rows = app.rows.get();
         // What is in use comes first, so that it is not lost between the others.
-        let mut all = mine.clone();
-        all.sort_by_key(|d| {
-            let on = rows[d.id].account.as_ref().is_some_and(|a| a.setup.enabled);
-            (!on, d.name.to_lowercase())
-        });
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(12.0_f32)
-            .children(all.into_iter().map(|d| tile(app, d, &rows[d.id])))
+        let (mut used, mut others): (Vec<&Descriptor>, Vec<_>) = all
+            .iter()
+            .copied()
+            .partition(|d| rows[d.id].account.as_ref().is_some_and(|a| a.setup.enabled));
+        let mut d = col().gap(2.0_f32);
+        for (name, part) in [
+            (app.t("利用中", "In use"), &mut used),
+            (app.t("その他のサービス", "Other services"), &mut others),
+        ] {
+            part.sort_by_key(|d| d.name.to_lowercase());
+            if !part.is_empty() {
+                d = d
+                    .child(group(name))
+                    .children(part.iter().map(|d| line(app, d, &rows[d.id])).collect::<Vec<_>>());
+            }
+        }
+        d
     });
-    screen(
-        app.t("アカウント", "Accounts"),
-        app.t(
-            "各サービスの認証状態と公式クライアントを管理します",
-            "Logins and official programs of each service",
-        ),
-        vec![act(
-            app.t("すべて再確認", "Check all again"),
-            ButtonStyle::tonal().icon(icons::REFRESH),
-            move || {
-                app.check_all();
-                app.check_safe();
-            },
-        )],
-        col().gap(16.0_f32).child(super::system::first_steps(app)).child(cards),
+    let head = Head::new(app.t("アカウント", "Accounts")).actions(vec![icon_act(
+        icons::REFRESH,
+        app.t("すべて再確認", "Check all again"),
+        move || {
+            app.check_all();
+            app.check_safe();
+        },
+    )]);
+    let mut content = col().gap(8.0_f32);
+    if !super::two_panes(app) {
+        content = content.child(super::system::first_steps(app));
+    }
+    pane(head, content.child(lines))
+}
+
+fn line(app: App, d: &'static Descriptor, r: &Row) -> Div {
+    let (state, tone) = summary(app, r);
+    let who = r.account.as_ref().and_then(account_name).map(|w| shortened(&w));
+    let end = if r.busy {
+        div().child(indeterminate_circular_progress().w(20.0).h(20.0))
+    } else if tone == Mood::Quiet {
+        div()
+    } else {
+        mark(tone)
+    };
+    let detail = match (&who, tone) {
+        (Some(who), Mood::Good) => who.clone(),
+        (_, Mood::Quiet) => app.kind(d.kind).to_owned(),
+        _ => state.clone(),
+    };
+    entry(
+        Entry {
+            symbol: symbol(d.kind),
+            name: app.core(d.name),
+            detail,
+            spoken: format!("{}: {state}", app.core(d.name)),
+            end: Some(end),
+        },
+        move || app.place.with(|p| *p == Place::Account(d.id)),
+        move || app.go(Place::Account(d.id)),
     )
 }
 
-fn tile(app: App, d: &'static Descriptor, r: &Row) -> Div {
-    let (state, tone) = summary(app, r);
-    let who = r.account.as_ref().and_then(account_name).unwrap_or_default();
-    let label = format!("{}: {state}", d.name);
-    let mut inside = col()
-        .gap(8.0_f32)
-        .p(16.0_f32)
-        .child(
-            row()
-                .justify_between()
-                .child(title(d.name).select_none())
-                .child(TextStyle::LABEL_MEDIUM.apply(text(app.kind(d.kind)))),
-        )
-        .child(row().child(chip(state, tone)));
-    if r.busy {
-        inside = inside.child(indeterminate_linear_progress().w(pct(100.0)));
-    } else if !who.is_empty() {
-        inside = inside.child(muted(shortened(&who)).select_none());
-    }
-    clickable_card(CardKind::Outlined)
-        .w(300.0)
-        .flex_grow(1.0_f32)
-        .max_w(520.0)
-        .overflow_hidden()
-        .access(move |a| a.role(Role::Button).label(label.clone()))
-        .on_click(move |_| app.go(Place::Account(d.id)))
-        .child(inside)
+/// Beside the list as long as no service is chosen.
+pub fn nothing(app: App) -> Div {
+    page(
+        Head::new(app.t("ようこそ", "Welcome")),
+        None,
+        col().gap(16.0_f32).child(super::system::first_steps(app)).child(empty(
+            icons::ACCOUNT_CIRCLE,
+            app.t("サービスを選んでください", "Choose a service"),
+            app.t(
+                "ログイン、公式クライアント、アカウントの鍵を管理できます。",
+                "Its page has the login, the official programs and the keys.",
+            ),
+            None,
+        )),
+    )
 }
 
 pub fn one(app: App, id: &'static str) -> Div {
     let p = provider(app, id);
     let d = p.descriptor();
     let page_of = d.homepage;
-    let mut actions = vec![
-        icon_act(
-            icons::ARROW_BACK,
-            app.t("一覧へ戻る", "Back to the list"),
-            move || app.go(Place::Accounts),
-        ),
-        act(
-            app.t("接続を確認", "Check now"),
-            ButtonStyle::tonal().icon(icons::REFRESH),
-            move || app.check(id, true),
-        ),
-    ];
+    let mut actions = vec![act(
+        app.t("接続を確認", "Check now"),
+        ButtonStyle::tonal().icon(icons::REFRESH),
+        move || app.check(id, true),
+    )];
     if page_of.starts_with("https://") {
         actions.push(icon_act(
             icons::OPEN_IN_BROWSER,
@@ -182,20 +196,119 @@ pub fn one(app: App, id: &'static str) -> Div {
     let content = dyn_view(move || {
         let r = app.rows.with(|r| r[id].clone());
         let p = provider(app, id);
-        let mut all = col().gap(16.0_f32).child(state(app, p.as_ref(), &r));
-        if !d.tools.is_empty() {
-            all = all.child(programs(app, d, &r));
+        let mut left = vec![state(app, p.as_ref(), &r), login(app, p.as_ref(), &r)];
+        if p.has_node() {
+            left.push(node(app, d, app.nodes.with(|n| n.get(id).cloned())));
         }
-        all = all.child(login(app, p.as_ref(), &r));
         if implemented(d, Capability::IdentityCreate) || implemented(d, Capability::IdentityImport) {
-            all = all.child(identities(app, d));
+            left.push(identities(app, d));
+        }
+        let mut right = vec![];
+        if d.kind == Kind::Storage {
+            right.push(storage_link(app));
+        }
+        if !d.tools.is_empty() {
+            right.push(programs(app, d, &r));
         }
         if implemented(d, Capability::RepoList) || implemented(d, Capability::RepoCreate) {
-            all = all.child(repositories(app, d, &r));
+            right.push(repositories(app, d, &r));
         }
-        all.child(about(app, d))
+        right.push(about(app, d));
+        columns(left, right)
     });
-    screen(d.name, &subtitle, actions, content)
+    page(
+        Head::new(&app.core(d.name))
+            .subtitle(subtitle)
+            .back(super::back(app))
+            .actions(actions),
+        None,
+        content,
+    )
+}
+
+fn storage_link(app: App) -> Div {
+    section(
+        app.t("ストレージ", "Storage"),
+        vec![act(
+            app.t("ストレージを開く", "Open the storage"),
+            ButtonStyle::tonal().icon(icons::DATABASE),
+            move || app.go(Place::Storage),
+        )],
+        muted(app.t(
+            "クラウドストレージの追加、ログイン、暗号化は「ストレージ」画面で行います。",
+            "Cloud storage is added, connected and encrypted on the page Storage.",
+        )),
+    )
+}
+
+/// The program that connects this computer to a network.
+fn node(app: App, d: &'static Descriptor, state: Option<NodeState>) -> Div {
+    let id = d.id;
+    let busy = move || app.jobs.with(|j| !j.is_empty());
+    let Some(s) = state else {
+        return section(
+            app.t("ノード", "Node"),
+            vec![],
+            muted(app.t(
+                "公式クライアントを導入すると、ここで状態を確認できます",
+                "Its state is shown here when the official program is installed",
+            )),
+        );
+    };
+    let (word, tone) = if s.running {
+        (app.t("起動中", "Running"), Mood::Good)
+    } else {
+        (app.t("停止中", "Stopped"), Mood::Note)
+    };
+    let detail = match (s.running, app.japanese()) {
+        (true, _) if s.connections == 0 => app
+            .t(
+                "まだ他のノードに接続していません。",
+                "It is not connected to other nodes yet.",
+            )
+            .into(),
+        (true, true) => format!("他の{}台のノードに接続しています。", s.connections),
+        (true, false) => format!("Connected to {} other node(s).", s.connections),
+        (false, _) => app
+            .t(
+                "停止している間は、変更が他のノードに届きません。",
+                "While it is stopped, other nodes get none of your changes.",
+            )
+            .into(),
+    };
+    let mut content = col().child(muted(detail));
+    if let Some(name) = &s.id {
+        content = content.child(copyable(app, name.clone()));
+    }
+    let needs = s.needs_passphrase;
+    let button = if s.running {
+        labelled(
+            app.t("停止", "Stop the node"),
+            ButtonStyle::outlined().icon(icons::STOP).disabled_when(busy),
+        )
+        .on_click(move |_| app.stop_node(id))
+    } else {
+        labelled(
+            app.t("起動", "Start the node"),
+            ButtonStyle::filled().icon(icons::PLAY_ARROW).disabled_when(busy),
+        )
+        .on_click(move |_| {
+            if needs {
+                app.form.set(Some(Form::StartNode(id)));
+            } else {
+                app.start_node(id, None);
+            }
+        })
+    };
+    section(
+        app.t("ノード", "Node"),
+        vec![chip(word, tone)],
+        content.child(row().child(button).child(act(
+            app.t("状態を更新", "Look again"),
+            ButtonStyle::text(),
+            move || app.check_node(id),
+        ))),
+    )
 }
 
 fn state(app: App, p: &dyn Provider, r: &Row) -> Div {
@@ -229,18 +342,21 @@ fn state(app: App, p: &dyn Provider, r: &Row) -> Div {
         ));
     }
     if let Some(a) = &r.account {
-        lines = lines.children(a.setup.steps.iter().filter(|s| s.name != "enabled").map(|s| {
+        // What is fine with the official programs stands in their own section.
+        let tools = &a.setup.tools;
+        let shown =
+            |s: &&Step| s.name != "enabled" && (s.status != StepStatus::Ok || !tools.iter().any(|t| t.name == s.name));
+        lines = lines.children(a.setup.steps.iter().filter(shown).map(|s| {
             let tone = match s.status {
                 StepStatus::Ok => Mood::Good,
                 StepStatus::Note => Mood::Note,
                 StepStatus::Todo => Mood::Bad,
             };
-            state_line(
-                tone,
-                app.step(&s.name),
-                app.core(&s.detail),
-                s.fix.as_deref().map(|f| app.core(f)),
-            )
+            let solve = (s.status != StepStatus::Ok)
+                .then(|| solution(app, p, &s.name))
+                .flatten();
+            let fix = s.fix.as_deref().filter(|_| solve.is_none()).map(|f| app.core(f));
+            solved_line(tone, app.step(&s.name), app.core(&s.detail), fix, solve)
         }));
         if let Some(login) = &a.login {
             let who = match login.managed_by.as_str() {
@@ -276,6 +392,23 @@ fn state(app: App, p: &dyn Provider, r: &Row) -> Div {
             .child(divider())
             .child(lines),
     )
+}
+
+/// The button that does what a step asks for, if this window can.
+fn solution(app: App, p: &dyn Provider, step: &str) -> Option<Div> {
+    let d = p.descriptor();
+    let id = d.id;
+    let form = |label: &str, f: Form| Some(act(label, ButtonStyle::tonal(), move || app.form.set(Some(f.clone()))));
+    match step {
+        "key" if p.unlocks() => form(app.t("鍵のロックを解除", "Unlock the key"), Form::Unlock(id)),
+        "account" if implemented(d, Capability::Login) => form(app.t("ログイン", "Log in"), Form::Token(id)),
+        "crypt remote" | "key copy" | "storage login" | "client ID" => Some(act(
+            app.t("ストレージを開く", "Open the storage"),
+            ButtonStyle::tonal(),
+            move || app.go(Place::Storage),
+        )),
+        _ => None,
+    }
 }
 
 fn enable(app: App, d: &'static Descriptor, on: bool) {
@@ -361,7 +494,13 @@ fn login(app: App, p: &dyn Provider, r: &Row) -> Div {
     let id = d.id;
     let known = r.account.as_ref().and_then(|a| a.setup.authenticated);
     let mut buttons = vec![];
-    if implemented(d, Capability::Login) {
+    // Without the official program there is nobody to log in with, and its section says how to get it.
+    let absent = d.token.is_none()
+        && r.account
+            .as_ref()
+            .is_some_and(|a| a.setup.tools.iter().any(|t| !t.installed));
+    // The state has the button that unlocks a key, next to the line that says it is locked.
+    if implemented(d, Capability::Login) && !p.unlocks() && !absent {
         let label = match (d.token.is_some(), known) {
             (_, Some(true)) => app.t("別のアカウントでログイン", "Log in again"),
             (true, _) => app.t("トークンでログイン", "Log in with a token"),
@@ -371,14 +510,7 @@ fn login(app: App, p: &dyn Provider, r: &Row) -> Div {
             app.form.set(Some(Form::Token(id)));
         }));
     }
-    if p.unlocks() {
-        buttons.push(act(
-            app.t("鍵のロックを解除", "Unlock the key"),
-            ButtonStyle::tonal().icon(icons::LOCK_OPEN),
-            move || app.form.set(Some(Form::Unlock(id))),
-        ));
-    }
-    if implemented(d, Capability::Logout) && known != Some(false) {
+    if implemented(d, Capability::Logout) && known != Some(false) && !absent {
         buttons.push(act(
             app.t("ログアウト", "Log out"),
             ButtonStyle::outlined().icon(icons::LOGOUT),
@@ -413,7 +545,7 @@ fn login(app: App, p: &dyn Provider, r: &Row) -> Div {
                 .gap(2.0_f32)
                 .flex_1()
                 .child(body(label(&i)))
-                .child(muted(i.id.clone())),
+                .children((label(&i) != i.id).then(|| muted(i.id.clone()))),
         );
         if i.active {
             line = line.child(chip(app.t("使用中", "In use"), Mood::Good));
@@ -431,6 +563,12 @@ fn login(app: App, p: &dyn Provider, r: &Row) -> Div {
         line
     });
     let mut content = col().children(lines);
+    if absent {
+        content = content.child(muted(app.t(
+            "ログインには公式クライアントが必要です。",
+            "The login needs the official program.",
+        )));
+    }
     if let Some(t) = d.token {
         content = content.child(muted(format!(
             "{} {}",

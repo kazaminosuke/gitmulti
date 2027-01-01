@@ -16,163 +16,162 @@ use gm_core::{scan as core_scan, targets};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-fn name_of(path: &std::path::Path) -> String {
+pub fn name_of(path: &std::path::Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
 }
 
-/// The field and the buttons that add a repository.
-fn adder(app: App) -> Div {
-    let typed = signal(String::new());
-    let add = move || {
-        let text = typed.get_untracked();
-        if !text.trim().is_empty() {
-            typed.set(String::new());
-            app.add_repository(path_of(&text));
-        }
-    };
-    section(
+fn add_button(app: App, style: ButtonStyle) -> Div {
+    act(
         app.t("リポジトリを追加", "Add a repository"),
-        vec![],
-        col()
-            .child(
-                outlined_text_field(
-                    typed,
-                    TextFieldStyle::new()
-                        .label(app.t("フォルダーのパス", "Path of the directory"))
-                        .placeholder("~/develop/project")
-                        .on_submit(move |_| add()),
-                )
-                .w(pct(100.0)),
-            )
-            .child(
-                row()
-                    .child(
-                        labelled(
-                            app.t("追加", "Add"),
-                            ButtonStyle::filled()
-                                .icon(icons::ADD)
-                                .disabled_when(move || typed.with(|t| t.trim().is_empty())),
-                        )
-                        .on_click(move |_| add()),
-                    )
-                    .child(super::forms::chooser(app, true, move |p| app.add_repository(p))),
-            )
-            .child(muted(app.t(
-                "フォルダーをこの画面にドラッグしても追加できます",
-                "You can also drag a directory onto this page",
-            ))),
+        style.icon(icons::ADD),
+        move || app.form.set(Some(Form::AddRepository)),
     )
 }
 
 pub fn list(app: App) -> Div {
     let known = dyn_view(move || {
-        let (all, current) = app.prefs.with(|p| (p.repositories.clone(), p.current.clone()));
+        let all = app.known.get();
         if all.is_empty() {
             return empty(
                 icons::FOLDER,
                 app.t("リポジトリはまだありません", "There are no repositories yet"),
                 app.t(
-                    "既存のGitリポジトリを追加すると、バックアップと復元を管理できます。",
-                    "Add a Git repository of this computer to manage its backups.",
+                    "`gmulti` で使ったリポジトリは、ここに自動で並びます。フォルダーをウィンドウにドロップしても追加できます。",
+                    "Repositories that `gmulti` has used appear here by themselves. You can also drop a directory on the window.",
                 ),
-                None,
+                Some(add_button(app, ButtonStyle::filled())),
             );
         }
-        col().children(all.into_iter().map(|path| {
-            let chosen = current.as_ref() == Some(&path);
-            let (to_open, to_forget) = (path.clone(), path.clone());
-            let open = move || {
-                app.open(to_open.clone());
-                app.go(Place::Backups);
-            };
-            let mut line = row().justify_between().child(
-                col()
-                    .gap(2.0_f32)
-                    .flex_1()
-                    .child(title(name_of(&path)))
-                    .child(muted(path.display().to_string())),
-            );
-            if chosen {
-                line = line.child(chip(app.t("選択中", "Chosen"), Mood::Good));
-            }
-            card().child(
-                line.child(act(app.t("開く", "Open"), ButtonStyle::tonal(), open))
-                    .child(icon_act(
-                        icons::DELETE,
-                        app.t("一覧から外す", "Remove from the list"),
-                        move || {
-                            let path = to_forget.clone();
-                            app.ask(
-                                app.t("一覧から外しますか?", "Remove from the list?"),
-                                app.t(
-                                    "ファイル、バックアップ、設定はそのまま残ります。",
-                                    "The files, the backups and the settings stay.",
-                                ),
-                                app.t("外す", "Remove"),
-                                move || app.forget(&path),
-                            );
-                        },
-                    )),
+        col().gap(2.0_f32).children(all.iter().map(|k| {
+            let (path, name) = (k.path.clone(), name_of(&k.path));
+            let gone = !path.exists();
+            let chosen = path.clone();
+            entry(
+                Entry {
+                    symbol: if gone { icons::FOLDER_OFF } else { icons::FOLDER },
+                    detail: home_path(&path),
+                    spoken: format!("{}: {name}", app.t("開く", "Open")),
+                    name,
+                    end: gone.then(|| mark(Mood::Bad)),
+                },
+                move || app.prefs.with(|p| p.current.as_ref() == Some(&chosen)),
+                move || {
+                    app.open(path.clone());
+                    // The chosen tab stays while one goes through the list.
+                    if app.place.with_untracked(|p| p.list().is_none()) {
+                        app.go(Place::Backups);
+                    }
+                },
             )
         }))
     });
-    screen(
-        app.t("リポジトリ", "Repositories"),
-        app.t("このアプリで管理するリポジトリ", "What this window manages"),
-        vec![],
-        col().gap(16.0_f32).child(known).child(adder(app)),
+    pane(
+        Head::new(app.t("リポジトリ", "Repositories")).actions(vec![icon_act(
+            icons::ADD,
+            app.t("リポジトリを追加", "Add a repository"),
+            move || app.form.set(Some(Form::AddRepository)),
+        )]),
+        known,
     )
-    .on_files(move |files, _| {
-        for path in files.iter().filter_map(|f| f.path()) {
-            app.add_repository(path.to_path_buf());
+}
+
+/// `~/` is shorter and as clear.
+pub fn home_path(path: &std::path::Path) -> String {
+    match std::env::home_dir().and_then(|h| path.strip_prefix(h).ok().map(ToOwned::to_owned)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+pub fn nothing(app: App) -> Div {
+    page(
+        Head::default(),
+        None,
+        empty(
+            icons::FOLDER_OPEN,
+            app.t("リポジトリが選ばれていません", "No repository is chosen"),
+            app.t(
+                "一覧から選ぶか、新しく追加してください。",
+                "Choose one from the list, or add one.",
+            ),
+            Some(add_button(app, ButtonStyle::tonal())),
+        ),
+    )
+}
+
+const TABS: [Place; 4] = [Place::Backups, Place::Restore, Place::Scan, Place::History];
+
+/// Everything about the chosen repository.
+pub fn one(app: App, place: Place) -> Div {
+    let Some(path) = app.prefs.with_untracked(|p| p.current.clone()) else {
+        return nothing(app);
+    };
+    let at = TABS.iter().position(|t| *t == place).unwrap_or(0);
+    let labels = vec![
+        tab(app.t("バックアップ", "Backups")),
+        tab(app.t("復元", "Restore")),
+        tab(app.t("機密検査", "Secrets")),
+        tab(app.t("履歴", "History")),
+    ];
+    let bar = tabs(
+        labels,
+        Binding::new(move || at, move |i: usize| app.go(TABS[i.min(3)].clone())),
+    );
+    let (actions, content) = match place {
+        Place::Restore => restore(app),
+        Place::Scan => scan(app),
+        Place::History => history(app),
+        _ => backups(app),
+    };
+    let to_forget = path.clone();
+    let mut all = vec![];
+    all.extend(actions);
+    all.push(icon_act(
+        icons::PLAYLIST_REMOVE,
+        app.t("一覧から外す", "Remove from the list"),
+        move || {
+            let path = to_forget.clone();
+            app.ask(
+                app.t("一覧から外しますか?", "Remove from the list?"),
+                app.t(
+                    "ファイル、バックアップ、設定はそのまま残ります。",
+                    "The files, the backups and the settings stay.",
+                ),
+                app.t("外す", "Remove"),
+                move || app.forget(&path),
+            );
+        },
+    ));
+    page(
+        Head::new(&name_of(&path))
+            .subtitle(home_path(&path))
+            .back(super::back(app))
+            .actions(all),
+        Some(bar),
+        content,
+    )
+}
+
+type Part = (Vec<Div>, View);
+
+/// What is known about the chosen repository, or the reason why there is nothing to show.
+fn about_repo(app: App, content: impl Fn(Rc<RepoData>) -> Div + 'static) -> View {
+    dyn_view(move || {
+        if let Some(d) = app.repo.get() {
+            return content(d);
         }
+        if let Some(e) = app.repo_error.get() {
+            let hint = e.hint.as_deref().map(|h| app.core(h));
+            return card().child(state_line(Mood::Bad, app.error(e.code), app.core(&e.message), hint));
+        }
+        col().child(indeterminate_linear_progress().w(pct(100.0)))
     })
 }
 
-/// A page about the chosen repository, or the reason why there is nothing to show.
-fn about_repo(app: App, heading: &str, actions: Vec<Div>, content: impl Fn(Rc<RepoData>) -> Div + 'static) -> Div {
-    let subtitle = app
-        .prefs
-        .with_untracked(|p| p.current.as_ref().map(|c| c.display().to_string()))
-        .unwrap_or_default();
-    let choose = move || {
-        act(
-            app.t("リポジトリを選ぶ", "Choose a repository"),
-            ButtonStyle::filled().icon(icons::FOLDER_OPEN),
-            move || app.go(Place::Repositories),
-        )
-    };
-    screen(
-        heading,
-        &subtitle,
-        actions,
-        dyn_view(move || {
-            if let Some(d) = app.repo.get() {
-                return content(d);
-            }
-            if let Some(e) = app.repo_error.get() {
-                return empty(icons::ERROR, app.error(e.code), &app.core(&e.message), Some(choose()));
-            }
-            if app.prefs.with(|p| p.current.is_some()) {
-                return col().child(indeterminate_linear_progress().w(pct(100.0)));
-            }
-            empty(
-                icons::FOLDER_OPEN,
-                app.t("リポジトリが選ばれていません", "No repository is chosen"),
-                app.t(
-                    "管理するリポジトリを追加するか、一覧から選んでください。",
-                    "Add a repository, or choose one from the list.",
-                ),
-                Some(choose()),
-            )
-        }),
-    )
-}
-
-pub fn backups(app: App) -> Div {
+fn backups(app: App) -> Part {
     let some = move || {
         app.repo
             .with(|r| r.as_ref().is_some_and(|r| !r.config.backups.is_empty()))
@@ -196,27 +195,44 @@ pub fn backups(app: App) -> Div {
             |a| a.synchronise(vec![], false),
         ),
     ];
-    about_repo(app, app.t("バックアップ", "Backups"), actions, move |d| {
+    let view = about_repo(app, move |d| {
         let live = app.live.get();
-        let mut all = col().gap(16.0_f32).child(primary(app, &d));
+        let add = act(
+            app.t("バックアップ先を追加", "Add a backup target"),
+            ButtonStyle::tonal().icon(icons::ADD),
+            move || app.form.set(Some(Form::AddTarget(String::new()))),
+        );
+        let first = primary(app, &d);
         if d.config.backups.is_empty() {
-            all = all.child(empty(
+            return col().gap(16.0_f32).child(first).child(empty(
                 icons::CLOUD_OFF,
                 app.t("バックアップ先がありません", "There is no backup target"),
                 app.t(
                     "バックアップ先を追加すると、`gmulti push` のたびに同期します。",
                     "With a target, every `gmulti push` also updates the copy.",
                 ),
-                None,
+                Some(add),
             ));
         }
-        all.children(d.config.backups.iter().map(|b| target(app, &d, b, live.get(&b.name))))
-            .child(row().child(act(
-                app.t("バックアップ先を追加", "Add a backup target"),
-                ButtonStyle::tonal().icon(icons::ADD),
-                move || app.form.set(Some(Form::AddTarget)),
-            )))
-    })
+        // What needs a look comes first, and the columns get the cards in turn.
+        let trouble = |b: &BackupTarget| {
+            let bad = d.states.get(&b.name).is_some_and(|s| s.status == TargetStatus::Failed);
+            !(bad && b.enabled)
+        };
+        let mut targets: Vec<&BackupTarget> = d.config.backups.iter().collect();
+        targets.sort_by_key(|b| trouble(b));
+        let (mut left, mut right) = (vec![], vec![]);
+        for (i, b) in targets.into_iter().enumerate() {
+            let side = if i % 2 == 0 { &mut left } else { &mut right };
+            side.push(target(app, &d, b, live.get(&b.name)));
+        }
+        col()
+            .gap(16.0_f32)
+            .child(first)
+            .child(columns(left, right))
+            .child(row().child(add))
+    });
+    (actions, view)
 }
 
 fn primary(app: App, d: &RepoData) -> Div {
@@ -482,8 +498,8 @@ fn restore_buttons(app: App, source: Source, whole: bool) -> Div {
     d
 }
 
-pub fn restore(app: App) -> Div {
-    about_repo(app, app.t("復元", "Restore"), vec![], move |d| {
+fn restore(app: App) -> Part {
+    let view = about_repo(app, move |d| {
         let versions = app.versions.get();
         let mut remote = col().gap(16.0_f32);
         if d.config.backups.is_empty() {
@@ -607,10 +623,11 @@ pub fn restore(app: App) -> Div {
                 vec![create],
                 local,
             ))
-    })
+    });
+    (vec![], view)
 }
 
-pub fn scan(app: App) -> Div {
+fn scan(app: App) -> Part {
     let actions = vec![
         labelled(
             app.t("検査を実行", "Run the scan"),
@@ -626,7 +643,7 @@ pub fn scan(app: App) -> Div {
             );
         }),
     ];
-    about_repo(app, app.t("機密検査", "Secrets"), actions, move |d| {
+    let view = about_repo(app, move |d| {
         let mut all = col().gap(16.0_f32).child(muted(app.t(
             "送信前の検査は、プッシュと同期のたびに自動で行われます。ここでは全ブランチとタグの履歴を検査できます。",
             "Every push and synchronisation is scanned anyway. This looks at the history of all branches and tags.",
@@ -730,7 +747,8 @@ pub fn scan(app: App) -> Div {
             }))
         };
         all.child(section(app.t("許可した項目", "Accepted findings"), vec![], allowed))
-    })
+    });
+    (actions, view)
 }
 
 fn operation(app: App, o: &Operation) -> Div {
@@ -796,10 +814,10 @@ fn operation(app: App, o: &Operation) -> Div {
     d
 }
 
-pub fn history(app: App) -> Div {
+fn history(app: App) -> Part {
     let only_protected = signal(false);
     let shown = signal(30usize);
-    about_repo(app, app.t("履歴", "History"), vec![], move |d| {
+    let view = about_repo(app, move |d| {
         let mut all = col().gap(16.0_f32);
         if d.purged {
             all = all.child(state_line(
@@ -844,7 +862,8 @@ pub fn history(app: App) -> Div {
             )));
         }
         all
-    })
+    });
+    (vec![], view)
 }
 
 /// For the form of a new repository: the chosen one, if any.

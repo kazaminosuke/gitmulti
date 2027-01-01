@@ -24,7 +24,7 @@ fn supports(d: &Descriptor, c: Capability) -> bool {
 }
 
 /// A secret is never an argument, because other programs can read those.
-fn secret_from_stdin() -> Result<Secret> {
+pub fn secret_from_stdin() -> Result<Secret> {
     let mut s = String::new();
     std::io::stdin().take(64 << 10).read_to_string(&mut s)?;
     let end = s.trim_end_matches(['\r', '\n']).len();
@@ -613,6 +613,11 @@ pub async fn provider(app: &App, c: ProviderCommand) -> Result<Reply> {
             visibility,
             own_identity,
         } => run_verify(app, &provider, repo, create, visibility.get(), own_identity).await,
+        ProviderCommand::Node {
+            provider,
+            action,
+            passphrase_stdin,
+        } => node(app, &provider, action, passphrase_stdin).await,
         ProviderCommand::Check { provider } => {
             let p = app.registry.get(&provider)?;
             let s = setup::inspect(&app.ctx, p.as_ref(), true).await;
@@ -645,6 +650,48 @@ pub async fn provider(app: &App, c: ProviderCommand) -> Result<Reply> {
             Ok(reply)
         }
     }
+}
+
+async fn node(app: &App, id: &str, action: NodeAction, passphrase_stdin: bool) -> Result<Reply> {
+    let p = app.registry.get(id)?;
+    let d = p.descriptor();
+    let now = p.node(&app.ctx).await?;
+    let wanted = action == NodeAction::Start;
+    let changes = action != NodeAction::Status && now.running != wanted;
+    if changes && app.global.dry_run {
+        let what = if wanted { "start" } else { "stop" };
+        return Ok(Reply::planned(format!("{what} the node of {}", d.name)));
+    }
+    let state = match action {
+        _ if !changes => now,
+        NodeAction::Stop => p.stop_node(&app.ctx).await?,
+        _ => {
+            let phrase = if passphrase_stdin {
+                Some(secret_from_stdin()?)
+            } else if now.needs_passphrase && app.can_ask() {
+                Some(Secret::new(rpassword::prompt_password(
+                    "Passphrase of the key (not shown): ",
+                )?))
+            } else {
+                None
+            };
+            p.start_node(&app.ctx, phrase.as_ref()).await?
+        }
+    };
+    let text = if state.running {
+        format!(
+            "The node of {} runs{}, connected to {} other node(s).",
+            d.name,
+            state.id.as_ref().map(|i| format!(" as {i}")).unwrap_or_default(),
+            state.connections
+        )
+    } else {
+        format!(
+            "The node of {} is stopped, so others cannot get your changes. `gm provider node {id} start` starts it.",
+            d.name
+        )
+    };
+    Ok(Reply::new(json!({ "provider": d.id, "node": state }), text))
 }
 
 async fn run_verify(

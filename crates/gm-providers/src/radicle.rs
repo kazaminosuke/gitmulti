@@ -1,7 +1,11 @@
 use crate::*;
 use async_trait::async_trait;
+use gm_core::agent::{self, Agent};
 
 pub struct Radicle;
+
+/// The official tool reads a passphrase from here. Only its own process gets this variable.
+const PHRASE: &str = "RAD_PASSPHRASE";
 
 const PRIVATE: &str = "Radicle's developers advise against private repositories until a vulnerability in the network protocol is fixed; no fixed release exists yet";
 
@@ -28,7 +32,8 @@ static D: Descriptor = Descriptor {
     ],
     token: None,
     limits: limits("depends on the nodes that seed the repository"),
-    features: |c| match c {
+    features: |c| {
+        match c {
         Capability::AuthStatus
         | Capability::Identities
         | Capability::IdentityCreate
@@ -44,14 +49,15 @@ static D: Descriptor = Descriptor {
         | Capability::BranchDelete
         | Capability::Tags => Feature::TOOL,
         Capability::Clone | Capability::Fetch | Capability::Restore => {
-            Feature::TOOL.note("a repository that is not on this computer yet needs a running node (`rad node start`)")
+            Feature::TOOL.note("a repository that is not on this computer yet needs a running node (`gm provider node radicle start`)")
         }
         Capability::Login => {
-            Feature::MOCK.note("starts `rad auth`, which unlocks the key or creates the first identity")
+            Feature::TOOL.note("starts `rad auth`, which unlocks the key or creates the first identity. The key stays open in the SSH agent that the command and the window share")
         }
         Capability::Logout => KEY_IS_ACCOUNT,
         Capability::PrivateRepos => Feature::impossible(PRIVATE),
         Capability::Lfs => NO_LFS,
+    }
     },
     notes: &[
         "Tested with rad 1.12.0 and two nodes on one computer, without the public network.",
@@ -116,46 +122,57 @@ fn needs_phrase(key: &str) -> Option<bool> {
     Some(rest.get(..u32::from_be_bytes(*len) as usize)? != b"none")
 }
 
-/// Whether the SSH agent has the key, and why not.
-async fn in_agent(ctx: &Ctx) -> Result<std::result::Result<(), &'static str>> {
-    let Some(add) = gm_core::exec::which("ssh-add") else {
-        return Ok(Err("`ssh-add` is not installed, so gm cannot ask the SSH agent"));
-    };
-    let list = Cmd::new(add).arg("-l").timeout(ctx.timeout()).output().await?;
-    if list.code == Some(2) {
-        return Ok(Err("no SSH agent runs for this program"));
-    }
-    let own = tool_cmd(ctx, &D)?.args(["self", "--ssh-fingerprint"]);
-    let own = done(&D, "read the fingerprint of its key", own).await?.text();
-    let held = list
-        .text()
-        .lines()
-        .any(|l| l.split_whitespace().nth(1) == Some(own.trim()));
-    Ok(if held {
-        Ok(())
-    } else {
-        Err("the SSH agent does not have it")
+/// The official tool with the SSH agent that the command and the window share.
+fn rad(ctx: &Ctx) -> Result<Cmd> {
+    with_agent(tool_cmd(ctx, &D)?, ctx.ssh_agent.as_ref())
+}
+
+fn with_agent(cmd: Cmd, agent: Option<&Agent>) -> Result<Cmd> {
+    Ok(match agent {
+        Some(a) => cmd.env(agent::ENV, &a.socket),
+        None => cmd,
     })
+}
+
+async fn public_key(ctx: &Ctx) -> Result<String> {
+    let file = home_dir(ctx).await?.join("keys").join("radicle.pub");
+    std::fs::read_to_string(file)
+        .map_err(|e| GmError::new(ErrorCode::AuthRequired, "no Radicle identity was found").cause(e))
+}
+
+/// Whether the SSH agent has the key, and why not.
+async fn in_agent(ctx: &Ctx, agent: Option<&Agent>) -> Result<std::result::Result<(), &'static str>> {
+    Ok(match agent {
+        None => Err("no SSH agent runs"),
+        Some(a) if a.has(&public_key(ctx).await?) => Ok(()),
+        Some(_) => Err("the SSH agent does not have it"),
+    })
+}
+
+/// Whether a passphrase protects the key. `None`: there is no key, or nobody can tell.
+async fn is_protected(ctx: &Ctx) -> Result<Option<bool>> {
+    let file = home_dir(ctx).await?.join("keys").join("radicle");
+    Ok(std::fs::read_to_string(file).ok().and_then(|k| needs_phrase(&k)))
 }
 
 /// The state of the private key. `None`: there is none yet.
 async fn key_step(ctx: &Ctx) -> Result<Option<Step>> {
-    let Ok(key) = std::fs::read_to_string(home_dir(ctx).await?.join("keys").join("radicle")) else {
+    if !home_dir(ctx).await?.join("keys").join("radicle").exists() {
         return Ok(None);
-    };
-    let locked = needs_phrase(&key);
+    }
+    let locked = is_protected(ctx).await?;
     if locked == Some(false) {
         return Ok(Some(Step::ok("key", "no passphrase protects it")));
     }
-    if std::env::var_os("RAD_PASSPHRASE").is_some() {
+    if std::env::var_os(PHRASE).is_some() {
         return Ok(Some(Step::ok("key", "RAD_PASSPHRASE holds a passphrase for it")));
     }
-    Ok(Some(match (in_agent(ctx).await?, locked) {
+    Ok(Some(match (in_agent(ctx, ctx.ssh_agent.as_ref()).await?, locked) {
         (Ok(()), _) => Step::ok("key", "unlocked in the SSH agent"),
         (Err(why), Some(true)) => Step::todo(
             "key",
             format!("a passphrase protects it, and {why}, so nothing can be pushed or signed"),
-            "run `gm auth login radicle` in a terminal where `ssh-agent` runs, or add --passphrase-stdin",
+            "run `gm auth login radicle` and enter the passphrase, or add --passphrase-stdin",
         ),
         (Err(why), _) => Step::note(
             "key",
@@ -163,6 +180,25 @@ async fn key_step(ctx: &Ctx) -> Result<Option<Step>> {
             "run `rad auth`",
         ),
     }))
+}
+
+/// Gives the open key to an SSH agent, which then keeps it until it ends. Starts one if none runs.
+async fn open_key(ctx: &Ctx, phrase: &Secret) -> Result<Agent> {
+    let agent = agent::ensure(&ctx.paths).await?;
+    let cmd = with_agent(tool_cmd(ctx, &D)?, Some(&agent))?
+        .args(["auth", "--stdin"])
+        .stdin(format!("{}\n", phrase.expose()));
+    done(&D, "unlock the key", cmd).await?;
+    // Asked again: the answer of the tool is the same when it did nothing.
+    let agent = agent::refresh(agent);
+    match in_agent(ctx, Some(&agent)).await? {
+        Ok(()) => Ok(agent),
+        Err(why) => Err(
+            GmError::new(ErrorCode::AuthRequired, format!("the key is still locked: {why}"))
+                .target(D.id)
+                .hint("check the passphrase, and whether the SSH agent accepts new keys"),
+        ),
+    }
 }
 
 async fn node_runs(ctx: &Ctx) -> Result<bool> {
@@ -222,6 +258,21 @@ fn connections(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn node_state(text: &str, needs_passphrase: bool) -> NodeState {
+    let id = text
+        .split_once("Node ID ")
+        .and_then(|(_, r)| r.split_whitespace().next())
+        .map(|w| w.trim_end_matches('.').to_owned())
+        .filter(|n| n.starts_with('z'));
+    let running = !text.contains("Node is stopped");
+    NodeState {
+        running,
+        id: id.filter(|_| running),
+        connections: connections(text).len(),
+        needs_passphrase,
+    }
+}
+
 async fn fetch_elsewhere(
     ctx: &Ctx,
     full: &str,
@@ -230,16 +281,16 @@ async fn fetch_elsewhere(
     work: &Path,
 ) -> Result<gm_core::git::Refs> {
     let home = work.join("rad");
-    let rad = |args: &[&str]| -> Result<Cmd> {
+    let other = |args: &[&str]| -> Result<Cmd> {
         Ok(tool_cmd(ctx, &D)?
             .args(args)
             .env("RAD_HOME", &home)
-            .env("RAD_PASSPHRASE", "")
+            .env(PHRASE, "")
             // The key of this node must not enter the user's agent.
-            .env_remove("SSH_AUTH_SOCK")
+            .env_remove(agent::ENV)
             .cwd(work))
     };
-    let key = rad(&["auth", "--alias", "gmulti-check", "--stdin"])?.stdin("\n");
+    let key = other(&["auth", "--alias", "gmulti-check", "--stdin"])?.stdin("\n");
     done(&D, "prepare a second node", key).await?;
     // It talks only to the nodes below, and nobody can reach it.
     let file = home.join("config.json");
@@ -253,22 +304,22 @@ async fn fetch_elsewhere(
 
     let node = Cmd::new(require("radicle-node", D.tools[0].install)?)
         .env("RAD_HOME", &home)
-        .env("RAD_PASSPHRASE", "")
-        .env_remove("SSH_AUTH_SOCK")
+        .env(PHRASE, "")
+        .env_remove(agent::ENV)
         .cwd(work)
         .timeout(std::time::Duration::from_secs(300));
     let get = async {
         let mut problem = None;
         for _ in 0..50 {
-            if rad(&["node", "status", "--only", "nid"])?.output().await?.ok() {
+            if other(&["node", "status", "--only", "nid"])?.output().await?.ok() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         for (nid, address) in peers.iter().take(3) {
             let at = format!("{nid}@{address}");
-            let connect = rad(&["node", "connect", &at, "--timeout", "15s"])?;
-            let clone = rad(&[
+            let connect = other(&["node", "connect", &at, "--timeout", "15s"])?;
+            let clone = other(&[
                 "clone",
                 full,
                 "--seed",
@@ -332,7 +383,13 @@ impl Provider for Radicle {
 
     async fn login(&self, ctx: &Ctx, token: Option<Secret>) -> Result<LoginOutcome> {
         refuse_token(&D, token.as_ref())?;
-        Ok(LoginOutcome::RunInteractive(tool_cmd(ctx, &D)?.arg("auth")))
+        // Without an agent the tool would forget the open key at once.
+        let cmd = if ctx.non_interactive {
+            rad(ctx)?
+        } else {
+            with_agent(tool_cmd(ctx, &D)?, Some(&agent::ensure(&ctx.paths).await?))?
+        };
+        Ok(LoginOutcome::RunInteractive(cmd.arg("auth")))
     }
 
     fn unlocks(&self) -> bool {
@@ -348,25 +405,88 @@ impl Provider for Radicle {
                     .hint("run `gm account create radicle --name <public name>`"),
             );
         }
-        let cmd = tool_cmd(ctx, &D)?
-            .args(["auth", "--stdin"])
-            .stdin(format!("{}\n", phrase.expose()));
-        done(&D, "unlock the key", cmd).await?;
-        if let Err(why) = in_agent(ctx).await? {
+        open_key(ctx, phrase).await?;
+        self.auth_status(ctx).await
+    }
+
+    fn has_node(&self) -> bool {
+        true
+    }
+
+    async fn node(&self, ctx: &Ctx) -> Result<NodeState> {
+        let out = done(&D, "read the state of its node", rad(ctx)?.args(["node", "status"])).await?;
+        Ok(node_state(
+            &out.text(),
+            is_protected(ctx).await? == Some(true) && std::env::var_os(PHRASE).is_none(),
+        ))
+    }
+
+    /// The node reads the key itself, so an SSH agent is not enough for it.
+    async fn start_node(&self, ctx: &Ctx, phrase: Option<&Secret>) -> Result<NodeState> {
+        let now = self.node(ctx).await?;
+        if now.running {
+            return Ok(now);
+        }
+        if self.identities(ctx).await?.is_empty() {
             return Err(
-                GmError::new(ErrorCode::AuthRequired, format!("the key is still locked: {why}"))
-                    .target(D.id)
-                    .hint("start `ssh-agent`, and run gm where its variable SSH_AUTH_SOCK is set"),
+                GmError::new(ErrorCode::AuthRequired, "the node needs a Radicle identity")
+                    .hint("run `gm account create radicle --name <public name>`"),
             );
         }
-        self.auth_status(ctx).await
+        let mut cmd = rad(ctx)?;
+        match phrase.filter(|_| now.needs_passphrase) {
+            Some(p) => {
+                // Says at once when the passphrase is wrong. The node would only fail to start.
+                let agent = open_key(ctx, p).await?;
+                cmd = with_agent(tool_cmd(ctx, &D)?, Some(&agent))?.env(PHRASE, p.expose());
+            }
+            None if now.needs_passphrase => {
+                return Err(GmError::new(
+                    ErrorCode::AuthRequired,
+                    "the node starts only with the passphrase of the key",
+                )
+                .target(D.id)
+                .hint("run `gm provider node radicle start` in a terminal, or add --passphrase-stdin"));
+            }
+            None => {}
+        }
+        let cmd = cmd.args(["node", "start"]).timeout(std::time::Duration::from_secs(60));
+        let out = cmd.output().await?;
+        let state = self.node(ctx).await?;
+        if !out.ok() || !state.running {
+            return Err(tool_error(&D, "start its node", &out)
+                .hint("check the passphrase; `rad node logs` shows what the node said"));
+        }
+        Ok(state)
+    }
+
+    async fn stop_node(&self, ctx: &Ctx) -> Result<NodeState> {
+        if self.node(ctx).await?.running {
+            done(&D, "stop its node", rad(ctx)?.args(["node", "stop"])).await?;
+            // The tool returns before the node has finished.
+            for _ in 0..50 {
+                if !node_runs(ctx).await? {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let state = self.node(ctx).await?;
+        if state.running {
+            return Err(
+                GmError::new(ErrorCode::ExternalToolFailed, "the Radicle node still runs")
+                    .target(D.id)
+                    .hint("another program may start it again, such as a service of the system"),
+            );
+        }
+        Ok(state)
     }
 
     async fn identities(&self, ctx: &Ctx) -> Result<Vec<Identity>> {
         if !home_dir(ctx).await?.join("keys").join("radicle.pub").exists() {
             return Ok(vec![]);
         }
-        let out = done(&D, "read the identity", tool_cmd(ctx, &D)?.args(["self", "--did"])).await?;
+        let out = done(&D, "read the identity", rad(ctx)?.args(["self", "--did"])).await?;
         Ok(vec![identity(out.text().trim(), None, true)])
     }
 
@@ -403,7 +523,7 @@ impl Provider for Radicle {
     async fn create_identity(&self, ctx: &Ctx, new: &NewIdentity) -> Result<LoginOutcome> {
         self.check_identity(ctx, new, None).await?;
         let phrase = new.passphrase.as_ref().map_or("", Secret::expose);
-        let cmd = tool_cmd(ctx, &D)?
+        let cmd = rad(ctx)?
             .args(["auth", "--alias", need_name(new)?, "--stdin"])
             .stdin(format!("{phrase}\n"));
         done(&D, "create the identity", cmd).await?;
@@ -421,7 +541,7 @@ impl Provider for Radicle {
         write_secret(&files[1], &public)?;
         let finish = async || -> Result<AuthStatus> {
             if !home.join("config.json").exists() {
-                let cmd = tool_cmd(ctx, &D)?.args(["config", "init", "--alias", need_name(new)?]);
+                let cmd = rad(ctx)?.args(["config", "init", "--alias", need_name(new)?]);
                 done(&D, "write its settings", cmd).await?;
             }
             self.auth_status(ctx).await
@@ -471,7 +591,7 @@ impl Provider for Radicle {
         // `rad init` copies this branch into the storage from which other nodes read.
         let local = gm_core::git::Repo::discover(ctx, &dir).await?;
         gm_core::scan::before_publication(ctx, &local, &format!("refs/heads/{branch}")).await?;
-        let cmd = tool_cmd(ctx, &D)?
+        let cmd = rad(ctx)?
             .args(["init", "--name", name, "--description", description])
             .args(["--default-branch", &branch, "--public", "--no-confirm", "--no-seed"])
             .cwd(&dir);
@@ -514,9 +634,9 @@ impl Provider for Radicle {
             return Ok(());
         }
         let full = format!("rad:{id}");
-        let seed = tool_cmd(ctx, &D)?.args(["seed", &full, "--no-fetch"]);
+        let seed = rad(ctx)?.args(["seed", &full, "--no-fetch"]);
         done(&D, "follow the repository", seed).await?;
-        let sync = tool_cmd(ctx, &D)?.args(["sync", "--fetch", &full]);
+        let sync = rad(ctx)?.args(["sync", "--fetch", &full]);
         done(&D, "get the repository from the network", sync).await?;
         Ok(())
     }
@@ -529,11 +649,11 @@ impl Provider for Radicle {
         if !node_runs(ctx).await? {
             return Ok(Replication::new(
                 CopyState::LocalOnly,
-                "the Radicle node is stopped; `rad node start` lets others fetch the commits",
+                "the Radicle node is stopped; `gm provider node radicle start` lets others fetch the commits",
             )
             .copies(0));
         }
-        let policy = tool_cmd(ctx, &D)?.args(["inspect", &full, "--policy"]);
+        let policy = rad(ctx)?.args(["inspect", &full, "--policy"]);
         let policy = done(&D, "read whether the node offers the repository", policy).await?;
         // Otherwise it says "is not being seeded".
         let mut offered = policy.text().contains(" is being seeded");
@@ -541,12 +661,12 @@ impl Provider for Radicle {
         if announce && !others.iter().any(|n| n.current) {
             let first = !offered;
             if first {
-                let seed = tool_cmd(ctx, &D)?.args(["seed", &full, "--no-fetch"]);
+                let seed = rad(ctx)?.args(["seed", &full, "--no-fetch"]);
                 done(&D, "offer the repository to other nodes", seed).await?;
                 offered = true;
             }
             // It ends without an error when nobody took the commits, so only the list counts.
-            let sync = tool_cmd(ctx, &D)?.args(["sync", "--announce", &full]);
+            let sync = rad(ctx)?.args(["sync", "--announce", &full]);
             done(&D, "announce the commits", sync).await?;
             others = self::others(ctx, &full).await?;
             // The tool waits for nodes that have the repository. The first time there is none, and
@@ -594,7 +714,7 @@ impl Provider for Radicle {
         if have.is_empty() {
             return Ok(ReadBack::Impossible("no other node reports the present state".into()));
         }
-        let status = done(&D, "list its connections", tool_cmd(ctx, &D)?.args(["node", "status"])).await?;
+        let status = done(&D, "list its connections", rad(ctx)?.args(["node", "status"])).await?;
         let peers: Vec<(String, String)> = connections(&status.text())
             .into_iter()
             .filter(|(nid, _)| have.iter().any(|o| o.is(nid)))
@@ -630,7 +750,7 @@ impl Provider for Radicle {
             Step::note(
                 "node",
                 "stopped, so changes stay on this computer",
-                "run `rad node start`",
+                "run `gm provider node radicle start`",
             )
         };
         Ok(key_step(ctx).await?.into_iter().chain([node]).collect())
@@ -687,6 +807,23 @@ mod tests {
         for bad in ["", "-----BEGIN X-----\nAAAA\n", &"é".repeat(80), &"A".repeat(80)] {
             assert_eq!(needs_phrase(bad), None);
         }
+    }
+
+    // Both printed by rad 1.12.0.
+    #[test]
+    fn the_state_of_the_node_is_read() {
+        let up = node_state(
+            "✓ Node is running with Node ID z6Mkj19A and not configured to listen for inbound connections.
+│ Node ID   Address                  ?   ⤭   Since           │
+│ z6MkA     seed.example.org:8776    ✓   ↗   27.83 minute(s) │
+│ z6MkB     other.example.org:8776   ✗   ↗   1 minute(s)     │",
+            true,
+        );
+        assert!(up.running);
+        assert_eq!((up.id.as_deref(), up.connections), (Some("z6Mkj19A"), 1));
+        let down = node_state("Node is stopped.\nTo start it, run `rad node start`.", true);
+        assert!(!down.running);
+        assert_eq!((down.id, down.connections), (None, 0));
     }
 
     #[test]

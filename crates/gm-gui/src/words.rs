@@ -48,9 +48,7 @@ impl App {
         if !self.japanese() {
             return named(text);
         }
-        let part = |t: &str| ja::translate(t).unwrap_or_else(|| t.to_owned());
-        let line = |l: &str| ja::translate(l).unwrap_or_else(|| l.split("; ").map(part).collect::<Vec<_>>().join("; "));
-        named(&text.split('\n').map(line).collect::<Vec<_>>().join("\n"))
+        named(&text.split('\n').map(ja::sentence).collect::<Vec<_>>().join("\n"))
     }
 
     pub fn kind(self, k: Kind) -> &'static str {
@@ -180,12 +178,67 @@ impl App {
             "backups" => self.t("バックアップ先", "Backups"),
             "history" => self.t("履歴", "History"),
             "crypt remote" => self.t("暗号化リモート", "Crypt remote"),
+            "key copy" => self.t("暗号化鍵の控え", "Copy of the keys"),
+            "storage login" => self.t("ストレージへのログイン", "Login to the storage"),
+            "client ID" => self.t("クライアントID", "Client ID"),
             "settings" => self.t("設定", "Settings"),
             "repository settings" => self.t("リポジトリの設定", "Repository settings"),
             "old settings" => self.t("古い設定", "Old settings"),
             _ => return name.to_owned(),
         };
         known.to_owned()
+    }
+
+    /// What usually helps when the failure itself says nothing about that.
+    pub fn advice(self, c: ErrorCode) -> &'static str {
+        use ErrorCode as E;
+        match c {
+            E::Internal => self.t(
+                "GitMultiの不具合です。「詳細をコピー」の内容を添えて報告してください。",
+                "This is a mistake in GitMulti. Please report it with the copied details.",
+            ),
+            E::Network => self.t(
+                "ネットワーク接続とサービスの稼働状況を確認し、少し待ってからやり直してください。",
+                "Check the connection and the state of the service, then try again a little later.",
+            ),
+            E::Timeout => self.t(
+                "通信が遅いか、サービスが応答していません。しばらく待ってからやり直してください。",
+                "The connection is slow or the service does not answer. Try again later.",
+            ),
+            E::RateLimited => self.t(
+                "サービスの制限が解けるまで待ってからやり直してください。",
+                "Wait until the service allows more, then try again.",
+            ),
+            E::AuthRequired => self.t(
+                "アカウント画面でログインしてください。",
+                "Log in on the page of the account.",
+            ),
+            E::AuthFailed => self.t(
+                "資格情報の有効期限と権限を確認し、もう一度ログインしてください。",
+                "Check whether the credential is still valid and has the needed rights, then log in again.",
+            ),
+            E::Locked => self.t(
+                "実行中の処理が終わってからやり直してください。",
+                "Try again when the other operation has ended.",
+            ),
+            E::RemoteChanged => self.t(
+                "最新の内容を取得し、変更を確認してからやり直してください。",
+                "Fetch the present state, look at the changes and try again.",
+            ),
+            E::GitFailed => self.t(
+                "下の出力でGitが伝えた原因を確認してください。",
+                "The output below says what Git complained about.",
+            ),
+            E::ExternalToolFailed => self.t(
+                "下の出力で公式クライアントが伝えた原因を確認してください。",
+                "The output below says what the official program complained about.",
+            ),
+            E::PartialFailure => self.t(
+                "失敗したバックアップ先の理由を確認し、「失敗分を再試行」を押してください。",
+                "Look at why each target failed, then press \"Retry failed\".",
+            ),
+            _ => "",
+        }
     }
 
     pub fn error(self, c: ErrorCode) -> &'static str {

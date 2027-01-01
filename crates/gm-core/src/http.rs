@@ -364,6 +364,35 @@ impl Api {
     }
 }
 
+/// Sends JSON to a program on this computer that listens on a socket in a private directory.
+/// Nothing of it can leave the computer, and no other user can read it.
+#[cfg(unix)]
+pub async fn ask_program(socket: &std::path::Path, path: &str, body: &Value, limit: Duration) -> Result<(u16, Value)> {
+    let failed = |e: reqwest::Error| {
+        let code = if e.is_timeout() {
+            ErrorCode::Timeout
+        } else {
+            ErrorCode::ExternalToolFailed
+        };
+        GmError::new(code, "a program on this computer did not answer").cause(e.without_url())
+    };
+    let client = reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(limit)
+        .build()
+        .map_err(failed)?;
+    let answer = client
+        .post(format!("http://localhost/{path}"))
+        .json(body)
+        .send()
+        .await
+        .map_err(failed)?;
+    let status = answer.status().as_u16();
+    Ok((status, answer.json().await.map_err(failed)?))
+}
+
 fn api_message(body: &Value) -> Option<String> {
     ["message", "error", "error_description", "reason"]
         .iter()
